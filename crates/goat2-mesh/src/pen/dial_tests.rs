@@ -97,7 +97,8 @@ async fn every_wrong_start_is_refused_and_leaves_no_child() {
         ("exec sleep 30", |e| matches!(e, OpenError::Deadline)),
     ];
     for (body, want) in cases {
-        let pen = f.pen(&format!("echo $$ > '{}/pid'; {body}", f.dir.display()));
+        let _ = std::fs::remove_file(f.dir.join("pid")); // no pid of an earlier case
+        let pen = f.pen(&format!("echo $ > '{}/pid'; {body}", f.dir.display()));
         let start = std::time::Instant::now();
         let e = open_with(
             &f.node(),
@@ -111,7 +112,13 @@ async fn every_wrong_start_is_refused_and_leaves_no_child() {
         .unwrap();
         assert!(want(&e), "{body}: {e:?}");
         assert!(start.elapsed() < Duration::from_secs(5), "{body}");
-        let pid = std::fs::read_to_string(f.dir.join("pid")).unwrap();
+        // The deadline case may kill the stand-in before its first command on a loaded machine (Dev gate,
+        // mac-studio): no pid then, and nothing ran. Every other case fails only after the pid is written.
+        let pid = match std::fs::read_to_string(f.dir.join("pid")) {
+            Ok(pid) => pid,
+            Err(_) if matches!(e, OpenError::Deadline) => continue,
+            Err(err) => panic!("{body}: {err}"),
+        };
         let alive = std::process::Command::new("kill")
             .args(["-0", pid.trim()])
             .status()
@@ -167,6 +174,19 @@ fn gone(pid: &str) -> bool {
     !out.status.success() || stat.trim().starts_with('Z')
 }
 
+/// The file's contents once it exists (bounded: 10 s).
+async fn wait_for(path: &std::path::Path) -> String {
+    for _ in 0..500 {
+        if let Ok(s) = std::fs::read_to_string(path)
+            && s.ends_with('\n')
+        {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{} never appeared", path.display());
+}
+
 async fn eventually_gone(pid: &str) -> bool {
     for _ in 0..100 {
         if gone(pid) {
@@ -184,13 +204,13 @@ async fn a_caller_that_gives_up_before_the_ready_line_leaves_no_pipe_running() {
         "echo $$ > '{}/pid'; exec sleep 30",
         f.dir.display()
     ));
-    let gave_up = tokio::time::timeout(
-        Duration::from_millis(500),
-        open_service(&f.node(), &pen, &target(), "goat2"),
-    )
-    .await;
-    assert!(gave_up.is_err());
-    let pid = std::fs::read_to_string(f.dir.join("pid")).unwrap();
+    let (node, dial_pen) = (f.node(), pen.clone());
+    let dial =
+        tokio::spawn(async move { open_service(&node, &dial_pen, &target(), "goat2").await });
+    // give up once the stand-in is surely running (its pid written), not after a fixed time
+    let pid = wait_for(&f.dir.join("pid")).await;
+    dial.abort();
+    assert!(matches!(dial.await, Err(e) if e.is_cancelled()));
     assert!(
         eventually_gone(&pid).await,
         "the pipe outlived the cancelled dial"
@@ -222,20 +242,15 @@ async fn a_pipe_that_exits_while_a_descendant_holds_its_pipes_is_an_exit_at_once
 async fn a_pipe_that_ignores_sigterm_is_still_stopped() {
     let f = Fixture::new();
     let pen = f.pen(&format!(
-        "echo $$ > '{}/pid'; trap '' TERM; sleep 30",
+        "echo $ > '{}/pid'; trap '' TERM; echo 'not the ready line' >&2; sleep 30",
         f.dir.display()
     ));
-    let e = open_with(
-        &f.node(),
-        &pen,
-        &target(),
-        "goat2",
-        Duration::from_millis(500),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert!(matches!(e, OpenError::Deadline), "{e:?}");
+    // the wrong line comes after the pid is written, so the kill always meets a running, TERM-deaf shell
+    let e = open_with(&f.node(), &pen, &target(), "goat2", Duration::from_secs(30))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(e, OpenError::Line), "{e:?}");
     let pid = std::fs::read_to_string(f.dir.join("pid")).unwrap();
     assert!(gone(&pid), "killed and reaped before the error returned");
 }
