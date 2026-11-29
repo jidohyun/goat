@@ -6,6 +6,7 @@
 //! `docs/lanes/PART1.md` and `structure/`.
 
 pub mod api;
+pub mod checkpoint;
 pub mod config;
 pub mod core;
 pub mod cursor;
@@ -18,6 +19,7 @@ pub mod projects;
 pub mod providers;
 pub mod search;
 pub mod server;
+pub mod settings;
 pub mod stall;
 pub mod store;
 pub mod terminal;

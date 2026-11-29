@@ -491,7 +491,7 @@ impl Actor {
 
     fn sync_runtime(&self) {
         let busy = !matches!(self.phase, Phase::Idle) || !self.pending().is_empty();
-        let active = self.active_run_id();
+        let running = self.active_run_id();
         let run_slot = match &self.phase {
             Phase::Running(run) => Some(run.permit.slot()),
             _ => None,
@@ -505,13 +505,28 @@ impl Actor {
             .count();
         self.host.runtime_update(&self.id, |rt| {
             rt.busy = busy;
+            // A run whose start gate is not bound yet (engine reports TurnStarted) is not the
+            // active run for GOAT calls; once no run is running, a leftover gate is refused.
+            let active = match (&running, &rt.start_gate) {
+                (Some(run), Some(gate)) if gate.run_id == *run => {
+                    (gate.current() == super::GateState::Bound).then(|| run.clone())
+                }
+                (Some(run), _) => Some(run.clone()),
+                (None, _) => {
+                    if let Some(gate) = rt.start_gate.take() {
+                        gate.state.send_if_modified(super::refuse);
+                    }
+                    None
+                }
+            };
             if rt.active_run != active {
                 rt.report = None;
                 rt.notified.clear();
                 rt.last_answer.clear();
             }
+            let bound = active.is_some();
             rt.active_run = active;
-            rt.run_slot = run_slot;
+            rt.run_slot = if bound { run_slot } else { None };
             rt.session_alive = alive;
             rt.process_generation = pgen;
             rt.live_subagents = live_subagents;
@@ -1496,10 +1511,14 @@ impl Actor {
                 });
                 let mut events = handle.events;
                 let tx = self.tx.clone();
+                let (host, thread) = (self.host.clone(), self.id.clone());
                 tokio::spawn(async move {
                     let mut exited = false;
                     while let Some(event) = events.recv().await {
                         exited |= matches!(event, EngineEvent::Exited { .. });
+                        if let EngineEvent::TurnStarted { run_id, .. } = &event {
+                            host.bind_start_gate(&thread, pgen, run_id);
+                        }
                         if tx.send(Msg::Engine { pgen, event }).is_err() {
                             return;
                         }
@@ -1606,6 +1625,16 @@ impl Actor {
         };
         let run_id = RunId::new(new_id("run"));
         let input_ids: Vec<InputId> = batch.iter().map(|q| q.input_id.clone()).collect();
+        // The run before this one by the durable log, read before this run's run.started: only its
+        // own checkpoint may be this run's start (lane P3-D, final review r5).
+        let previous_run = match self.host.inner.store.latest_run_started(&self.id) {
+            Ok(Some(previous)) => crate::checkpoint::PreviousRun::Run(previous),
+            Ok(None) => crate::checkpoint::PreviousRun::None,
+            Err(err) => {
+                tracing::warn!(thread = %self.id, %err, "could not read the previous run for its checkpoint");
+                crate::checkpoint::PreviousRun::Unreadable
+            }
+        };
         // Send boundary: on disk before anything reaches the engine.
         // A failed write fences the thread (inside the fence like every actor write).
         if self
@@ -1628,6 +1657,13 @@ impl Actor {
             self.phase = Phase::Idle;
             return;
         };
+        // The folder before the run, when its checkpoint is missing (lane P3-D, v1
+        // RunExecutionBaseline.ts): bounded by v1's 5 s budget, never fails the run.
+        self.host
+            .inner
+            .checkpoints
+            .before_run_with(&self.id, &card.engine.cwd, &run_id, previous_run)
+            .await;
         let settings = TurnSettings {
             run_id: Some(run_id.clone()),
             model_selection: card.engine.model_selection.clone(),
@@ -1641,26 +1677,36 @@ impl Actor {
             |parent| live_answers(host, parent),
         )
         .await;
-        // The engine can call GOAT's MCP as soon as its turn starts, before start_turn answers:
-        // publish this run (and the live session) for the MCP checks now, not only when this
-        // message is done. A start that is not accepted ends the run through end_unstarted_run
-        // (or finish_run for Unknown), which settles any MCP work done in the window.
-        // Known gap: the MCP token belongs to the engine process, so a call from an older turn
-        // the driver is still waiting out at this point (Codex's start guard: a turn GOAT
-        // stopped, up to its stop grace, or a native turn) counts for this run.
         let (pgen, slot) = (self.pgen, permit.slot());
-        self.host.runtime_update(&self.id, |rt| {
-            if rt.active_run.as_ref() != Some(&run_id) {
-                rt.report = None;
-                rt.notified.clear();
-                rt.last_answer.clear();
-            }
-            rt.busy = true;
-            rt.active_run = Some(run_id.clone());
-            rt.run_slot = Some(slot);
-            rt.session_alive = true;
-            rt.process_generation = pgen;
-        });
+        // The TurnStarted promise covers start_turn only; a continuation start publishes early.
+        if continuation.is_none() && session.reports_turn_started() {
+            // The engine names the turn GOAT started (EngineEvent::TurnStarted, bound by the
+            // event-forwarding task): until then the agent's GOAT calls wait, bounded, instead
+            // of counting for this run, since during Codex's start guard an older turn GOAT
+            // stopped can still call with this engine process's token (E-RACE). Residual: such
+            // a call that arrives within turn_started_hold before this turn's TurnStarted is
+            // bound to this run.
+            self.host.open_start_gate(&self.id, &run_id, pgen, slot);
+        } else {
+            // The engine can call GOAT's MCP as soon as its turn starts, before start_turn
+            // answers: publish this run (and the live session) for the MCP checks now, not
+            // only when this message is done. A start that is not accepted ends the run through
+            // end_unstarted_run (or finish_run for Unknown), which settles any MCP work done in
+            // the window. Known gap for engines without TurnStarted: a call from an older turn
+            // the driver is still waiting out counts for this run.
+            self.host.runtime_update(&self.id, |rt| {
+                if rt.active_run.as_ref() != Some(&run_id) {
+                    rt.report = None;
+                    rt.notified.clear();
+                    rt.last_answer.clear();
+                }
+                rt.busy = true;
+                rt.active_run = Some(run_id.clone());
+                rt.run_slot = Some(slot);
+                rt.session_alive = true;
+                rt.process_generation = pgen;
+            });
+        }
         let delivered = |outcome: DeliveryOutcome| {
             input_ids
                 .iter()
@@ -1678,6 +1724,11 @@ impl Actor {
             Some(key) => session.start_continuation(key, inputs, &settings).await,
             None => session.start_turn(inputs, &settings).await,
         };
+        // Declined, refused or unknown: the turn never ran for GOAT, so held calls are refused.
+        // Accepted alone binds nothing: TurnStarted (or the turn's end) settles the gate.
+        if !matches!(result, TurnStartResult::Accepted { .. }) {
+            self.host.refuse_start_gate(&self.id, &run_id);
+        }
         match result {
             TurnStartResult::Accepted { turn_id } => {
                 let mut events = vec![LogEvent::RunAccepted(RunAccepted {
@@ -1840,8 +1891,8 @@ impl Actor {
                 }
             }
             // Contract only (P3-C slice 4): no engine emits ItemStarted yet, and the host does not
-            // forward it as HostFrame::ItemStarted until the forwarding lane lands (owner decision
-            // 901a1174, P3-R or lane E). Never stored either way: item.completed carries the item.
+            // forward it as HostFrame::ItemStarted until P3-R's forwarding lands (owner decision; lane B
+            // emits it from Codex item/started). Never stored either way: item.completed carries the item.
             EngineEvent::ItemStarted { .. } => {}
             EngineEvent::ItemCompleted {
                 turn_id,
@@ -2014,6 +2065,11 @@ impl Actor {
                 let matches_turn =
                     matches!(&self.phase, Phase::Running(run) if run.turn_id == turn_id);
                 if matches_turn {
+                    // A turn that finishes before it ever ran (no TurnStarted) refuses calls
+                    // still waiting for it.
+                    if let Some(run_id) = self.active_run_id() {
+                        self.host.refuse_start_gate(&self.id, &run_id);
+                    }
                     let (outcome, reason) = match outcome {
                         TurnOutcome::Done => (RunOutcome::Completed, None),
                         TurnOutcome::Failed { reason } => (RunOutcome::Failed, Some(reason)),
@@ -2022,8 +2078,8 @@ impl Actor {
                     self.finish_run(outcome, reason).await;
                 }
             }
-            // Lane E binds the agent's GOAT calls to this run from its event-forwarding task
-            // (EngineSession::reports_turn_started); nothing for the actor itself yet.
+            // Bound by the event-forwarding task as soon as it arrives (it can precede the
+            // start_turn answer, while this actor still awaits it); see Host::bind_start_gate.
             EngineEvent::TurnStarted { .. } => {}
             EngineEvent::TokenUsage { turn_id, usage } => {
                 if let Phase::Running(run) = &mut self.phase
@@ -2429,6 +2485,10 @@ impl Actor {
                 rt.active_run = None;
                 rt.run_slot = None;
             }
+            // A late TurnStarted must not republish the ended run.
+            if let Some(gate) = rt.start_gate.take_if(|g| g.run_id == *run_id) {
+                gate.state.send_if_modified(super::refuse);
+            }
         });
         drop(fenced);
         self.stop_wait_children(run_id);
@@ -2502,10 +2562,23 @@ impl Actor {
                 handoff: None,
             }));
         }
+        // The folder as this turn's checkpoint (lane P3-D, v1 CheckpointCaptureService.ts), queued before
+        // run.finished is written so a list read never sees the run ended with no capture pending. The
+        // capture is queued on its own task; the next run's baseline waits for it within its budget.
+        if let Some(card) = self.host.inner.store.card(&self.id) {
+            self.host
+                .inner
+                .checkpoints
+                .after_run(&self.id, &card.engine.cwd, &run.run_id);
+        }
         self.append(events);
         self.host.runtime_update(&self.id, |rt| {
             rt.active_run = None;
             rt.run_slot = None;
+            // A late TurnStarted must not republish the ended run.
+            if let Some(gate) = rt.start_gate.take() {
+                gate.state.send_if_modified(super::refuse);
+            }
         });
         drop(fenced);
         if matches!(

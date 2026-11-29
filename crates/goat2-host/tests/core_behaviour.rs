@@ -3108,15 +3108,11 @@ async fn a_slow_probe_never_holds_other_commands() {
     eventually_provider(&t, |_| true).await;
     t.fake.set_probe(Ok(ready_probe("0.167.0")));
     t.fake.set_probe_delay(Duration::from_secs(2));
-    let started = Instant::now();
-    t.host
-        .command(refresh("slow-1", Some("codex")))
-        .await
-        .unwrap();
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "refresh answers at once"
-    );
+    // The refresh answers once the list is refreshed (within its bound), unlocked.
+    let host = t.host.clone();
+    let refreshing =
+        tokio::spawn(async move { host.command(refresh("slow-1", Some("codex"))).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
     // Another command completes while the probe still runs.
     let other = Instant::now();
     start_user_thread(&t, "slow-other", None).await;
@@ -3124,7 +3120,185 @@ async fn a_slow_probe_never_holds_other_commands() {
         other.elapsed() < Duration::from_millis(500),
         "not held behind the probe"
     );
-    eventually_provider(&t, |e| e.probe.version.as_deref() == Some("0.167.0")).await;
+    assert!(!refreshing.is_finished());
+    refreshing.await.unwrap().unwrap();
+    // Published before the answer.
+    let list = t.host.watch_providers().borrow().clone().unwrap();
+    let codex = list
+        .iter()
+        .find(|e| e.instance_id.as_str() == "codex")
+        .unwrap();
+    assert_eq!(codex.probe.version.as_deref(), Some("0.167.0"));
+}
+
+/// Owner (Jun's Dev report: "The host did not send its provider list for the refresh."): a
+/// provider whose check hangs must not hold the refresh reply; the list goes out on time with
+/// that row timed out, and the late result replaces it.
+#[tokio::test]
+async fn a_hanging_probe_still_yields_the_list_before_the_refresh_answers() {
+    let t = setup_with(manual(), |o| {
+        o.refresh_answer_within = Duration::from_millis(300)
+    })
+    .await;
+    eventually_provider(&t, |_| true).await;
+    t.fake.set_probe(Ok(ready_probe("0.168.0")));
+    t.fake.set_probe_delay(Duration::from_secs(2));
+    let started = Instant::now();
+    t.host
+        .command(refresh("hang-1", None))
+        .await
+        .expect("answered on time");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    let list = t.host.watch_providers().borrow().clone().expect("a list");
+    let codex = list
+        .iter()
+        .find(|e| e.instance_id.as_str() == "codex")
+        .unwrap();
+    assert_eq!(
+        codex.probe.message.as_deref(),
+        Some("The status check timed out."),
+        "{:?}",
+        codex.probe
+    );
+    // The probe goes on and its result replaces the timed-out row.
+    eventually_provider(&t, |e| e.probe.version.as_deref() == Some("0.168.0")).await;
+}
+
+/// Item 3 review P1: a refresh of one instance while another instance's first probe still
+/// hangs answered with no list (the first list waits for a row of every instance), so the web
+/// port reported "The host did not send its provider list for the refresh." again. The
+/// instance with no row shows the timed-out marker; its probe still replaces it.
+#[tokio::test]
+async fn a_targeted_refresh_during_the_first_probes_still_yields_the_list() {
+    // A second instance saved by an earlier host: after a restart it has no row until its
+    // first probe finishes.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    {
+        let first = open_at(&path, None, FakeEngine::new(manual()), 1).await;
+        first
+            .host
+            .command(set_instance("second", "codex-2", "codex", true))
+            .await
+            .unwrap();
+        first.host.shutdown().await;
+    }
+    let fake = FakeEngine::new(manual());
+    fake.set_probe(Ok(ready_probe("0.169.0")));
+    fake.set_probe_delay(Duration::from_secs(2));
+    let (store, _) = LaneAStore::open(&path).unwrap();
+    let mut options = opts(&path, 2);
+    options.refresh_answer_within = Duration::from_millis(300);
+    let stall = StallRecorder::open(&path).unwrap();
+    let host = Host::open(options, Arc::new(store), Arc::new(fake.clone()), stall).unwrap();
+    host.set_mcp_url("http://127.0.0.1:1/mcp".into());
+    host.start(&[]).await.unwrap();
+    let t = T {
+        host,
+        fake,
+        _dir: Some(dir),
+    };
+    // The first subscription starts the first probes; both hang.
+    let rx = t.host.watch_providers();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(rx.borrow().is_none(), "no list while the first probes run");
+    t.fake.set_probe_delay(Duration::ZERO);
+    t.host
+        .command(refresh("only-codex", Some("codex")))
+        .await
+        .expect("answered");
+    let list = t
+        .host
+        .current_providers()
+        .expect("a list before the refresh answers");
+    let row = |id: &str| list.iter().find(|e| e.instance_id.as_str() == id).unwrap();
+    assert_eq!(row("codex").probe.version.as_deref(), Some("0.169.0"));
+    assert_eq!(
+        row("codex-2").probe.message.as_deref(),
+        Some("The status check timed out."),
+        "{:?}",
+        row("codex-2").probe
+    );
+    // The hanging first probe still lands and replaces the marker.
+    let start = Instant::now();
+    loop {
+        let list = t.host.current_providers().unwrap();
+        let second = list
+            .iter()
+            .find(|e| e.instance_id.as_str() == "codex-2")
+            .unwrap();
+        if second.probe.version.as_deref() == Some("0.169.0") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            second.probe
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Item 3 review r4 P2: two refreshes overlap while the provider's probes hang; the older one
+/// answers first and must show the marker, not the provider's old healthy row (a newer refresh
+/// moving the generation used to skip the marker). The late result still replaces it.
+#[tokio::test]
+async fn overlapping_refreshes_still_mark_a_hanging_probe() {
+    let t = setup_with(manual(), |o| {
+        o.refresh_answer_within = Duration::from_millis(400)
+    })
+    .await;
+    t.fake.set_probe(Ok(ready_probe("0.170.0")));
+    eventually_provider(&t, |e| e.probe.version.as_deref() == Some("0.170.0")).await;
+    t.fake.set_probe(Ok(ready_probe("0.171.0")));
+    t.fake.set_probe_delay(Duration::from_secs(2));
+    let host = t.host.clone();
+    let older = tokio::spawn(async move { host.command(refresh("overlap-1", None)).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let host = t.host.clone();
+    let newer = tokio::spawn(async move { host.command(refresh("overlap-2", None)).await });
+    older.await.unwrap().expect("older answered");
+    let codex = |t: &T| {
+        t.host
+            .current_providers()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.instance_id.as_str() == "codex")
+            .unwrap()
+    };
+    assert_eq!(
+        codex(&t).probe.message.as_deref(),
+        Some("The status check timed out."),
+        "older answer: {:?}",
+        codex(&t).probe
+    );
+    newer.await.unwrap().expect("newer answered");
+    assert_eq!(
+        codex(&t).probe.message.as_deref(),
+        Some("The status check timed out.")
+    );
+    eventually_provider(&t, |e| e.probe.version.as_deref() == Some("0.171.0")).await;
+}
+
+/// Item 3 review r5 P2 / lane E: refresh_providers runs off the command lock but keeps the
+/// dedupe rules: a repeat answers from the cache, the same key with other arguments conflicts.
+#[tokio::test]
+async fn a_refresh_keeps_the_dedupe_rules() {
+    let t = setup(manual()).await;
+    eventually_provider(&t, |_| true).await;
+    t.host.command(refresh("same-key", None)).await.unwrap();
+    let again = t.host.command(refresh("same-key", None)).await.unwrap();
+    assert_eq!(again.deduped, Some(true));
+    let conflict = t
+        .host
+        .command(refresh("same-key", Some("codex")))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.reason, "idempotency_conflict");
 }
 
 #[tokio::test]
@@ -6416,6 +6590,8 @@ async fn an_mcp_call_right_after_the_engine_starts_its_turn_is_accepted() {
     // turn/started). One call, no retry.
     let t = setup(FakeScript {
         turn_start_ms: 500,
+        // The early-publish path (an engine without TurnStarted); the gate tests are below (a_call_ahead_of_turn_started...).
+        reports_turn_started: false,
         ..manual()
     })
     .await;
@@ -6481,6 +6657,8 @@ async fn a_declined_start_stops_the_wait_children_an_agent_started_meanwhile() {
     // child the agent started in wait mode during that window must stop with the run.
     let t = setup(FakeScript {
         turn_start_ms: 500,
+        // The early-publish path (an engine without TurnStarted); the gate tests are below (a_call_ahead_of_turn_started...).
+        reports_turn_started: false,
         ..manual()
     })
     .await;
@@ -6539,6 +6717,8 @@ async fn a_declined_start_after_an_agent_asked_in_the_window_keeps_the_input() {
     // declined start must still hold the person's input for resend or drop, never drop it.
     let t = setup(FakeScript {
         turn_start_ms: 500,
+        // The early-publish path (an engine without TurnStarted); the gate tests are below (a_call_ahead_of_turn_started...).
+        reports_turn_started: false,
         ..manual()
     })
     .await;
@@ -6587,6 +6767,8 @@ async fn a_declined_start_after_an_agent_asked_in_the_window_keeps_the_input() {
 async fn an_unknown_start_after_an_agent_asked_in_the_window_keeps_the_input() {
     let t = setup(FakeScript {
         turn_start_ms: 500,
+        // The early-publish path (an engine without TurnStarted); the gate tests are below (a_call_ahead_of_turn_started...).
+        reports_turn_started: false,
         ..manual()
     })
     .await;
@@ -6644,6 +6826,8 @@ async fn an_agent_ask_in_the_start_window_then_a_crash_keeps_the_input() {
         Box::pin(async move {
             t.fake.set_script(FakeScript {
                 turn_start_ms: 5000,
+                // The early-publish path (an engine without TurnStarted); the gate tests are below (a_call_ahead_of_turn_started...).
+                reports_turn_started: false,
                 ..manual()
             });
             let bot = main_bot(&t);
@@ -6835,6 +7019,248 @@ async fn a_take_over_repeat_at_capacity_keeps_other_cached_replies() {
         Some(true),
         "the pin's cached reply survived the repeat"
     );
+}
+/// The engine-process MCP token of the thread's latest start (fake engine).
+fn latest_token(t: &T, id: &ThreadId) -> String {
+    t.fake
+        .calls()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            FakeCall::Start {
+                thread_id,
+                mcp_token,
+                ..
+            } if &thread_id == id => Some(mcp_token),
+            _ => None,
+        })
+        .unwrap()
+}
+
+async fn turn_recorded(t: &T, id: &ThreadId) {
+    eventually("the engine recorded the turn", || {
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Turn { thread_id, .. } if thread_id == id))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_call_ahead_of_turn_started_waits_and_is_bound_to_the_run() {
+    // E-RACE: on an engine that reports TurnStarted, a GOAT call that races ahead of the event
+    // waits for it and then counts for the run the event names.
+    let t = setup(FakeScript {
+        turn_started_ms: 300,
+        ..manual()
+    })
+    .await;
+    let bot = main_bot(&t);
+    send(&t, &bot, "bind", "work", InputMode::Followup).await;
+    turn_recorded(&t, &bot).await;
+    let grant = t.host.grant(&latest_token(&t, &bot)).unwrap();
+    let host = t.host.clone();
+    let call = tokio::spawn(async move { host.caller(&grant).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!call.is_finished(), "held until TurnStarted");
+    let me = call.await.unwrap().expect("bound once TurnStarted arrives");
+    assert_eq!(
+        Some(me.run_id),
+        t.host.store().fold(&bot).unwrap().active_run_id
+    );
+}
+
+#[tokio::test]
+async fn a_call_waiting_for_a_start_the_engine_declines_is_refused() {
+    let t = setup(FakeScript {
+        turn_start_ms: 300,
+        ..manual()
+    })
+    .await;
+    let bot = main_bot(&t);
+    t.fake.push_turn_result(
+        &bot,
+        goat2_host::engine::TurnStartResult::Declined {
+            reason: "busy".into(),
+        },
+    );
+    send(&t, &bot, "declined", "work", InputMode::Followup).await;
+    eventually("the engine started", || {
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Start { thread_id, .. } if thread_id == &bot))
+    })
+    .await;
+    let grant = t.host.grant(&latest_token(&t, &bot)).unwrap();
+    // Give begin_run a moment to open the gate (start_turn then takes 300 ms to decline).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    let host = t.host.clone();
+    let call = tokio::spawn(async move { host.caller(&grant).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!call.is_finished(), "held while the start is in flight");
+    let refused = call.await.unwrap().unwrap_err();
+    assert_eq!(refused.reason, "no_active_run");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "refused at the decline, not at the hold bound"
+    );
+}
+
+#[tokio::test]
+async fn a_call_early_in_a_long_start_guard_is_refused_and_a_later_one_is_bound() {
+    // A call from an older turn the driver is still waiting out (here: TurnStarted 3 s late,
+    // past the 2 s hold) does not count for the new run.
+    let t = setup(FakeScript {
+        turn_started_ms: 3000,
+        ..manual()
+    })
+    .await;
+    let bot = main_bot(&t);
+    send(&t, &bot, "guard", "work", InputMode::Followup).await;
+    turn_recorded(&t, &bot).await;
+    let grant = t.host.grant(&latest_token(&t, &bot)).unwrap();
+    let refused = t.host.caller(&grant).await.unwrap_err();
+    assert_eq!(refused.reason, "no_active_run");
+    // The refusal took the 2 s hold; TurnStarted comes at 3 s.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let me = t
+        .host
+        .caller(&grant)
+        .await
+        .expect("bound after TurnStarted");
+    assert_eq!(
+        Some(me.run_id),
+        t.host.store().fold(&bot).unwrap().active_run_id
+    );
+}
+
+#[tokio::test]
+async fn a_turn_that_finishes_without_turn_started_refuses_the_waiting_call() {
+    let t = setup(FakeScript {
+        skip_turn_started: true,
+        ..manual()
+    })
+    .await;
+    let bot = main_bot(&t);
+    send(&t, &bot, "never-ran", "work", InputMode::Followup).await;
+    turn_recorded(&t, &bot).await;
+    let grant = t.host.grant(&latest_token(&t, &bot)).unwrap();
+    let host = t.host.clone();
+    let call = tokio::spawn(async move { host.caller(&grant).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!call.is_finished());
+    assert!(t.fake.finish_turn(&bot, "stopped before it ran"));
+    let refused = call.await.unwrap().unwrap_err();
+    assert_eq!(refused.reason, "no_active_run");
+}
+
+#[tokio::test]
+async fn turn_started_before_the_answer_binds_a_call_while_start_turn_is_in_flight() {
+    // Codex's usual order: TurnStarted arrives while start_turn has not answered yet.
+    let t = setup(FakeScript {
+        turn_start_ms: 500,
+        ..manual()
+    })
+    .await;
+    let bot = main_bot(&t);
+    send(&t, &bot, "in-flight", "work", InputMode::Followup).await;
+    turn_recorded(&t, &bot).await;
+    let grant = t.host.grant(&latest_token(&t, &bot)).unwrap();
+    let started = Instant::now();
+    let me = t
+        .host
+        .caller(&grant)
+        .await
+        .expect("bound by the early TurnStarted");
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "bound before the answer"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let again = t
+        .host
+        .caller(&grant)
+        .await
+        .expect("still bound after Accepted");
+    assert_eq!(me.run_id, again.run_id);
+    assert_eq!(
+        Some(me.run_id),
+        t.host.store().fold(&bot).unwrap().active_run_id
+    );
+}
+
+#[tokio::test]
+async fn a_turn_started_for_another_run_binds_nothing() {
+    let t = setup(FakeScript {
+        turn_started_ms: 1000,
+        ..manual()
+    })
+    .await;
+    let bot = main_bot(&t);
+    send(&t, &bot, "stray", "work", InputMode::Followup).await;
+    turn_recorded(&t, &bot).await;
+    assert!(t.fake.emit(
+        &bot,
+        goat2_host::engine::EngineEvent::TurnStarted {
+            run_id: goat2_contracts::RunId::new("run_not_this_one"),
+            turn: goat2_contracts::EngineTurnRef {
+                driver: goat2_contracts::EngineDriver::Codex,
+                id: "native".into(),
+            },
+        }
+    ));
+    let grant = t.host.grant(&latest_token(&t, &bot)).unwrap();
+    let host = t.host.clone();
+    let call = tokio::spawn(async move { host.caller(&grant).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !call.is_finished(),
+        "a stray TurnStarted does not bind the run"
+    );
+    let me = call.await.unwrap().expect("the real TurnStarted binds it");
+    assert_eq!(
+        Some(me.run_id),
+        t.host.store().fold(&bot).unwrap().active_run_id
+    );
+}
+
+#[tokio::test]
+async fn a_continuation_start_on_an_engine_that_reports_turn_started_binds_at_once() {
+    // The TurnStarted promise covers start_turn only: a continuation run publishes early.
+    let t = setup(FakeScript {
+        turn_start_ms: 300,
+        ..manual()
+    })
+    .await;
+    let bot = main_bot(&t);
+    send(&t, &bot, "first", "work", InputMode::Followup).await;
+    turn_recorded(&t, &bot).await;
+    assert!(t.fake.finish_turn(&bot, "done"));
+    eventually("idle", || !running(&t, &bot)).await;
+    assert!(t.fake.emit(
+        &bot,
+        goat2_host::engine::EngineEvent::ContinuationRequested {
+            key: "wake-1".into(),
+            text: "background work finished".into(),
+        }
+    ));
+    eventually("the continuation started", || {
+        t.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Continuation { .. }))
+    })
+    .await;
+    let grant = t.host.grant(&latest_token(&t, &bot)).unwrap();
+    let started = Instant::now();
+    t.host
+        .caller(&grant)
+        .await
+        .expect("published when the continuation starts");
+    assert!(started.elapsed() < Duration::from_millis(1000));
 }
 
 /// Lane D parity P1: an engine approval carries its card with status Waiting; the host logs the

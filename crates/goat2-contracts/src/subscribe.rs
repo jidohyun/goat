@@ -82,6 +82,12 @@ pub enum ResetReason {
     rename_all_fields = "camelCase"
 )]
 pub enum ClientFrame {
+    /// Subscribe to the entire live fleet snapshot, on subscribe and on change.
+    #[serde(deserialize_with = "closed_subscribe_fleet")]
+    #[schemars(extend("additionalProperties" = false))]
+    SubscribeFleet {
+        sub_id: String,
+    },
     SubscribeProviders {
         sub_id: String,
     },
@@ -354,6 +360,34 @@ pub enum ClientFrame {
     ResyncItem {
         sub_id: String,
         item_id: ItemId,
+    },
+    /// A thread's changed files for one Changes tab scope, without patches (lane P3-D). Answer:
+    /// `vcs_diff` with the same `reqId`, or `error` naming it. `runId` picks a turn for the `turn`
+    /// scope (the latest when absent). `ignoreWhitespace` defaults to true (v1 `getTurnDiff`).
+    VcsDiff {
+        req_id: String,
+        thread_id: ThreadId,
+        scope: crate::vcs::DiffScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        run_id: Option<RunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ignore_whitespace: Option<bool>,
+    },
+    /// The patch of some files between two commits a `vcs_diff` answer named (`from`, `to`);
+    /// `paths` are repository-relative, a renamed file lists its old and new path. Answer:
+    /// `vcs_patch` with the same `reqId`, or `error` naming it.
+    VcsPatch {
+        req_id: String,
+        thread_id: ThreadId,
+        from: String,
+        to: String,
+        #[schemars(length(max = 2000))]
+        paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ignore_whitespace: Option<bool>,
     },
     /// Start a terminal for a thread (lane P3-T). `cwd` defaults to the thread's folder, `shell`
     /// (program and arguments) to the machine's shell. Answer: `command_result` with `terminal`.
@@ -1158,6 +1192,11 @@ pub struct CommandError {
 )]
 #[allow(clippy::large_enum_variant)] // Keep the established command_result Rust API.
 pub enum HostFrame {
+    /// Entire live fleet snapshot, sent on subscribe and whenever it changes; never stored.
+    Fleet {
+        sub_id: String,
+        snapshot: crate::FleetSnapshot,
+    },
     /// Whole, live, non-persisted host status snapshot.
     HostStatus {
         sub_id: String,
@@ -1253,7 +1292,7 @@ pub enum HostFrame {
     },
     /// A tool item that started and is still running (v1 turn item with status `running`), so its
     /// row can show live output (`text_append` with `streamKind` `command_output`). Not stored.
-    /// Contract for the forwarding host (not sent yet: the forwarding lane is owner decision 901a1174):
+    /// Contract for the forwarding host (not sent yet; P3-R builds the forwarding, owner decision):
     /// send it when a tool item starts, resend it for every still-running item on subscribe and
     /// resync, like streaming text; `item.completed` with the same item id supersedes it (the UI
     /// drops the live item).
@@ -1286,6 +1325,18 @@ pub enum HostFrame {
         thread_id: ThreadId,
         lines: Vec<LogLine>,
         has_more: bool,
+    },
+    /// Answer to [ClientFrame::VcsDiff] (lane P3-D).
+    VcsDiff {
+        req_id: String,
+        thread_id: ThreadId,
+        diff: crate::vcs::DiffList,
+    },
+    /// Answer to [ClientFrame::VcsPatch] (lane P3-D).
+    VcsPatch {
+        req_id: String,
+        thread_id: ThreadId,
+        patch: crate::vcs::DiffPatch,
     },
     Error {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1389,6 +1440,7 @@ macro_rules! closed_frame {
     };
 }
 
+closed_frame!(closed_subscribe_fleet, String, { sub_id: String }, |r: Raw| r.sub_id);
 closed_frame!(closed_subscribe_host_status, String, { sub_id: String }, |r: Raw| r.sub_id);
 closed_frame!(closed_subscribe_projects, String, { sub_id: String }, |r: Raw| r.sub_id);
 closed_frame!(closed_retry_thread, (String, String, ThreadId), {

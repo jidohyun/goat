@@ -6,13 +6,14 @@ export type {
   RequestOpened, RequestOutcome, RequestOutcomeKnown, RunOutcome, ThreadCard, ThreadCursor, ThreadId, ThreadStatus, TurnItem,
   ContentStreamKind, ThreadTokenUsageSnapshot, HostSettings, HostPressureLevel, HostPressureSignal, HostPressureReasonLevel, HostPressure, HostPressureReason, HostDiskPressure, HostAdmission, TerminalCursor, TerminalSummary,
   WorkspaceEntry, WorkspaceEntryKind, WorkspaceListing,
+  DiffFileStat, DiffList, DiffListState, DiffPatch, DiffScope, TurnCheckpoint,
 } from "@goat2/contracts-rs";
 import type { ClientFrame, HostFrame, LogLine } from "@goat2/contracts-rs";
 
 export type FrameOf<U, T extends string> = Extract<U, { type: T }>;
 export type CommandFrame = Exclude<
   ClientFrame,
-  { type: "subscribe_cards" | "subscribe_thread" | "subscribe_terminal" | "subscribe_projects" | "subscribe_host_status" | "subscribe_workspace" | "terminal_input" | "terminal_resize" | "unsubscribe" | "read_page" | "resync_item" | "pong" }
+  { type: "subscribe_cards" | "subscribe_thread" | "subscribe_terminal" | "subscribe_projects" | "subscribe_host_status" | "subscribe_workspace" | "subscribe_fleet" | "terminal_input" | "terminal_resize" | "unsubscribe" | "read_page" | "vcs_diff" | "vcs_patch" | "resync_item" | "pong" }
 >;
 export type CommandType = CommandFrame["type"];
 /** A command without the correlation ids; the client adds reqId and clientRequestId. */

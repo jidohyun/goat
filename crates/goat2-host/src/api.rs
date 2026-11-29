@@ -105,6 +105,12 @@ pub trait WsHost: Send + Sync + 'static {
     ) -> Result<tokio::sync::watch::Receiver<Vec<goat2_contracts::Project>>, String> {
         Err("this feed is not available yet".to_owned())
     }
+    /// Host settings, current value and every change; None = this host serves no settings.
+    fn watch_settings(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<goat2_contracts::HostSettings>> {
+        None
+    }
     /// The live host status (lane C's host_status frame): pressure, disk and admission. None =
     /// this host serves no host status.
     fn host_status(&self) -> Option<HostStatusValue> {
@@ -112,6 +118,11 @@ pub trait WsHost: Send + Sync + 'static {
     }
     /// Wakes whenever [WsHost::host_status] may have changed.
     fn watch_host_status(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+    /// The providers list as it is now, without subscribing (subscribing starts the initial
+    /// probes).
+    fn current_providers(&self) -> crate::providers::ProviderList {
         None
     }
     /// Record how long the host itself was stalled, so silent-connection checks can ignore it.
@@ -135,6 +146,12 @@ pub trait WsHost: Send + Sync + 'static {
     fn terminals(&self) -> Option<Arc<crate::terminal::TerminalService>> {
         None
     }
+    /// Turn checkpoints and Changes tab diffs (lane P3-D); `None` = this host serves no `vcs_*`
+    /// frames.
+    fn checkpoints(&self) -> Option<Arc<crate::checkpoint::CheckpointService>> {
+        None
+    }
+
     /// The host's files service (lane P3-F): folder listings and open-folder watches. Every host
     /// shares the process's one service; it watches nothing until a Files tab asks.
     fn files(&self) -> Arc<crate::files::FilesService> {

@@ -4,6 +4,7 @@
 // pretends an engine ran: a demo run answers that no engine is connected.
 import type { ConnectionState, Transport } from "./transport.ts";
 import { isKnownTurnItem } from "@goat2/contracts-rs";
+import type { Project } from "@goat2/contracts-rs";
 import type { FakeProviders } from "./fakeProviders.ts";
 import { FakeTerminals } from "./fakeTerminals.ts";
 import { listFakeRefs, type FakeRepo } from "./fakeRefs.ts";
@@ -22,6 +23,10 @@ export interface FakeWorld {
   threads: Record<string, FakeThread>;
   /** Provider scenes (fakeProviders.ts); without it the host serves an empty provider list and refuses provider commands. */
   providers?: FakeProviders;
+  /** subscribe_projects (P3-T project scripts, demoWorld.ts withProjectScripts): the projects served; none when absent. */
+  projects?: Project[];
+  /** subscribe_projects refused like goat2-host before lane P5-P's projects module (ws/mod.rs not_available). */
+  projectsRefused?: string;
   /** list_refs: repository folder (absolute) -> its refs. Any other folder answers isRepo: false, as the real host does
    * for a folder outside a repository. */
   refs?: Record<string, FakeRepo>;
@@ -37,6 +42,11 @@ export interface FakeOptions {
 }
 
 let cardSeqCounter = 1000;
+/** goat2-host's refusal while the session's TUI is open (core/actor.rs check_tui_free). */
+const TUI_HOLDS = "This session is open in the terminal. Close it or send from there.";
+/** Where the demo machine's CLIs live: goat2-host lists a TUI terminal's program by the absolute path it resolved
+ * (terminal/service.rs info: hc's [launcher, --terminal-tui, program] shown as program + display args). */
+export const FAKE_TUI_PROGRAMS = { codex: "/opt/homebrew/bin/codex", claudeAgent: "/opt/homebrew/bin/claude" } as const;
 
 type AuthResponse = Extract<ClientFrame, { type: "provider_auth_respond" }>["response"];
 /** Credentials values and terminal data are secrets: keep the shape, never the values. */
@@ -93,6 +103,7 @@ export class FakeHost implements Transport {
   private settingsSubs = new Set<string>();
   private projectSubs = new Set<string>();
   private hostStatusSubs = new Set<string>();
+  private fleetSubs = new Set<string>();
   private settings: HostSettings = { goatBotAlerts: "needs_you" };
   readonly terminals = new FakeTerminals({
     schedule: (run) => this.schedule(run),
@@ -101,6 +112,8 @@ export class FakeHost implements Transport {
   // rerun: a state-free command (handoff_take_over) reserves its key for conflict checks but is never replayed.
   private results = new Map<string, { args: string; result: Omit<CommandResult, "reqId">; rerun?: boolean }>();
   private terminalOpens = new Map<string, { args: string; result: Omit<CommandResult, "reqId"> }>();
+  /** P3-T TUI hand-off: the TUI terminal holding each thread's session (released when it ends or is closed). */
+  private tuiTerminals = new Map<string, string>();
   private readonly opts: Required<FakeOptions>;
   private closed = false;
   readonly world: FakeWorld;
@@ -119,10 +132,16 @@ export class FakeHost implements Transport {
   close() { this.closed = true; this.drop(); }
   /** Tests: drop the connection (frames in flight are lost). */
   drop() {
-    this.cardSubs.clear(); this.threadSubs.clear(); this.projectSubs.clear(); this.hostStatusSubs.clear(); this.terminals.resetConnection();
+    this.cardSubs.clear(); this.threadSubs.clear(); this.projectSubs.clear(); this.hostStatusSubs.clear(); this.fleetSubs.clear(); this.terminals.resetConnection();
     this.setState("closed");
   }
   reconnect() { this.setState("open"); }
+  /** Tests: the thread's native engine session (the real host sets it when the engine starts a session). */
+  setEngineRef(threadId: string, engineRef: ThreadCard["engineRef"]) {
+    const t = this.world.threads[threadId];
+    if (!t) throw new Error(`No fake thread ${threadId}`);
+    this.touch(t, { engineRef });
+  }
   private setState(s: ConnectionState) {
     this.state = s;
     for (const cb of this.stateCbs) cb(s);
@@ -173,6 +192,7 @@ export class FakeHost implements Transport {
         this.settingsSubs.delete(frame.subId);
         this.projectSubs.delete(frame.subId);
         this.hostStatusSubs.delete(frame.subId);
+        this.fleetSubs.delete(frame.subId);
         return;
       // The demo host has no inbox items or bot attention events; settings are served from memory.
       case "subscribe_inbox":
@@ -194,9 +214,20 @@ export class FakeHost implements Transport {
           admission: { running: 0, waiting: 0, waitingThreadIds: [], maxRuns: null } });
         return;
       }
+      case "subscribe_fleet": {
+        this.fleetSubs.add(frame.subId);
+        this.emit({ type: "fleet", subId: frame.subId, snapshot: { machines: [
+          { status: { machine: { nodeId: "demo-local", name: "This device" }, state: "online" } },
+        ] } });
+        return;
+      }
       case "subscribe_projects":
+        if (this.world.projectsRefused !== undefined) {
+          this.emit({ type: "error", subId: frame.subId, code: "not_available", message: this.world.projectsRefused });
+          return;
+        }
         this.projectSubs.add(frame.subId);
-        this.emit({ type: "projects", subId: frame.subId, projects: [] });
+        this.emit({ type: "projects", subId: frame.subId, projects: this.world.projects ?? [] });
         return;
       case "read_page": {
         const t = this.world.threads[frame.threadId];
@@ -205,6 +236,15 @@ export class FakeHost implements Transport {
         this.emit({ type: "page", reqId: frame.reqId, threadId: frame.threadId, lines: page, hasMore: older.length > page.length });
         return;
       }
+      // The demo host has no git folders: the Changes tab shows its "not a git repository" state.
+      case "vcs_diff":
+        this.emit({ type: "vcs_diff", reqId: frame.reqId, threadId: frame.threadId, diff: {
+          scope: frame.scope, state: "not_repository", files: [], totals: { count: 0, additions: 0, deletions: 0 }, turns: [],
+          message: "The demo host has no git folders." } });
+        return;
+      case "vcs_patch":
+        this.emit({ type: "error", reqId: frame.reqId, code: "not_repository", message: "The demo host has no git folders." });
+        return;
       case "subscribe_providers": {
         // Provider scenes serve fakeProviders.ts; a world without one has no provider instances (empty state).
         const subId = frame.subId;
@@ -317,6 +357,38 @@ export class FakeHost implements Transport {
   }
 
   private ok(value: CommandValue = {}): Omit<CommandResult, "reqId"> { return { type: "command_result", ok: true, value }; }
+
+  /** Like goat2-host (core/actor.rs check_tui_free): the thread's session is held while its TUI terminal runs. */
+  private tuiHolds(threadId: string): boolean {
+    const terminalId = this.tuiTerminals.get(threadId);
+    if (terminalId === undefined) return false;
+    if (this.terminals.live(terminalId)) return true;
+    this.tuiTerminals.delete(threadId);
+    return false;
+  }
+
+  /** terminal_open_tui with goat2-host's refusals in its order and words (commands.rs grid check, actor.rs open_tui). */
+  private openTui(frame: Extract<ClientFrame, { type: "terminal_open_tui" }>): Omit<CommandResult, "reqId"> {
+    if (!frame.cols || !frame.rows) return this.fail("invalid_request", "cols and rows must be at least 1");
+    const t = this.world.threads[frame.threadId];
+    if (!t) return this.fail("thread_not_found", "No such thread.");
+    if (this.activeRun(t) || this.queued(t).length || this.openRequestIds(t).size) {
+      return this.fail("not_allowed", "Wait for the current run and queued or background work to finish before opening the session in the terminal.");
+    }
+    if (this.tuiHolds(t.card.id)) return this.fail("not_allowed", TUI_HOLDS);
+    const native = t.card.engineRef;
+    if (!native) return this.fail("not_allowed", "Send a message in this thread to create an engine session first.");
+    if (native.driver !== "codex" && native.driver !== "claudeAgent") return this.fail("not_available", "This engine has no terminal UI to resume");
+    // The summary as goat2-host lists it: argv[0] the program's absolute path, then the display arguments ("resume <id>"
+    // for Codex, "--resume <id>" for Claude; tui_tests.rs), and hc's title, empty until the program sets one
+    // (herdr-core v0.1.22 terminals.rs creates the record with an empty title; only an OSC title changes it).
+    const shell = [FAKE_TUI_PROGRAMS[native.driver], native.driver === "codex" ? "resume" : "--resume", native.id];
+    const terminal = this.terminals.open({ threadId: t.card.id, cols: frame.cols, rows: frame.rows, shell }, t.card.engine.cwd, {
+      title: "", banner: `GOAT demo terminal UI: ${shell.join(" ")}\r\n`,
+    });
+    this.tuiTerminals.set(t.card.id, terminal.terminalId);
+    return this.ok({ threadId: t.card.id, terminal });
+  }
   private fail(reason: "thread_not_found" | "request_not_found" | "not_queued" | "invalid_request" | "not_allowed" | "stale_run" | "not_available", message: string): Omit<CommandResult, "reqId"> {
     const code = reason === "not_available" ? "unavailable" as const : reason === "stale_run" ? "conflict" as const : reason === "not_queued" ? "failed_precondition" as const : reason === "invalid_request" ? "invalid_request" as const : reason === "not_allowed" ? "permission_denied" as const : "not_found" as const;
     return { type: "command_result", ok: false, error: { code, reason, message, retryable: false } };
@@ -326,7 +398,7 @@ export class FakeHost implements Transport {
     const now = this.opts.now();
     switch (frame.type) {
       case "terminal_open_tui":
-        return this.unavailable("not_available", "unavailable", "Session hand-off is not available in the demo host.");
+        return this.openTui(frame);
       case "terminal_list":
         return this.ok({ threadId: frame.threadId, terminals: this.terminals.list(frame.threadId) });
       case "terminal_close":
@@ -341,6 +413,7 @@ export class FakeHost implements Transport {
         if (frame.workspaceStrategy !== undefined) return this.fail("not_available", "Workspace strategy is not available.");
         const t = this.world.threads[frame.threadId];
         if (!t) return this.fail("thread_not_found", "No such thread.");
+        if (this.tuiHolds(t.card.id)) return this.fail("not_allowed", TUI_HOLDS);
         const inputId = `in-${frame.clientRequestId}`;
         this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: frame.mode, text: frame.text, clientRequestId: frame.clientRequestId, ...(frame.attachments ? { attachments: frame.attachments.map(({ blob, ...attachment }) => ({ ...attachment, ...(blob == null ? {} : { blob }) })) } : {}) });
         if (!this.activeRun(t)) this.startDemoRun(t, [inputId]);
@@ -381,6 +454,8 @@ export class FakeHost implements Transport {
       case "resume_queue": {
         const t = this.world.threads[frame.threadId];
         if (!t) return this.fail("thread_not_found", "No such thread.");
+        // goat2-host keeps the queue held while the session's TUI runs (core/actor.rs ResumeQueue: check_tui_free).
+        if (this.tuiHolds(t.card.id)) return this.fail("not_allowed", TUI_HOLDS);
         const q = this.queued(t);
         if (!this.activeRun(t) && q.length) this.startDemoRun(t, [q[0]!]);
         return this.ok({ threadId: t.card.id });
