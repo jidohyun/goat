@@ -1,5 +1,5 @@
 {
-  "$comment": "The single secret redaction ruleset (lane P3-V, owner decision 2026-11-29). Data only: two thin engines read it, packages/secret-redaction/src/index.ts (TypeScript, P3-B applies it at capture to snapshots, logs and mirrors) and crates/goat2-host/src/secrets/redact.rs (host logs, via include_str). Both must pass packages/secret-redaction/fixtures.json unchanged: any edit here needs a fixture there, and both test suites run it. Patterns use the syntax JavaScript RegExp and the Rust regex crate share (no lookaround, no backreferences, no \\s, \\w, \\b or '.', only explicit ASCII classes, so both engines match the same characters; '^' with flag m is used only after LF); flags are given separately. Sources: GOAT v1 916b5ccc1b2 apps/server/src/preview/PreviewPrivateMode.ts:20-29 (secret fields), apps/server/src/preview/inPageFetch.ts:236-256 (SECRET_NAME, header lines, JSON pairs, Bearer/Basic).",
+  "$comment": "The single secret redaction ruleset (lane P3-V, owner decision 2026-11-29). Data only: two thin engines read it, packages/secret-redaction/src/index.ts (TypeScript, P3-B applies it at capture to snapshots, logs and mirrors) and crates/goat2-host/src/secrets/redact.rs (host logs, via include_str). Both must pass packages/secret-redaction/fixtures.json unchanged: any edit here needs a fixture there, and both test suites run it. Pattern dialect, so both engines match the same characters: ASCII only (JavaScript RegExp without the u flag; Rust regex::bytes with Unicode off), flag i is ASCII case folding, no m flag (line starts are written as (^|[\\r\\n])), no lookaround, no backreferences, no \\s, \\w, \\b or '.'. Sources: GOAT v1 916b5ccc1b2 apps/server/src/preview/PreviewPrivateMode.ts:20-29 (secret fields), apps/server/src/preview/inPageFetch.ts:236-256 (SECRET_NAME, header lines, JSON pairs, Bearer/Basic).",
   "version": 1,
   "replacement": "[REDACTED]",
   "fields": {
@@ -26,17 +26,18 @@
     {
       "id": "header-line",
       "kind": "regex",
-      "pattern": "^([ \\t]*(?:proxy-)?(?:authorization|cookie|set-cookie)[ \\t]*:)[^\\r\\n]*",
-      "flags": "im",
+      "pattern": "(^|[\\r\\n])([ \\t]*(?:proxy-)?(?:authorization|cookie|set-cookie)[ \\t]*:)[^\\r\\n]*",
+      "flags": "i",
       "keep": [
-        1
+        1,
+        2
       ],
       "separator": " "
     },
     {
       "id": "json-secret-pair",
       "kind": "named",
-      "pattern": "(\"((?:[^\"\\\\]|\\\\.)*)\"[ \\t]*:[ \\t]*)\"(?:[^\"\\\\]|\\\\.)*\"",
+      "pattern": "(\"((?:[^\"\\\\]|\\\\[^\\r\\n])*)\"[ \\t\\r\\n]*:[ \\t\\r\\n]*)\"(?:[^\"\\\\]|\\\\[^\\r\\n])*\"",
       "flags": "",
       "nameGroup": 2,
       "keep": [
@@ -47,13 +48,14 @@
     {
       "id": "query-secret-param",
       "kind": "named",
-      "pattern": "([?&;]([^=&#\\t\\n\\f\\r ]+)=)[^&#\\t\\n\\f\\r ]+",
+      "pattern": "([?&;]([^=&;#\\t\\n\\f\\r ]+)=)[^&;#\\t\\n\\f\\r ]+",
       "flags": "",
       "nameGroup": 2,
       "keep": [
         1
       ],
-      "wrap": ""
+      "wrap": "",
+      "decodeName": "percent-ascii"
     },
     {
       "id": "bearer-basic",
@@ -129,14 +131,19 @@
     {
       "id": "card-number",
       "kind": "luhn",
-      "pattern": "(^|[^0-9])((?:[0-9][ -]?){11,18}[0-9])",
+      "pattern": "(^|[^0-9])([0-9]{4}(?:[ -][0-9]{4}){3}|[0-9]{4}[ -][0-9]{6}[ -][0-9]{4,5}|[0-9]{13,19})([^0-9]|$)",
       "flags": "",
       "keep": [
         1
       ],
+      "after": [
+        3
+      ],
       "digitsGroup": 2,
-      "minDigits": 12,
-      "maxDigits": 19
+      "minDigits": 13,
+      "maxDigits": 19,
+      "issuerPrefix": "^(?:4|5[1-5]|2[2-7]|3[47]|3[0689]|6[0-9])",
+      "repeat": true
     }
   ]
 }

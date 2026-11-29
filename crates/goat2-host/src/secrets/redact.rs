@@ -8,7 +8,7 @@
 
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::bytes::{Captures, Regex};
 use serde::Deserialize;
 
 /// The ruleset, as committed (workspace-relative path, checked by a test).
@@ -17,6 +17,8 @@ pub const RULES_JSON: &str = include_str!("../../../../packages/secret-redaction
 pub const FIXTURES_JSON: &str = include_str!("../../../../packages/secret-redaction/fixtures.json");
 /// The workspace-relative path of [RULES_JSON].
 pub const RULES_PATH: &str = "packages/secret-redaction/rules.json";
+/// Runs of a repeating rule before it must have settled (each run only removes digits).
+const MAX_REPEATS: usize = 8;
 
 #[derive(Deserialize)]
 struct Rules {
@@ -60,32 +62,42 @@ enum TextRule {
         name_group: usize,
         keep: Vec<usize>,
         wrap: String,
+        #[serde(default)]
+        decode_name: Option<String>,
     },
     Luhn {
         pattern: String,
         flags: String,
         keep: Vec<usize>,
+        after: Vec<usize>,
         digits_group: usize,
         min_digits: usize,
         max_digits: usize,
+        issuer_prefix: String,
+        #[serde(default)]
+        repeat: bool,
     },
 }
 
-/// JavaScript flags (i, m) as an inline Rust prefix; the rules use no other flag.
+/// The rules' dialect (rules.json comment): ASCII only, so Unicode is off and flag i folds ASCII
+/// case only, as JavaScript RegExp without the u flag does. No other flag is used.
 fn compile(pattern: &str, flags: &str) -> Regex {
-    let mut prefix = String::new();
+    // Flags before the minus are on, after it off: `(?i-u)`.
+    let mut prefix = String::from("(?");
     for flag in flags.chars() {
         match flag {
-            'i' | 'm' => prefix.push(flag),
+            'i' => prefix.push('i'),
             other => panic!("rules.json uses an unsupported regex flag {other:?}"),
         }
     }
-    let full = if prefix.is_empty() {
-        pattern.to_owned()
-    } else {
-        format!("(?{prefix}){pattern}")
-    };
-    Regex::new(&full).expect("rules.json patterns compile")
+    prefix.push_str("-u)");
+    Regex::new(&format!("{prefix}{pattern}")).expect("rules.json patterns compile")
+}
+
+struct CompiledRule {
+    rule: TextRule,
+    regex: Regex,
+    issuer: Option<Regex>,
 }
 
 struct Compiled {
@@ -94,7 +106,7 @@ struct Compiled {
     field_autocomplete: Vec<String>,
     name_or_id: bool,
     secret_name: Regex,
-    text: Vec<(TextRule, Regex)>,
+    text: Vec<CompiledRule>,
 }
 
 static RULES: LazyLock<Compiled> = LazyLock::new(|| {
@@ -103,12 +115,22 @@ static RULES: LazyLock<Compiled> = LazyLock::new(|| {
         .text
         .into_iter()
         .map(|rule| {
-            let regex = match &rule {
-                TextRule::Regex { pattern, flags, .. }
-                | TextRule::Named { pattern, flags, .. }
-                | TextRule::Luhn { pattern, flags, .. } => compile(pattern, flags),
+            let (regex, issuer) = match &rule {
+                TextRule::Regex { pattern, flags, .. } | TextRule::Named { pattern, flags, .. } => {
+                    (compile(pattern, flags), None)
+                }
+                TextRule::Luhn {
+                    pattern,
+                    flags,
+                    issuer_prefix,
+                    ..
+                } => (compile(pattern, flags), Some(compile(issuer_prefix, ""))),
             };
-            (rule, regex)
+            CompiledRule {
+                rule,
+                regex,
+                issuer,
+            }
         })
         .collect();
     Compiled {
@@ -117,13 +139,13 @@ static RULES: LazyLock<Compiled> = LazyLock::new(|| {
             .fields
             .types
             .iter()
-            .map(|t| t.to_lowercase())
+            .map(|t| t.to_ascii_lowercase())
             .collect(),
         field_autocomplete: rules
             .fields
             .autocomplete
             .iter()
-            .map(|t| t.to_lowercase())
+            .map(|t| t.to_ascii_lowercase())
             .collect(),
         name_or_id: rules.fields.name_or_id_matches_secret_name,
         secret_name: compile(&rules.secret_name.pattern, &rules.secret_name.flags),
@@ -150,11 +172,15 @@ pub fn is_sensitive_field(field: &FieldAttributes) -> bool {
     if field
         .r#type
         .as_deref()
-        .is_some_and(|t| rules.field_types.contains(&t.to_lowercase()))
+        .is_some_and(|t| rules.field_types.contains(&t.to_ascii_lowercase()))
     {
         return true;
     }
-    let autocomplete = field.autocomplete.as_deref().unwrap_or("").to_lowercase();
+    let autocomplete = field
+        .autocomplete
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     // HTML space separators (the TS engine splits on the same set).
     if autocomplete
         .split(['\t', '\n', '\u{c}', '\r', ' '])
@@ -166,17 +192,39 @@ pub fn is_sensitive_field(field: &FieldAttributes) -> bool {
         && [&field.name, &field.id]
             .into_iter()
             .flatten()
-            .any(|value| rules.secret_name.is_match(value))
+            .any(|value| rules.secret_name.is_match(value.as_bytes()))
 }
 
 /// Whether a name (a field, header, JSON key or query parameter) names a credential.
 pub fn is_secret_name(name: &str) -> bool {
-    RULES.secret_name.is_match(name)
+    RULES.secret_name.is_match(name.as_bytes())
 }
 
-fn luhn(digits: &str) -> bool {
+/// %XX escapes decoded only where they encode ASCII; anything else stays as written (as the TS
+/// engine does).
+fn decode_percent_ascii(value: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        if value[i] == b'%'
+            && i + 2 < value.len()
+            && let (Some(hi), Some(lo)) = (hex(value[i + 1]), hex(value[i + 2]))
+            && hi < 8
+        {
+            out.push(hi * 16 + lo);
+            i += 3;
+            continue;
+        }
+        out.push(value[i]);
+        i += 1;
+    }
+    out
+}
+
+fn luhn(digits: &[u8]) -> bool {
     let sum: u32 = digits
-        .bytes()
+        .iter()
         .rev()
         .enumerate()
         .map(|(i, b)| {
@@ -193,58 +241,109 @@ fn luhn(digits: &str) -> bool {
     sum.is_multiple_of(10)
 }
 
-fn kept(caps: &regex::Captures<'_>, keep: &[usize]) -> String {
-    keep.iter()
-        .map(|&g| caps.get(g).map_or("", |m| m.as_str()))
-        .collect()
+fn kept(caps: &Captures<'_>, keep: &[usize], out: &mut Vec<u8>) {
+    for &g in keep {
+        if let Some(m) = caps.get(g) {
+            out.extend_from_slice(m.as_bytes());
+        }
+    }
 }
 
-/// Replaces every secret the ruleset recognises in `text` with the replacement marker.
-pub fn redact_text(text: &str) -> String {
-    let rules = &*RULES;
-    let mut out = text.to_owned();
-    for (rule, regex) in &rules.text {
-        out = regex
-            .replace_all(&out, |caps: &regex::Captures<'_>| match rule {
+fn apply_rule(
+    text: &[u8],
+    compiled: &CompiledRule,
+    replacement: &[u8],
+    secret_name: &Regex,
+) -> Vec<u8> {
+    compiled
+        .regex
+        .replace_all(text, |caps: &Captures<'_>| {
+            let mut out = Vec::new();
+            match &compiled.rule {
                 TextRule::Regex {
                     keep, separator, ..
-                } => format!("{}{separator}{}", kept(caps, keep), rules.replacement),
+                } => {
+                    kept(caps, keep, &mut out);
+                    out.extend_from_slice(separator.as_bytes());
+                    out.extend_from_slice(replacement);
+                }
                 TextRule::Named {
                     name_group,
                     keep,
                     wrap,
+                    decode_name,
                     ..
                 } => {
-                    let name = caps.get(*name_group).map_or("", |m| m.as_str());
-                    if rules.secret_name.is_match(name) {
-                        format!("{}{wrap}{}{wrap}", kept(caps, keep), rules.replacement)
+                    let raw = caps.get(*name_group).map_or(&b""[..], |m| m.as_bytes());
+                    let name = match decode_name.as_deref() {
+                        Some("percent-ascii") => decode_percent_ascii(raw),
+                        _ => raw.to_vec(),
+                    };
+                    if secret_name.is_match(&name) {
+                        kept(caps, keep, &mut out);
+                        out.extend_from_slice(wrap.as_bytes());
+                        out.extend_from_slice(replacement);
+                        out.extend_from_slice(wrap.as_bytes());
                     } else {
-                        caps[0].to_owned()
+                        out.extend_from_slice(&caps[0]);
                     }
                 }
                 TextRule::Luhn {
                     keep,
+                    after,
                     digits_group,
                     min_digits,
                     max_digits,
                     ..
                 } => {
-                    let digits: String = caps
+                    let digits: Vec<u8> = caps
                         .get(*digits_group)
-                        .map_or("", |m| m.as_str())
-                        .chars()
-                        .filter(|c| c.is_ascii_digit())
+                        .map_or(&b""[..], |m| m.as_bytes())
+                        .iter()
+                        .copied()
+                        .filter(u8::is_ascii_digit)
                         .collect();
-                    if (*min_digits..=*max_digits).contains(&digits.len()) && luhn(&digits) {
-                        format!("{}{}", kept(caps, keep), rules.replacement)
+                    let valid = (*min_digits..=*max_digits).contains(&digits.len())
+                        && compiled
+                            .issuer
+                            .as_ref()
+                            .is_none_or(|issuer| issuer.is_match(&digits))
+                        && luhn(&digits);
+                    if valid {
+                        kept(caps, keep, &mut out);
+                        out.extend_from_slice(replacement);
+                        kept(caps, after, &mut out);
                     } else {
-                        caps[0].to_owned()
+                        out.extend_from_slice(&caps[0]);
                     }
                 }
-            })
-            .into_owned();
+            }
+            out
+        })
+        .into_owned()
+}
+
+/// Replaces every secret the ruleset recognises in `text` with the replacement marker.
+pub fn redact_text(text: &str) -> String {
+    let rules = &*RULES;
+    let replacement = rules.replacement.as_bytes();
+    let mut out = text.as_bytes().to_vec();
+    for compiled in &rules.text {
+        let runs = match compiled.rule {
+            TextRule::Luhn { repeat: true, .. } => MAX_REPEATS,
+            _ => 1,
+        };
+        for _ in 0..runs {
+            let next = apply_rule(&out, compiled, replacement, &rules.secret_name);
+            if next == out {
+                break;
+            }
+            out = next;
+        }
     }
-    out
+    // Only ASCII spans are replaced and kept spans are copied whole, so the text stays UTF-8.
+    String::from_utf8(out)
+        .unwrap_or_else(|bad| String::from_utf8_lossy(bad.as_bytes()).into_owned())
 }
 
 /// The marker every redaction writes.
