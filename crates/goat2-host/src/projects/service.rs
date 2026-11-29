@@ -437,7 +437,10 @@ impl Projects {
             ops: Mutex::new(()),
             live: tokio::sync::watch::channel(Vec::new()).0,
             _owner: owner,
-            undurable: std::sync::atomic::AtomicBool::new(false),
+            // A receipt read from disk may belong to a write whose folder sync never happened (it failed
+            // before a restart, or the process died between rename and sync), so the first replay after
+            // open syncs the folder; the next fully synced write clears this too.
+            undurable: std::sync::atomic::AtomicBool::new(true),
             #[cfg(test)]
             fail_dir_sync: std::sync::atomic::AtomicBool::new(false),
         };

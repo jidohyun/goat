@@ -1283,3 +1283,37 @@ fn an_expired_receipt_no_longer_replays_or_refuses() {
         "the expired receipt was pruned by that write"
     );
 }
+
+// Review round 5: after a restart, a keyed retry of a change whose folder sync failed still syncs the
+// folder before it reports success.
+#[test]
+fn a_keyed_retry_after_a_restart_syncs_the_folder_before_replaying() {
+    let env = env();
+    let root = env.repo("a");
+    let projects = env.open();
+    projects
+        .fail_dir_sync
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = projects.create(keyed_create("p1", &root, "k1"));
+    assert!(
+        matches!(first, Err(ProjectsError::NotDurable { .. })),
+        "{first:?}"
+    );
+    drop(projects);
+    let projects = env.open();
+    // The sync still fails after the restart: the retry must not claim success.
+    projects
+        .fail_dir_sync
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let retry = projects.create(keyed_create("p1", &root, "k1"));
+    assert!(
+        matches!(retry, Err(ProjectsError::NotDurable { .. })),
+        "{retry:?}"
+    );
+    projects
+        .fail_dir_sync
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let replayed = projects.create(keyed_create("p1", &root, "k1")).unwrap();
+    assert_eq!(replayed.id, pid("p1"));
+    assert_eq!(projects.list(true).len(), 1);
+}
