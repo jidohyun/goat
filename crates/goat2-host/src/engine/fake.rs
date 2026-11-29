@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 
 use super::{
     EngineError, EngineEvent, EngineFactory, EngineHandle, EngineInput, EngineSession,
-    RequestAnswer, SessionSpec, SteerResult, TurnOutcome, TurnSettings, TurnStartResult,
+    ProgramStatus, RequestAnswer, RunningProgram, SessionSpec, SteerResult, TurnOutcome,
+    TurnSettings, TurnStartResult,
 };
 use crate::util::{new_id, now_rfc3339};
 
@@ -115,10 +116,18 @@ struct Shared {
     unknown_continuations: bool,
     /// How long start_continuation takes before it answers.
     continuation_delay: Duration,
+    /// When set, interrupt is recorded but the engine does not answer until
+    /// [FakeEngine::release_interrupts] (a Stop the engine has not acknowledged yet).
+    hold_interrupts: bool,
+    held_interrupts: Vec<(ThreadId, String)>,
     senders: HashMap<ThreadId, mpsc::UnboundedSender<EngineEvent>>,
     active_turn: HashMap<ThreadId, String>,
     rss: HashMap<ThreadId, u64>,
     pgids: HashMap<ThreadId, i32>,
+    /// What a thread's live session reports from program_status / running_program (defaults
+    /// Unknown / None). A new process start clears both: it runs the current program.
+    program_status: HashMap<ThreadId, ProgramStatus>,
+    running_program: HashMap<ThreadId, RunningProgram>,
     /// Threads whose session shutdown never finishes (an engine that ignores the stop).
     hang_shutdown: std::collections::HashSet<ThreadId>,
     /// When set, answer_request fails with an error naming the key (as the Codex driver does).
@@ -127,6 +136,9 @@ struct Shared {
     probe: Option<Result<goat2_contracts::ProviderProbeResult, EngineError>>,
     /// How long a probe takes.
     probe_delay: Duration,
+    /// While set and not yet opened, probes wait for [ProbeHold::release] after their delay
+    /// ([FakeEngine::hold_probes]).
+    probe_hold: Option<tokio::sync::watch::Receiver<bool>>,
     /// How many probes ran.
     probes: usize,
     /// The provider instances probes and session starts were handed, in order.
@@ -235,6 +247,26 @@ impl FakeEngine {
             .insert(thread_id.clone(), bytes);
     }
 
+    /// What this thread's live session answers from program_status until its next process
+    /// start (default Unknown).
+    pub fn set_program_status(&self, thread_id: &ThreadId, status: ProgramStatus) {
+        self.shared
+            .lock()
+            .expect("fake")
+            .program_status
+            .insert(thread_id.clone(), status);
+    }
+
+    /// What this thread's live session answers from running_program until its next process
+    /// start (default None).
+    pub fn set_running_program(&self, thread_id: &ThreadId, program: RunningProgram) {
+        self.shared
+            .lock()
+            .expect("fake")
+            .running_program
+            .insert(thread_id.clone(), program);
+    }
+
     /// What the next probes answer.
     pub fn set_probe(&self, probe: Result<goat2_contracts::ProviderProbeResult, EngineError>) {
         self.shared.lock().expect("fake").probe = Some(probe);
@@ -258,6 +290,15 @@ impl FakeEngine {
         self.shared.lock().expect("fake").probe_delay = delay;
     }
 
+    /// Hold every probe from now on until the returned [ProbeHold] is released (each still
+    /// counts in [FakeEngine::probes] when it starts): a test keeps a probe in flight across a
+    /// step without guessing a delay.
+    pub fn hold_probes(&self) -> ProbeHold {
+        let (open, held) = tokio::sync::watch::channel(false);
+        self.shared.lock().expect("fake").probe_hold = Some(held);
+        ProbeHold(open)
+    }
+
     /// Make start_continuation answer Declined (the engine no longer holds the key).
     pub fn decline_continuations(&self, decline: bool) {
         self.shared.lock().expect("fake").decline_continuations = decline;
@@ -271,6 +312,32 @@ impl FakeEngine {
     /// Make start_continuation answer Unknown (no answer from the engine).
     pub fn unknown_continuations(&self, unknown: bool) {
         self.shared.lock().expect("fake").unknown_continuations = unknown;
+    }
+
+    /// Hold every later interrupt: the turn keeps running until [FakeEngine::release_interrupts].
+    pub fn hold_interrupts(&self, hold: bool) {
+        self.shared.lock().expect("fake").hold_interrupts = hold;
+    }
+
+    /// Answer the held interrupts of a thread: each turn finishes as interrupted.
+    pub fn release_interrupts(&self, thread_id: &ThreadId) -> usize {
+        let mut shared = self.shared.lock().expect("fake");
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut shared.held_interrupts)
+            .into_iter()
+            .partition(|(t, _)| t == thread_id);
+        shared.held_interrupts = rest;
+        for (thread, turn) in &mine {
+            if shared.active_turn.get(thread).map(String::as_str) == Some(turn.as_str()) {
+                shared.active_turn.remove(thread);
+                if let Some(tx) = shared.senders.get(thread) {
+                    let _ = tx.send(EngineEvent::TurnFinished {
+                        turn_id: turn.clone(),
+                        outcome: TurnOutcome::Interrupted,
+                    });
+                }
+            }
+        }
+        mine.len()
     }
 
     /// Make start_continuation take `delay` before it answers.
@@ -497,12 +564,17 @@ impl EngineFactory for FakeEngine {
     }
 
     async fn probe(&self) -> Result<goat2_contracts::ProviderProbeResult, EngineError> {
-        let (probe, delay) = {
+        let (probe, delay, hold) = {
             let mut shared = self.shared.lock().expect("fake");
             shared.probes += 1;
-            (shared.probe.clone(), shared.probe_delay)
+            (
+                shared.probe.clone(),
+                shared.probe_delay,
+                shared.probe_hold.clone(),
+            )
         };
         tokio::time::sleep(delay).await;
+        wait_for_release(hold).await;
         probe.unwrap_or_else(|| Err(EngineError::Unsupported("probe".into())))
     }
 
@@ -517,11 +589,12 @@ impl EngineFactory for FakeEngine {
                 .probe_for
                 .get(&target.instance_id.to_string())
                 .cloned()
-                .map(|probe| (probe, shared.probe_delay))
+                .map(|probe| (probe, shared.probe_delay, shared.probe_hold.clone()))
         };
         match own {
-            Some((probe, delay)) => {
+            Some((probe, delay, hold)) => {
                 tokio::time::sleep(delay).await;
+                wait_for_release(hold).await;
                 probe
             }
             None => self.probe().await,
@@ -673,6 +746,8 @@ impl EngineFactory for FakeEngine {
                 mcp_token: spec.mcp.bearer_token.clone(),
             });
             shared.senders.insert(spec.thread_id.clone(), tx.clone());
+            shared.program_status.remove(&spec.thread_id);
+            shared.running_program.remove(&spec.thread_id);
         }
         Ok(EngineHandle {
             session: Box::new(FakeSession {
@@ -861,6 +936,12 @@ impl EngineSession for FakeSession {
             });
             let active =
                 shared.active_turn.get(&self.thread_id).map(String::as_str) == Some(turn_id);
+            if active && shared.hold_interrupts {
+                shared
+                    .held_interrupts
+                    .push((self.thread_id.clone(), turn_id.to_owned()));
+                return Ok(());
+            }
             if active {
                 shared.active_turn.remove(&self.thread_id);
             }
@@ -925,6 +1006,27 @@ impl EngineSession for FakeSession {
             .copied()
     }
 
+    fn running_program(&self) -> Option<RunningProgram> {
+        self.engine
+            .shared
+            .lock()
+            .expect("fake")
+            .running_program
+            .get(&self.thread_id)
+            .cloned()
+    }
+
+    fn program_status(&self) -> ProgramStatus {
+        self.engine
+            .shared
+            .lock()
+            .expect("fake")
+            .program_status
+            .get(&self.thread_id)
+            .copied()
+            .unwrap_or(ProgramStatus::Unknown)
+    }
+
     async fn shutdown(&self) {
         let hangs = {
             let mut shared = self.engine.shared.lock().expect("fake");
@@ -938,5 +1040,22 @@ impl EngineSession for FakeSession {
         if hangs {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// Opens the probes held by [FakeEngine::hold_probes].
+pub struct ProbeHold(tokio::sync::watch::Sender<bool>);
+
+impl ProbeHold {
+    /// Let every held probe (and any later one under this hold) finish.
+    pub fn release(self) {
+        self.0.send_replace(true);
+    }
+}
+
+async fn wait_for_release(hold: Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(mut hold) = hold {
+        // A dropped hold also opens: a test that ends early never strands a probe.
+        let _ = hold.wait_for(|open| *open).await;
     }
 }

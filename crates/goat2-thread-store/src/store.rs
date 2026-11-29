@@ -402,6 +402,40 @@ impl Drop for StoreLock {
     }
 }
 
+const REPLACED_OUTSIDE: &str =
+    "goat.jsonl is shorter than the store wrote: replaced or truncated outside the store";
+
+/// A read of the hot file that runs past its end: the store wrote more than the file now holds,
+/// so goat.jsonl was replaced or truncated outside the store (its append handle still points at
+/// the old file). Reported as CorruptLog, not a bare I/O error that looks retryable.
+fn replaced_outside(id: &ThreadId, e: StoreError) -> StoreError {
+    match e {
+        StoreError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
+            StoreError::CorruptLog {
+                thread: id.to_string(),
+                detail: REPLACED_OUTSIDE.into(),
+            }
+        }
+        other => other,
+    }
+}
+
+/// After a read found the log replaced outside the store, stop appending to the thread: its
+/// append handle points at the removed file, so anything written there would be lost at the next
+/// start. The thread stays corrupt until the store is reopened and checks the file as it is.
+fn quarantine(slot: &mut Slot, e: StoreError) -> StoreError {
+    if let StoreError::CorruptLog { detail, .. } = &e
+        && detail == REPLACED_OUTSIDE
+        && matches!(slot.health, Health::Ready | Health::Unsupported { .. })
+    {
+        slot.health = Health::Corrupt(REPLACED_OUTSIDE.into());
+        slot.writer = None;
+        // Live readers disconnect; a resubscribe gets the CorruptLog.
+        slot.subs.clear();
+    }
+    e
+}
+
 fn ms(since: Instant) -> f64 {
     since.elapsed().as_secs_f64() * 1000.0
 }
@@ -482,10 +516,34 @@ fn repair_text(repair: &Repair) -> String {
 }
 
 fn card_doc(card: &ThreadCard, fold: &Fold) -> Result<String> {
-    Ok(serde_json::to_string(&CardFile::new(
-        card.clone(),
-        fold.clone(),
-    ))?)
+    let mut card = card.clone();
+    card.machine = None;
+    Ok(serde_json::to_string(&CardFile::new(card, fold.clone()))?)
+}
+
+#[cfg(test)]
+mod rc2_machine_tests {
+    use super::*;
+
+    #[test]
+    fn card_document_does_not_persist_wire_machine() {
+        let mut file: CardFile = serde_json::from_str(include_str!(
+            "../../goat2-contracts/tests/fixtures/card_file/example.json"
+        ))
+        .unwrap();
+        file.card.machine = Some(goat2_contracts::MachineRef {
+            node_id: "remote".into(),
+            name: "Remote".into(),
+        });
+        let doc = card_doc(&file.card, &file.fold).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("card.json");
+        std::fs::write(&path, doc).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(value["card"].get("machine").is_none());
+        assert_eq!(file.card.machine.unwrap().node_id, "remote");
+    }
 }
 
 /// card.json of a folder: `Ok(None)` when it is missing or not a valid v1 card file (a cache miss);
@@ -656,7 +714,28 @@ impl Store {
             if !matches!(slot.health, Health::Ready) {
                 continue;
             }
+            // Inputs admitted to start (startsRun) whose run never started: the start died with
+            // the host. They stay queued; a store-written input.changed withdraws each admission
+            // so live, replay and restart agree.
+            let withdrawn: Vec<LogEvent> = slot
+                .fold
+                .starting_input_ids
+                .iter()
+                .map(|id| {
+                    LogEvent::InputChanged(InputChanged {
+                        input_id: id.clone(),
+                        text: None,
+                        mode: None,
+                        cancelled: None,
+                        position: None,
+                        starts_run: Some(false),
+                    })
+                })
+                .collect();
             let Some(run_id) = slot.fold.active_run_id.clone() else {
+                if !withdrawn.is_empty() {
+                    store.append_locked(&mut slot, withdrawn)?;
+                }
                 continue;
             };
             let outcome = if slot.fold.active_run_reached_engine {
@@ -681,6 +760,7 @@ impl Store {
                     })
                 })
                 .collect();
+            events.extend(withdrawn);
             events.push(LogEvent::RunFinished(RunFinished {
                 stopped_by: None,
                 run_id: run_id.clone(),
@@ -740,7 +820,8 @@ impl Store {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn new_slot(&self, id: ThreadId, card: ThreadCard, fold: Fold, health: Health) -> Slot {
+    fn new_slot(&self, id: ThreadId, mut card: ThreadCard, fold: Fold, health: Health) -> Slot {
+        card.machine = None;
         Slot {
             dir: self.thread_dir(&id),
             id,
@@ -1103,6 +1184,7 @@ impl Store {
                     LogEvent::Checkpoint(cp) if line::checkpoint_is_complete(bytes) => {
                         // A checkpoint from an older build can lack a derived count.
                         let (mut card, fold) = (cp.card.clone(), cp.fold.clone());
+                        card.machine = None;
                         fold::refresh_counts(&mut card, &fold);
                         state = Some((card, fold));
                         Ok(true)
@@ -1263,7 +1345,7 @@ impl Store {
             for slot in &entries {
                 {
                     let slot = lock(slot);
-                    let active = slot.fold.active_run_id.is_some();
+                    let active = needs_startup_check(&slot.fold);
                     writes.push((slot.card.clone(), active, card_doc(&slot.card, &slot.fold)?));
                 }
             }
@@ -1308,6 +1390,7 @@ impl Store {
             let slot = &mut *slot;
             let card_seq = slot.card.card_seq;
             slot.card = file.card;
+            slot.card.machine = None;
             slot.card.card_seq = card_seq;
             slot.fold = file.fold;
             fold::refresh_counts(&mut slot.card, &slot.fold);
@@ -1324,7 +1407,7 @@ impl Store {
                         detail: format!("line {seq}: type {kind:?} v {v}"),
                     });
                 }
-                if slot.fold.active_run_id.is_some() && matches!(slot.health, Health::Ready) {
+                if needs_startup_check(&slot.fold) && matches!(slot.health, Health::Ready) {
                     // Settlement appends and persists this thread right after recovery.
                     slot.stale = true;
                 } else {
@@ -1449,6 +1532,7 @@ impl Store {
             if let LogEvent::Checkpoint(cp) = &line.event {
                 let card_seq = slot.card.card_seq;
                 slot.card = cp.card.clone();
+                slot.card.machine = None;
                 slot.card.card_seq = card_seq;
                 slot.fold = cp.fold.clone();
                 fold::refresh_counts(&mut slot.card, &slot.fold);
@@ -1557,7 +1641,7 @@ impl Store {
         }
         let doc = card_doc(&slot.card, &slot.fold)?;
         atomic_write(&slot.dir.join(CARD_FILE), doc.as_bytes(), false)?;
-        let active = slot.fold.active_run_id.is_some();
+        let active = needs_startup_check(&slot.fold);
         {
             let mut shared = lock(&self.shared);
             shared.index.upsert(&[(&slot.card, active, active, doc)])?;
@@ -1906,8 +1990,36 @@ impl Store {
                 if fold.queued_inputs.iter().any(|q| q.input_id == e.input_id) {
                     return invalid(format!("input {} is already queued", e.input_id));
                 }
+                // The resend hold is in the log; the Stop hold, the run slot and the collect
+                // window are host rules the store cannot see.
+                if e.starts_run
+                    && fold
+                        .open_requests
+                        .iter()
+                        .any(|r| r.kind == RequestKind::Resend)
+                {
+                    return invalid(format!(
+                        "startsRun: input {} cannot start while a resend request is open",
+                        e.input_id
+                    ));
+                }
             }
             LogEvent::InputChanged(e) => {
+                match e.starts_run {
+                    Some(true) => {
+                        return invalid(format!(
+                            "startsRun: true on input.changed for {} is reserved",
+                            e.input_id
+                        ));
+                    }
+                    Some(false) if !fold.starting_input_ids.contains(&e.input_id) => {
+                        return invalid(format!(
+                            "startsRun: false for input {} which is not starting",
+                            e.input_id
+                        ));
+                    }
+                    _ => {}
+                }
                 let Some(pos) = fold
                     .queued_inputs
                     .iter()
@@ -2128,6 +2240,7 @@ impl Store {
             if is_finish && WRITE_CHECKPOINTS {
                 let seq = card.applied_seq + 1;
                 let mut snapshot = card.clone();
+                snapshot.machine = None;
                 snapshot.applied_seq = seq;
                 snapshot.updated_at = at.clone();
                 let line = LogLine::new(
@@ -2390,6 +2503,7 @@ impl Store {
         }
         self.ensure_ready(&mut slot)?;
         self.read_locked(&mut slot, after)
+            .map_err(|e| quarantine(&mut slot, replaced_outside(id, e)))
     }
 
     /// `read` plus a live channel registered under the thread lock, so no line falls between the
@@ -2405,7 +2519,9 @@ impl Store {
             .ok_or_else(|| StoreError::ThreadMissing(id.to_string()))?;
         let mut slot = lock(&slot);
         self.ensure_ready(&mut slot)?;
-        let read = self.read_locked(&mut slot, after)?;
+        let read = self
+            .read_locked(&mut slot, after)
+            .map_err(|e| quarantine(&mut slot, replaced_outside(id, e)))?;
         let (tx, rx) = sync_channel(SUB_CAPACITY);
         slot.subs.push(tx);
         Ok((read, rx))
@@ -2511,6 +2627,7 @@ impl Store {
         let snapshot = checkpoint.map(|(seq, cp)| {
             // A checkpoint from an older build can lack a derived count (step 3h-2 openResends).
             let mut card = cp.card;
+            card.machine = None;
             fold::refresh_counts(&mut card, &cp.fold);
             Snapshot {
                 seq,
@@ -2569,7 +2686,13 @@ impl Store {
         let slot = self
             .slot(id)
             .ok_or_else(|| StoreError::ThreadMissing(id.to_string()))?;
-        let mut slot = lock(&slot);
+        // Quarantine the slot this read used, never a thread recreated under the same id since.
+        self.read_page_inner(&slot, before, limit)
+            .map_err(|e| quarantine(&mut lock(&slot), replaced_outside(id, e)))
+    }
+
+    fn read_page_inner(&self, slot: &Arc<Mutex<Slot>>, before: u64, limit: u32) -> Result<Page> {
+        let mut slot = lock(slot);
         self.ensure_ready(&mut slot)?;
         let head = slot.card.applied_seq;
         if before > head + 1 {
@@ -2724,7 +2847,18 @@ impl Store {
         let slot = self
             .slot(id)
             .ok_or_else(|| StoreError::ThreadMissing(id.to_string()))?;
-        let slot = lock(&slot);
+        self.read_raw_inner(id, &slot, after, limit)
+            .map_err(|e| quarantine(&mut lock(&slot), replaced_outside(id, e)))
+    }
+
+    fn read_raw_inner(
+        &self,
+        id: &ThreadId,
+        slot: &Arc<Mutex<Slot>>,
+        after: u64,
+        limit: u32,
+    ) -> Result<Vec<String>> {
+        let slot = lock(slot);
         if slot.is_deleted() {
             return Err(StoreError::ThreadMissing(id.to_string()));
         }
@@ -2738,6 +2872,15 @@ impl Store {
         }
         let file = self.open_log_read(&slot.log_path())?;
         let len = file.metadata()?.len();
+        // A verified thread knows how much it wrote; a shorter file was replaced or truncated
+        // outside the store, and reading it would quietly drop lines.
+        let replaced =
+            matches!(&slot.health, Health::Corrupt(detail) if detail.as_str() == REPLACED_OUTSIDE);
+        if replaced
+            || (matches!(slot.health, Health::Ready | Health::Unsupported { .. }) && len < slot.len)
+        {
+            return Err(StoreError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+        }
         let (_, header_end) = log::read_header(&file, len).map_err(|e| StoreError::CorruptLog {
             thread: slot.id.to_string(),
             detail: tail_problem(e).unwrap_or_else(|e| e.to_string()),
@@ -2987,4 +3130,10 @@ pub mod testing {
     pub fn delete_thread_stopping_after_rename(store: &Store, id: &ThreadId) -> Result<()> {
         store.delete_thread_inner(id, true)
     }
+}
+
+/// A row startup must reopen: a run is active, or an input was admitted to start a run that may
+/// never have started (settlement withdraws it).
+fn needs_startup_check(fold: &Fold) -> bool {
+    fold.active_run_id.is_some() || !fold.starting_input_ids.is_empty()
 }

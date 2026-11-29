@@ -38,6 +38,9 @@ export interface FakeOptions {
   latency?: number;
   /** Delay between demo run steps, ms. */
   runStepMs?: number;
+  /** Delay between an idle send's input.accepted (startsRun) and its run.started, ms: the engine start window the real
+   * host has (permit + process start). 0 starts in the same tick. */
+  startDelayMs?: number;
   now?: () => string;
 }
 
@@ -122,8 +125,15 @@ export class FakeHost implements Transport {
 
   constructor(world: FakeWorld, opts: FakeOptions = {}) {
     this.world = world;
-    this.opts = { connect: "open", latency: 0, runStepMs: 400, now: () => new Date().toISOString(), ...opts };
+    this.opts = { connect: "open", latency: 0, runStepMs: 400, startDelayMs: 0, now: () => new Date().toISOString(), ...opts };
     if (this.opts.connect === "open") setTimeout(() => this.setState("open"), 0);
+    if (typeof window !== "undefined") (window as unknown as { __goat2FakeHost?: FakeHost }).__goat2FakeHost = this; // e2e reaches the demo host
+  }
+
+  /** Turn the fleet feed off as goat2-host does when this machine's device id becomes unusable (e2e/fleet.spec.ts). */
+  refuseFleet(reason: string) {
+    for (const subId of this.fleetSubs) this.emit({ type: "error", subId, code: "not_available", message: reason });
+    this.fleetSubs.clear();
   }
 
   // ------------------------------------------------------------ Transport
@@ -216,8 +226,14 @@ export class FakeHost implements Transport {
       }
       case "subscribe_fleet": {
         this.fleetSubs.add(frame.subId);
+        // This device as goat2-host serves it (lane R-E): online, its version, one HostSample.
+        const since = this.opts.now();
         this.emit({ type: "fleet", subId: frame.subId, snapshot: { machines: [
-          { status: { machine: { nodeId: "demo-local", name: "This device" }, state: "online" } },
+          { status: { machine: { nodeId: "demo-local", name: "This device" }, state: "online", version: "0.0.0+demo" },
+            sample: { cpuPercent: 23, memoryUsedBytes: 9 * 2 ** 30, memoryTotalBytes: 16 * 2 ** 30, loadPerCore: 0.31,
+              disk: { level: "ok", since, availableBytes: 412 * 2 ** 30, totalBytes: 994 * 2 ** 30 }, maxThreads: null, heavySlots: 0,
+              pressure: { level: "ok", since, reasons: [], loadPerCore: 0.31, eventLoopDelayMs: null },
+              admission: { running: 2, waiting: 0, waitingThreadIds: [], maxRuns: null } } },
         ] } });
         return;
       }
@@ -397,6 +413,11 @@ export class FakeHost implements Transport {
   private run(frame: Exclude<Extract<ClientFrame, { reqId: string; clientRequestId: string }>, { type: "terminal_open" | "workspace_list_entries" }>): Omit<CommandResult, "reqId"> {
     const now = this.opts.now();
     switch (frame.type) {
+      case "open_machine":
+      case "set_machine_interest":
+        return frame.machine.nodeId === "demo-local"
+          ? this.ok()
+          : this.fail("not_available", "This machine is not available in the demo.");
       case "terminal_open_tui":
         return this.openTui(frame);
       case "terminal_list":
@@ -415,8 +436,13 @@ export class FakeHost implements Transport {
         if (!t) return this.fail("thread_not_found", "No such thread.");
         if (this.tuiHolds(t.card.id)) return this.fail("not_allowed", TUI_HOLDS);
         const inputId = `in-${frame.clientRequestId}`;
-        this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: frame.mode, text: frame.text, clientRequestId: frame.clientRequestId, ...(frame.attachments ? { attachments: frame.attachments.map(({ blob, ...attachment }) => ({ ...attachment, ...(blob == null ? {} : { blob }) })) } : {}) });
-        if (!this.activeRun(t)) this.startDemoRun(t, [inputId]);
+        // As the host: with no active run and nothing older waiting the input is admitted to start the next run
+        // (startsRun); a person's input runs alone, so behind a run or a start in flight it waits in the queue.
+        const startsRun = !this.activeRun(t) && !this.starts.has(t.card.id) && this.queued(t).length === 0;
+        this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: frame.mode, text: frame.text, clientRequestId: frame.clientRequestId, ...(frame.attachments ? { attachments: frame.attachments.map(({ blob, ...attachment }) => ({ ...attachment, ...(blob == null ? {} : { blob }) })) } : {}), ...(startsRun ? { startsRun: true as const } : {}) });
+        if (startsRun) this.admitStart(t, inputId);
+        // A send releases a held queue (host: Stop hold): the oldest waiting input runs first.
+        else if (!this.activeRun(t) && !this.starts.has(t.card.id)) this.startDemoRun(t, [this.queued(t)[0]!]);
         else this.touch(t, {});
         return this.ok({ threadId: t.card.id, inputId });
       }
@@ -447,6 +473,13 @@ export class FakeHost implements Transport {
         if (!t) return this.fail("thread_not_found", "No such thread.");
         const run = this.activeRun(t);
         if (run) this.append(t, { type: "run.finished", runId: run, outcome: "interrupted", reason: "Stopped" });
+        // A Stop inside the start window: the start does not happen, the inputs wait (host: input.changed startsRun false).
+        const pending = this.starts.get(t.card.id);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.starts.delete(t.card.id);
+          for (const id of pending.inputIds) this.append(t, { type: "input.changed", inputId: id, startsRun: false });
+        }
         // Every run.finished stamps latestRunCompletedAt, as the host's card fold does (goat2-thread-store fold.rs).
         this.touch(t, { status: "idle", ...(run ? { latestRunCompletedAt: this.opts.now(), latestRunOutcome: "interrupted" } : {}) });
         return this.ok({ threadId: t.card.id });
@@ -480,8 +513,12 @@ export class FakeHost implements Transport {
         const t = this.world.threads[frame.threadId];
         if (!t) return this.fail("thread_not_found", "No such thread.");
         const q = this.queued(t);
-        if (frame.inputIds.length !== q.length || frame.inputIds.some((id) => !q.includes(id))) return this.fail("not_queued", "The queue changed; reload it.");
-        frame.inputIds.forEach((id, position) => { if (q[position] !== id) this.append(t, { type: "input.changed", inputId: id, position }); });
+        // As the host (actor.rs Reorder): screens list only waiting inputs, so an input starting the next run that the
+        // reorder does not name keeps its place at the front.
+        const starting = (this.starts.get(t.card.id)?.inputIds ?? []).filter((id) => q.includes(id) && !frame.inputIds.includes(id));
+        const order = [...starting, ...frame.inputIds];
+        if (order.length !== q.length || order.some((id) => !q.includes(id))) return this.fail("not_queued", "The queue changed; reload it.");
+        order.forEach((id, position) => { if (q[position] !== id) this.append(t, { type: "input.changed", inputId: id, position }); });
         this.touch(t, {});
         return this.ok({ threadId: t.card.id });
       }
@@ -576,6 +613,7 @@ export class FakeHost implements Transport {
         return this.ok({ threadId: t.card.id });
       }
       case "start_thread": {
+        if (frame.machine && frame.machine.nodeId !== "demo-local") return this.fail("not_available", "This machine is not available in the demo.");
         if (frame.workspaceStrategy !== undefined) return this.fail("not_available", "Workspace strategy is not available.");
         const id = `t-${frame.clientRequestId}`;
         const main = frame.sideChatOf ? this.world.threads[frame.sideChatOf]?.card : undefined;
@@ -737,8 +775,26 @@ export class FakeHost implements Transport {
     }
     return q;
   }
+  /** Idle sends waiting out the start window, per thread. */
+  private starts = new Map<string, { inputIds: string[]; timer: ReturnType<typeof setTimeout> }>();
+  private admitStart(t: FakeThread, inputId: string) {
+    const delay = this.opts.startDelayMs ?? 0;
+    if (delay <= 0) { this.startDemoRun(t, [inputId]); return; }
+    const entry = { inputIds: [inputId], timer: setTimeout(() => {
+      if (this.starts.get(t.card.id) !== entry) return;
+      this.starts.delete(t.card.id);
+      // Only what is still waiting (another command may have started or cancelled it).
+      const still = entry.inputIds.filter((id) => this.queued(t).includes(id));
+      if (still.length && !this.activeRun(t)) this.startDemoRun(t, still);
+    }, delay) };
+    this.starts.set(t.card.id, entry);
+    this.touch(t, { status: "queued" });
+  }
   /** A demo run: honest about having no engine. */
   private startDemoRun(t: FakeThread, inputIds: string[]) {
+    // Any run start consumes a pending delayed start of this thread.
+    const pending = this.starts.get(t.card.id);
+    if (pending) { clearTimeout(pending.timer); this.starts.delete(t.card.id); }
     const runId = `run-${t.lines.length + 1}-${t.card.id}`;
     this.append(t, { type: "run.started", runId, inputIds, generation: 1, engineRef: null });
     this.touch(t, { status: "running" });
