@@ -3,8 +3,8 @@
 import type { EnvironmentId, OrchestrationV2GetTurnItemResult, ProjectEntry, ThreadId, TurnItemId } from "@goat/contracts";
 import type { AsyncResult, Atom } from "effect/reactivity";
 import type { VcsListRefsInput, VcsListRefsResult, VcsRef } from "@goat/contracts";
-import { listGoat2Refs } from "./vcs";
-import { useEffect, useState } from "react";
+import { goat2RefsRevision, listGoat2Refs, subscribeGoat2Refs } from "./vcs";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 // Lane F (new-thread brief, BranchToolbar): v1 usePaginatedBranches (queries.ts:202-282) over the host's list_refs
 // (vcs.ts listGoat2Refs): pages by cursor of VCS_REF_LIST_LIMIT, merged by name as v1 does, the first page refetched
@@ -13,8 +13,13 @@ const VCS_REF_LIST_LIMIT = 100;
 const NO_REFS: ReadonlyArray<VcsRef> = [];
 export function usePaginatedBranches(target: { readonly environmentId: EnvironmentId | null; readonly cwd: string | null; readonly query?: string }) {
   const query = target.query?.trim() ?? "";
-  const key = target.environmentId !== null && target.cwd !== null ? JSON.stringify([target.environmentId, target.cwd, query]) : null;
-  const [state, setState] = useState<{ key: string | null; pages: ReadonlyArray<VcsListRefsResult>; error: string | null; pending: boolean; nextPending: boolean; generation: number }>({ key: null, pages: [], error: null, pending: false, nextPending: false, generation: 0 });
+  // The refs revision (vcs.ts) reads again after a reconnect and when the picker opens.
+  const revision = useSyncExternalStore(subscribeGoat2Refs, goat2RefsRevision);
+  // base: what is listed (folder and query); key: one read of it. A new revision reads the same list again and keeps the
+  // refs shown until the answer comes; a new folder or query starts empty.
+  const base = target.environmentId !== null && target.cwd !== null ? JSON.stringify([target.environmentId, target.cwd, query]) : null;
+  const key = base === null ? null : base + "#" + revision;
+  const [state, setState] = useState<{ key: string | null; base: string | null; pages: ReadonlyArray<VcsListRefsResult>; error: string | null; pending: boolean; nextPending: boolean; generation: number }>({ key: null, base: null, pages: [], error: null, pending: false, nextPending: false, generation: 0 });
   const load = (cursor: number | undefined, generation: number) => {
     if (key === null || target.cwd === null) return;
     const cwd = target.cwd;
@@ -23,13 +28,13 @@ export function usePaginatedBranches(target: { readonly environmentId: Environme
       .catch((e: unknown) => setState((s) => (s.key !== key || s.generation !== generation ? s : { ...s, error: e instanceof Error && e.message.trim() ? e.message : "Failed to load refs.", pending: false, nextPending: false })));
   };
   useEffect(() => {
-    if (key === null) { setState((s) => ({ ...s, key: null, pages: [], error: null, pending: false })); return; }
+    if (key === null) { setState((s) => ({ ...s, key: null, base: null, pages: [], error: null, pending: false })); return; }
     const generation = state.generation + 1;
-    setState({ key, pages: [], error: null, pending: true, nextPending: false, generation });
+    setState((s) => ({ key, base, pages: s.base === base ? s.pages : [], error: null, pending: true, nextPending: false, generation }));
     load(undefined, generation);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
-  const pages = state.key === key ? state.pages : [];
+  const pages = state.base === base ? state.pages : [];
   const refs = new Map<string, VcsRef>();
   for (const page of pages) for (const ref of page.refs) refs.set(ref.name, ref);
   const first = pages[0] ?? null;
@@ -47,7 +52,7 @@ export function usePaginatedBranches(target: { readonly environmentId: Environme
     refresh: () => {
       if (key === null) return;
       const generation = state.generation + 1;
-      setState({ key, pages: [], error: null, pending: true, nextPending: false, generation });
+      setState({ key, base, pages: [], error: null, pending: true, nextPending: false, generation });
       load(undefined, generation);
     },
     loadNext: () => {

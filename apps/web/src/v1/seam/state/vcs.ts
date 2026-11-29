@@ -16,9 +16,39 @@ import type { HostClient } from "../../../host/client.ts";
 export const GOAT2_REFS_UNAVAILABLE = "Switching or creating branches is not available yet on this host";
 
 let refsClient: HostClient | null = null;
-/** The host client the refs reads go through (installed by the mounted toolbar; null: not connected). */
+let stopWatchingConnection: (() => void) | null = null;
+/** The host client the refs reads go through (installed by the mounted toolbar; null: not connected). Each time it
+ * (re)connects the refs revision goes up, so a read made while disconnected, or a list the host has since changed, is
+ * read again (review P1 on cae5ff1). */
 export function setGoat2RefsClient(client: HostClient | null): void {
+  if (client === refsClient) return;
+  stopWatchingConnection?.();
+  stopWatchingConnection = null;
   refsClient = client;
+  if (client === null) return;
+  let open = client.getSnapshot().connection === "open";
+  stopWatchingConnection = client.subscribe(() => {
+    const now = client.getSnapshot().connection === "open";
+    if (now && !open) bumpGoat2Refs();
+    open = now;
+  });
+}
+
+// The refs revision: part of every ref read's key (queries.ts usePaginatedBranches), raised on a reconnect and whenever
+// v1's picker asks for fresh refs (refreshLocalStatusForPicker on open; GOAT 2's host has no status refresh, so the
+// listing is read again instead).
+let refsRevision = 0;
+const refsListeners = new Set<() => void>();
+export function bumpGoat2Refs(): void {
+  refsRevision++;
+  for (const listener of refsListeners) listener();
+}
+export function subscribeGoat2Refs(listener: () => void): () => void {
+  refsListeners.add(listener);
+  return () => { refsListeners.delete(listener); };
+}
+export function goat2RefsRevision(): number {
+  return refsRevision;
 }
 /** One list_refs read: v1's input, v1's result, or the host's error. */
 export async function listGoat2Refs(input: VcsListRefsInput): Promise<VcsListRefsResult> {
@@ -51,7 +81,13 @@ export const vcsEnvironment = {
       }
     },
   } satisfies AtomCommand<Target, VcsListRefsResult, Error>,
-  refreshLocalStatusForPicker: refused<VcsRefreshStatusResult>("environment-data:vcs:refresh-local-status-for-picker"),
+  refreshLocalStatusForPicker: {
+    label: "environment-data:vcs:refresh-local-status-for-picker",
+    run: async () => {
+      bumpGoat2Refs();
+      return AsyncResult.failure(Cause.fail(new Error(GOAT2_REFS_UNAVAILABLE)));
+    },
+  } satisfies AtomCommand<Target, VcsRefreshStatusResult, Error>,
   createRef: refused<VcsCreateRefResult>("environment-data:vcs:create-ref"),
   switchRef: refused<VcsSwitchRefResult>("environment-data:vcs:switch-ref"),
 };
