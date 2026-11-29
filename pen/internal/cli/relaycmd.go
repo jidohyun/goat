@@ -13,8 +13,10 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -184,11 +186,18 @@ type serveConfig struct {
 	trafficLog io.Writer
 	// trafficNodes are the node ids that get totals and session lines.
 	trafficNodes map[string]bool
+	// meter is the relay's metering (off unless --metered-cap-mib is set).
+	meter relayserver.Meter
+	// meterState is the file that keeps the meter's counts across restarts (--meter-state);
+	// meterSaveEvery how often it is written when something changed.
+	meterState     string
+	meterSaveEvery time.Duration
 }
 
 func parseServe(args []string, stderr io.Writer) (serveConfig, error) {
 	var c serveConfig
 	var trafficNodes string
+	var capMiB, controlRateKiB, controlBurstMiB int
 	fs := flag.NewFlagSet("goat2-pen relay serve", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&c.listen, "listen", ":443", "address to listen on")
@@ -204,6 +213,10 @@ func parseServe(args []string, stderr io.Writer) (serveConfig, error) {
 	fs.IntVar(&c.maxQueuedMiB, "max-queued-mib", relayserver.DefaultMaxQueued>>20, "most MiB all sockets' queued and partly read messages hold together; data past it ends its session 4408")
 	fs.IntVar(&c.maxShareMiB, "max-queued-per-source-mib", relayserver.DefaultMaxQueuedPerSource>>20, "most of --max-queued-mib one IPv4 address's or IPv6 /64's sockets hold; data past it ends the session that holds it 4408")
 	fs.StringVar(&trafficNodes, "traffic-nodes", "", "comma-separated node ids that get byte totals and session lines on stderr (relay-wide totals need none)")
+	fs.IntVar(&capMiB, "metered-cap-mib", 0, "metered MiB (terminal, files, tcp) one account may relay per UTC month; past it its metered sessions close 4430 and control keeps working (0: no metering)")
+	fs.IntVar(&controlRateKiB, "control-rate-kib", relayserver.DefaultControlRate>>10, "KiB per second of an account's free control allowance; control bytes past it count as metered")
+	fs.IntVar(&controlBurstMiB, "control-burst-mib", relayserver.DefaultControlBurst>>20, "MiB an account's free control allowance holds")
+	fs.StringVar(&c.meterState, "meter-state", "", "file that keeps metered counts across restarts (written every minute when they changed, and at shutdown); needs --metered-cap-mib")
 	if err := fs.Parse(args); err != nil {
 		return c, err
 	}
@@ -218,6 +231,14 @@ func parseServe(args []string, stderr io.Writer) (serveConfig, error) {
 	if c.maxSockets < 1 || c.maxPerIP < 1 || c.maxUnauth < 1 || c.maxQueuedMiB < 1 || c.maxShareMiB < 1 {
 		return c, errors.New("--max-sockets, --max-per-ip, --max-unauth-per-node, --max-queued-mib and --max-queued-per-source-mib must be at least 1")
 	}
+	if capMiB < 0 || controlRateKiB < 1 || controlBurstMiB < 1 {
+		return c, errors.New("--metered-cap-mib must be at least 0, --control-rate-kib and --control-burst-mib at least 1")
+	}
+	c.meter = relayserver.Meter{Cap: uint64(capMiB) << 20, ControlRate: float64(controlRateKiB << 10), ControlBurst: float64(controlBurstMiB << 20)}
+	if c.meterState != "" && capMiB == 0 {
+		return c, errors.New("--meter-state keeps metered counts: it needs --metered-cap-mib")
+	}
+	c.meterSaveEvery = time.Minute
 	modes := 0
 	for _, on := range []bool{c.autocertHost != "", c.certFile != "" || c.keyFile != "", c.plain} {
 		if on {
@@ -318,7 +339,13 @@ func serveOn(ctx context.Context, c serveConfig, ln net.Listener, ready func(add
 	rs.MaxQueuedPerSource = c.maxShareMiB << 20
 	rs.TrafficLog = c.trafficLog
 	rs.TrafficNodes = c.trafficNodes
+	rs.Meter = c.meter
 	rs.Hooks = hooks
+	saveMeter, err := meterKeeper(c, rs)
+	if err != nil {
+		ln.Close()
+		return err
+	}
 	readTimeout := 30 * time.Second
 	if c.readTimeout > 0 {
 		readTimeout = c.readTimeout
@@ -350,8 +377,25 @@ func serveOn(ctx context.Context, c serveConfig, ln net.Listener, ready func(add
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		rs.Close()
+		// After Close the counts no longer change; Serve returns only once Shutdown starts, so
+		// serve never returns before this last save.
+		saveMeter(true)
 		srv.Shutdown(sctx)
 	}()
+	if c.meterState != "" {
+		go func() {
+			t := time.NewTicker(c.meterSaveEvery)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					saveMeter(false)
+				}
+			}
+		}()
+	}
 	if ready != nil {
 		ready(ln.Addr().String())
 	}
@@ -359,6 +403,45 @@ func serveOn(ctx context.Context, c serveConfig, ln net.Listener, ready func(add
 		return err
 	}
 	return nil
+}
+
+// meterKeeper loads --meter-state into rs and returns the function that saves it: when the counts
+// changed, after a failed save, or always when final. A missing file starts from zero; a file it
+// cannot read whole stops the relay, so counts never silently restart at zero. Without
+// --meter-state the returned function does nothing.
+func meterKeeper(c serveConfig, rs *relayserver.Server) (func(final bool), error) {
+	if c.meterState == "" {
+		return func(bool) {}, nil
+	}
+	b, err := os.ReadFile(c.meterState)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return nil, fmt.Errorf("--meter-state: %w", err)
+	default:
+		if err := rs.RestoreMeter(b); err != nil {
+			return nil, fmt.Errorf("--meter-state %s: %w", c.meterState, err)
+		}
+	}
+	st := &state.Store{Dir: filepath.Dir(c.meterState)}
+	name := filepath.Base(c.meterState)
+	var mu sync.Mutex
+	retry := false
+	return func(final bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		b, changed, err := rs.MeterSnapshot()
+		if err == nil && !changed && !retry && !final {
+			return
+		}
+		if err == nil {
+			err = st.WriteAtomic(name, b, 0o600)
+		}
+		retry = err != nil
+		if err != nil && c.trafficLog != nil {
+			fmt.Fprintf(c.trafficLog, "goat2-pen relay: meter state not saved (kept in memory, tried again in %s): %v\n", c.meterSaveEvery, err)
+		}
+	}, nil
 }
 
 func runRelayServe(args []string, stdout, stderr io.Writer) int {
@@ -372,6 +455,9 @@ func runRelayServe(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	c.trafficLog = stderr
+	if c.meter.Cap > 0 && c.meterState == "" {
+		fmt.Fprintln(stderr, "goat2-pen relay: metering without --meter-state: a restart starts every count at zero")
+	}
 	mode := "tls"
 	if c.plain {
 		mode = "plain"
