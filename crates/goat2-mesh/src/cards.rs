@@ -6,10 +6,13 @@
 //! that changes epoch replays its cards; the projection diffs that replay against what it held and reports only
 //! the differences, so clients see card changes and removals, never a reset.
 //!
-//! Order: the host delivers one machine's frames in that machine's seq order (lane E, goat2_host_card_order), so
-//! one high-water mark per machine epoch decides what is stale or repeated, for held, left-out and removed
-//! threads alike, in O(1) memory (reviews of bac49cdf4da and fad8e6032ff).
+//! Order: a machine's host may deliver two threads' cards out of seq order (goat2-host ws `CardsSeen`), so each
+//! thread is judged against its own last seq; removed threads keep a bounded record whose oldest entries raise a
+//! floor. The projection resumes from the machine's last `cards_caught_up` cursor, never from the newest live seq,
+//! so an overtaken card is not skipped; anything sent twice is refused by its thread's fence (reviews of
+//! bac49cdf4da, fad8e6032ff and 9a996bac840).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -45,7 +48,44 @@ struct Held {
 struct Staging {
     announced: Option<Epoch>,
     cards: HashMap<ThreadId, ThreadCard>,
-    high: u64,
+    fences: Fences,
+}
+
+/// The machine's last seq per thread in one epoch: held and left-out threads, and removed threads up to
+/// [MAX_REMOVALS] records; dropping the oldest record raises `floor`, at or below which an unknown thread's event
+/// is refused.
+#[derive(Default)]
+struct Fences {
+    last: HashMap<ThreadId, u64>,
+    removals: BTreeMap<u64, ThreadId>,
+    floor: u64,
+}
+
+impl Fences {
+    /// True (and recorded) when `seq` is newer than anything known for the thread.
+    fn admit(&mut self, id: &ThreadId, seq: u64) -> bool {
+        let fresh = match self.last.get(id) {
+            Some(last) => seq > *last,
+            None => seq > self.floor,
+        };
+        if fresh {
+            self.last.insert(id.clone(), seq);
+        }
+        fresh
+    }
+
+    fn removed(&mut self, id: &ThreadId, seq: u64) {
+        self.removals.insert(seq, id.clone());
+        while self.removals.len() > MAX_REMOVALS {
+            let Some((s, i)) = self.removals.pop_first() else {
+                break;
+            };
+            if self.last.get(&i) == Some(&s) {
+                self.last.remove(&i);
+            }
+            self.floor = self.floor.max(s);
+        }
+    }
 }
 
 pub struct MachineCards {
@@ -53,10 +93,9 @@ pub struct MachineCards {
     generation: Epoch,
     last_seq: u64,
     cap: NonZeroUsize,
-    /// The machine's store epoch and the newest of its seqs applied in it: where to resubscribe from, and (the
-    /// seq) the high-water mark below which every event is stale or repeated.
+    /// The machine's store epoch and its last `cards_caught_up` cursor: where to resubscribe from.
     remote: Option<(Epoch, u64)>,
-    high: u64,
+    fences: Fences,
     held: HashMap<ThreadId, Held>,
     /// seq -> (thread, held): held cards (true) and removals (false).
     by_seq: BTreeMap<u64, (ThreadId, bool)>,
@@ -65,8 +104,11 @@ pub struct MachineCards {
     gone: BTreeSet<u64>,
     /// Catch-up from a seq below this is unservable.
     floor: u64,
-    by_activity: BTreeSet<(Activity, ThreadId)>,
-    /// Threads the machine has that this projection leaves out (over the cap).
+    /// Held cards, least wanted first (see [Rank]).
+    by_activity: BTreeSet<Rank>,
+    /// Threads the machine has that this projection leaves out (over the cap): ids only. Memory: held cards up to
+    /// the cap, one id and one seq per thread the machine has, removal records up to [MAX_REMOVALS], and during a
+    /// replay the replayed cards themselves until `caught_up` (review of 9a996bac840, cc-02 P2 5).
     omitted: BTreeSet<ThreadId>,
     staging: Option<Staging>,
     /// The stream did not match what began it: every frame is ignored until a new replay begins.
@@ -84,6 +126,14 @@ fn new_generation() -> Epoch {
 /// When the card last moved, as an instant (RFC 3339 strings with other offsets or precision don't sort as
 /// text; review of bac49cdf4da). An unreadable time counts as the oldest.
 type Activity = (i64, u32);
+
+/// Which cards a full projection keeps: more recent activity first, then the smaller thread id; the same order
+/// live and in a replay (review of 9a996bac840, P2 2). Sorted ascending, the first is the one to give way.
+type Rank = (Activity, Reverse<ThreadId>);
+
+fn rank(card: &ThreadCard) -> Rank {
+    (activity(card), Reverse(card.id.clone()))
+}
 
 fn activity(card: &ThreadCard) -> Activity {
     let text = card.last_activity_at.as_deref().unwrap_or(&card.updated_at);
@@ -109,7 +159,7 @@ impl MachineCards {
             last_seq: 0,
             cap,
             remote: None,
-            high: 0,
+            fences: Fences::default(),
             held: HashMap::new(),
             by_seq: BTreeMap::new(),
             seq_of: HashMap::new(),
@@ -144,7 +194,8 @@ impl MachineCards {
     /// True when the machine's cards must be replayed from the start; the link owner checks it after every event
     /// and, while the link is open, resubscribes without a cursor at once.
     pub fn needs_replay(&self) -> bool {
-        self.refill || self.rejected
+        // a replay already under way is the answer, not a reason to start another (review of 9a996bac840, cc-02 P1 2)
+        (self.refill || self.rejected) && self.staging.is_none()
     }
 
     /// Cards of the machine this projection leaves out.
@@ -174,9 +225,10 @@ impl MachineCards {
         self.staging = Some(Staging {
             announced,
             cards: HashMap::new(),
-            high: 0,
+            fences: Fences::default(),
         });
         self.rejected = false;
+        self.refill = false;
         self.remote = None;
     }
 
@@ -194,13 +246,12 @@ impl MachineCards {
             return Vec::new();
         }
         if let Some(st) = self.staging.as_mut() {
-            if card.card_seq > st.high {
-                st.high = card.card_seq;
+            if st.fences.admit(&card.id, card.card_seq) {
                 st.cards.insert(card.id.clone(), card);
             }
             return Vec::new();
         }
-        if !self.advance(card.card_seq) {
+        if !self.fences.admit(&card.id, card.card_seq) {
             return Vec::new();
         }
         self.apply(card)
@@ -212,21 +263,22 @@ impl MachineCards {
             return Vec::new();
         }
         if let Some(st) = self.staging.as_mut() {
-            if remote_seq > st.high {
-                st.high = remote_seq;
+            if st.fences.admit(&thread_id, remote_seq) {
+                st.fences.removed(&thread_id, remote_seq);
                 st.cards.remove(&thread_id);
             }
             return Vec::new();
         }
-        if !self.advance(remote_seq) {
+        if !self.fences.admit(&thread_id, remote_seq) {
             return Vec::new();
         }
+        self.fences.removed(&thread_id, remote_seq);
         self.omitted.remove(&thread_id);
         if !self.held.contains_key(&thread_id) {
             return Vec::new();
         }
-        // a place is free while cards are left out: only a replay can bring them back (the projection keeps no
-        // omitted card, so its memory stays bounded by the cap)
+        // a place is free while cards are left out: only a replay can bring them back (the projection keeps only the
+        // ids of omitted cards, never the cards)
         if !self.omitted.is_empty() {
             self.refill = true;
         }
@@ -242,10 +294,7 @@ impl MachineCards {
             // live: the machine's epoch can only change through a replay; anything else is a stream to refuse
             match &self.remote {
                 Some((e, _)) if *e != epoch => self.reject(),
-                _ => {
-                    self.high = self.high.max(remote_seq);
-                    self.remote = Some((epoch, self.high));
-                }
+                _ => self.remote = Some((epoch, remote_seq)),
             }
             return Vec::new();
         };
@@ -254,10 +303,12 @@ impl MachineCards {
             self.reject();
             return Vec::new();
         }
+        self.fences = st.fences;
+        self.remote = Some((epoch, remote_seq));
+        let out = self.commit(st.cards);
+        // the replay picked the best set: nothing is left to refill (review of 9a996bac840, P2 3)
         self.refill = false;
-        self.high = st.high.max(remote_seq);
-        self.remote = Some((epoch, self.high));
-        self.commit(st.cards)
+        out
     }
 
     fn reject(&mut self) {
@@ -270,7 +321,7 @@ impl MachineCards {
     /// cards in the machine's seq order. O(n log n) once per replay.
     fn commit(&mut self, cards: HashMap<ThreadId, ThreadCard>) -> Vec<CardChange> {
         let mut by_recency: Vec<ThreadCard> = cards.into_values().collect();
-        by_recency.sort_by(|a, b| activity(b).cmp(&activity(a)).then_with(|| a.id.cmp(&b.id)));
+        by_recency.sort_by_key(|c| Reverse(rank(c)));
         let keep = by_recency.len().min(self.cap.get());
         self.omitted = by_recency[keep..].iter().map(|c| c.id.clone()).collect();
         by_recency.truncate(keep);
@@ -323,18 +374,6 @@ impl MachineCards {
             .collect()
     }
 
-    /// True when the machine's `seq` is past the high-water mark (and moves it).
-    fn advance(&mut self, remote_seq: u64) -> bool {
-        if remote_seq <= self.high {
-            return false;
-        }
-        self.high = remote_seq;
-        if let Some((_, seq)) = self.remote.as_mut() {
-            *seq = remote_seq;
-        }
-        true
-    }
-
     fn next(&mut self) -> u64 {
         self.last_seq += 1;
         self.last_seq
@@ -344,12 +383,14 @@ impl MachineCards {
         let mut out = Vec::new();
         let id = card.id.clone();
         let act = activity(&card);
+        let r = rank(&card);
         if !self.held.contains_key(&id) && self.held.len() >= self.cap.get() {
-            // over the cap: the least recently active card makes room, unless this one is older still
+            // over the cap: the least wanted card makes room, unless this one is wanted less still
             match self.by_activity.iter().next().cloned() {
-                Some((oldest, oldest_id)) if oldest < act => {
-                    out.extend(self.remove(&oldest_id));
-                    self.omitted.insert(oldest_id);
+                Some(worst) if worst < r => {
+                    let worst_id = worst.1.0;
+                    out.extend(self.remove(&worst_id));
+                    self.omitted.insert(worst_id);
                 }
                 _ => {
                     self.omitted.insert(id);
@@ -362,7 +403,8 @@ impl MachineCards {
         card.card_seq = seq;
         card.machine = Some(self.machine.clone());
         if let Some(old) = self.held.remove(&id) {
-            self.by_activity.remove(&(old.activity, id.clone()));
+            self.by_activity
+                .remove(&(old.activity, Reverse(id.clone())));
             // a held card that went back in time may now be older than a card left out
             if act < old.activity && !self.omitted.is_empty() {
                 self.refill = true;
@@ -371,7 +413,7 @@ impl MachineCards {
         self.unlink(&id);
         self.by_seq.insert(seq, (id.clone(), true));
         self.seq_of.insert(id.clone(), seq);
-        self.by_activity.insert((act, id.clone()));
+        self.by_activity.insert((act, Reverse(id.clone())));
         let card = Arc::new(card);
         self.held.insert(
             id,
@@ -386,7 +428,8 @@ impl MachineCards {
 
     fn remove(&mut self, id: &ThreadId) -> Option<CardChange> {
         let old = self.held.remove(id)?;
-        self.by_activity.remove(&(old.activity, id.clone()));
+        self.by_activity
+            .remove(&(old.activity, Reverse(id.clone())));
         self.unlink(id);
         let seq = self.next();
         self.by_seq.insert(seq, (id.clone(), false));
