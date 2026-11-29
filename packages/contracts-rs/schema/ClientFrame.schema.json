@@ -117,6 +117,28 @@
       ],
       "type": "string"
     },
+    "ClosedMachineRef": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]*[^\\s\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029][^\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]*$",
+          "type": "string"
+        },
+        "nodeId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "nodeId",
+        "name"
+      ],
+      "type": "object"
+    },
     "DiffScope": {
       "anyOf": [
         {
@@ -193,28 +215,6 @@
           "type": "string"
         }
       ]
-    },
-    "MachineRef": {
-      "additionalProperties": false,
-      "properties": {
-        "name": {
-          "maxLength": 256,
-          "minLength": 1,
-          "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]*[^\\s\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029][^\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]*$",
-          "type": "string"
-        },
-        "nodeId": {
-          "maxLength": 256,
-          "minLength": 1,
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
-          "type": "string"
-        }
-      },
-      "required": [
-        "nodeId",
-        "name"
-      ],
-      "type": "object"
     },
     "McpAppRequestBody": {
       "description": "One app request, v1 `McpAppCallToolInput` / `McpAppToolInfoInput` / `McpAppReadResourceInput` /\n`McpAppUpdateModelContextInput` without the shared `threadId` / `itemId` target, which the\nframe carries. The host checks the v1 rules (non-blank `name` and `uri`; the producing tool\ncall restricts each app to its source server).",
@@ -744,6 +744,45 @@
       ],
       "type": "string"
     },
+    "WorkspaceFileRange": {
+      "additionalProperties": false,
+      "description": "A byte range of a file to read (new in GOAT 2). `offset` is a byte offset that must fall on a\nUTF-8 character boundary (the host refuses one inside a character); `length` is the most bytes\nto return, 1..=[crate::limits::WORKSPACE_FILE_CONTENTS_MAX_BYTES]. The host may return fewer\nbytes so the page ends on a character boundary.",
+      "properties": {
+        "length": {
+          "format": "uint32",
+          "maximum": 1048576,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "offset",
+        "length"
+      ],
+      "type": "object"
+    },
+    "WorkspaceLineEnding": {
+      "anyOf": [
+        {
+          "enum": [
+            "lf",
+            "crlf",
+            "cr",
+            "mixed"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
     "WorkspaceStrategy": {
       "description": "Existing worktrees map to workspace mode worktree with managed=false; engine.cwd is\nworktreePath ?? root. Omitted worktree defaults are selected by the host.",
       "oneOf": [
@@ -814,6 +853,42 @@
         }
       ]
     },
+    "WorkspaceTextEncoding": {
+      "anyOf": [
+        {
+          "enum": [
+            "utf-8",
+            "unsupported"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "WorkspaceTextFormat": {
+      "additionalProperties": false,
+      "description": "v1 `ProjectTextFormat`: how a text file is stored, so a save writes it back the same way.",
+      "properties": {
+        "bom": {
+          "description": "The file starts with a UTF-8 byte order mark.",
+          "type": "boolean"
+        },
+        "encoding": {
+          "$ref": "#/$defs/WorkspaceTextEncoding"
+        },
+        "lineEnding": {
+          "$ref": "#/$defs/WorkspaceLineEnding"
+        }
+      },
+      "required": [
+        "encoding",
+        "bom",
+        "lineEnding"
+      ],
+      "type": "object"
+    },
     "WorktreeSubmodulesKnown": {
       "enum": [
         "recursive",
@@ -824,19 +899,23 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "Frames a client sends: subscriptions, then commands. Every command carries `reqId` (matched by\n`command_result`) and `clientRequestId` (idempotency: the host applies one id once and replays\nits result).",
+  "description": "Frames a client sends: subscriptions, then commands. Every command carries `reqId` (matched by\n`command_result`) and `clientRequestId` (idempotency: the host applies one id once and replays\nits result). Client-sent `reqId`, `clientRequestId` and `subId` are non-empty and at most\n256 UTF-16 units. Command responses echo `reqId`, so this keeps reply envelopes small.\nJSON Schema counts code points rather than UTF-16 units; serde is authoritative.",
   "oneOf": [
     {
       "additionalProperties": false,
-      "description": "Open a remote machine. R-D handles remote connections; until then it is unavailable.\nLike other commands, request ids and unknown interest strings have no per-field limit;\nthe host's `WS_MAX_CLIENT_MESSAGE_BYTES` bounds the whole incoming frame.",
+      "description": "Open a remote machine. R-D handles remote connections; until then it is unavailable.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "machine": {
-          "$ref": "#/$defs/MachineRef"
+          "$ref": "#/$defs/ClosedMachineRef"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -854,18 +933,22 @@
     },
     {
       "additionalProperties": false,
-      "description": "Set the remote machine stream interest; R-D applies the level and connection policy.\nRequest ids and unknown levels have no per-field limit; the host bounds the whole frame\nwith `WS_MAX_CLIENT_MESSAGE_BYTES`.",
+      "description": "Set the remote machine stream interest; R-D applies the level and connection policy.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "level": {
           "$ref": "#/$defs/MachineInterest"
         },
         "machine": {
-          "$ref": "#/$defs/MachineRef"
+          "$ref": "#/$defs/ClosedMachineRef"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -887,6 +970,8 @@
       "description": "Subscribe to the entire live fleet snapshot, on subscribe and on change.",
       "properties": {
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -903,6 +988,8 @@
     {
       "properties": {
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -920,6 +1007,8 @@
       "description": "Start the inbox feed (structure/71 I-1, v1 `DecisionFeed`): the host sends `inbox` with\nevery open item at once and again on each change.",
       "properties": {
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -946,6 +1035,8 @@
           ]
         },
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -963,6 +1054,8 @@
       "description": "Start the settings feed: `settings` at subscribe and after each change.",
       "properties": {
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -981,6 +1074,8 @@
       "description": "Subscribe to the whole list of live projects in stored order. Sent on subscribe and change.",
       "properties": {
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -999,6 +1094,8 @@
       "description": "Subscribe to whole live host pressure, disk and admission snapshots on subscribe and change.\nThis feed is never stored; unsubscribe ends it. A queued thread in waitingThreadIds shows\n\"This Mac is busy\" and the pressure reasons.",
       "properties": {
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1016,6 +1113,8 @@
       "description": "Change host settings; absent fields stay as they are. Answered by `command_result`.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "goatBotAlerts": {
@@ -1029,6 +1128,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1050,9 +1151,13 @@
           "$ref": "#/$defs/SecretRequestAnswer"
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "requestId": {
@@ -1082,6 +1187,8 @@
           "$ref": "#/$defs/BotId"
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "defaultModelSelection": {
@@ -1125,6 +1232,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1146,9 +1255,13 @@
           "$ref": "#/$defs/BotId"
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1170,6 +1283,8 @@
           "$ref": "#/$defs/BotId"
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "expectedRevision": {
@@ -1179,6 +1294,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "text": {
@@ -1202,9 +1319,13 @@
       "description": "Records the person's read position: the host keeps `lastReadSeq` per thread in\n`~/.goat2/ui-state.json` (batched writes), never in the thread log. Cards then derive\n`unread` from it.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "seq": {
@@ -1233,12 +1354,16 @@
     {
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "itemId": {
           "$ref": "#/$defs/ItemId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -1266,9 +1391,13 @@
           "type": "string"
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -1293,12 +1422,16 @@
       "description": "One request from the McpApp of a finished tool call (`itemId`). Answer: `command_result`\nwith `mcpCallTool`, `mcpToolInfo` or `mcpReadResource` (ok for `update_model_context`); a\nrefusal's `error.reason` is a [crate::McpAppRequestErrorReason] value.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "itemId": {
           "$ref": "#/$defs/ItemId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "request": {
@@ -1325,6 +1458,8 @@
     {
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "instanceId": {
@@ -1344,6 +1479,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1361,12 +1498,16 @@
     {
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "instanceId": {
           "$ref": "#/$defs/ProviderInstanceId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1385,6 +1526,8 @@
     {
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "instanceId": {
@@ -1394,6 +1537,8 @@
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1413,6 +1558,8 @@
     {
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "instanceId": {
@@ -1425,6 +1572,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1444,6 +1593,8 @@
       "description": "Contains secrets: never log or persist this frame, including goat.jsonl and tracing.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "flowId": {
@@ -1462,6 +1613,8 @@
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "response": {
@@ -1486,6 +1639,8 @@
     {
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "flowId": {
@@ -1495,6 +1650,8 @@
           "$ref": "#/$defs/ProviderInstanceId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1514,12 +1671,16 @@
     {
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "instanceId": {
           "$ref": "#/$defs/ProviderInstanceId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1538,6 +1699,8 @@
     {
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "elicitationId": {
@@ -1547,6 +1710,8 @@
           "$ref": "#/$defs/ProviderInstanceId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1566,6 +1731,8 @@
     {
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "limit": {
@@ -1581,6 +1748,8 @@
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1602,9 +1771,13 @@
           "type": "string"
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1629,6 +1802,8 @@
           ]
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "config": {
@@ -1659,6 +1834,8 @@
           "$ref": "#/$defs/ProviderInstanceId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1690,6 +1867,8 @@
           ]
         },
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1717,6 +1896,8 @@
           ]
         },
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -1737,6 +1918,8 @@
     {
       "properties": {
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1766,6 +1949,8 @@
           "type": "integer"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -1792,6 +1977,8 @@
           "$ref": "#/$defs/ItemId"
         },
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -1820,6 +2007,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "runId": {
@@ -1871,6 +2060,8 @@
           "type": "array"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -1898,6 +2089,8 @@
       "description": "Start a terminal for a thread (lane P3-T). `cwd` defaults to the thread's folder, `shell`\n(program and arguments) to the machine's shell. Answer: `command_result` with `terminal`.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "cols": {
@@ -1913,6 +2106,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "rows": {
@@ -1952,6 +2147,8 @@
       "description": "Hand an idle thread's engine session to its interactive CLI in a terminal.\nAnswer: `command_result` with `terminal`.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "cols": {
@@ -1961,6 +2158,8 @@
           "type": "integer"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "rows": {
@@ -1991,9 +2190,13 @@
       "description": "A thread's terminals, live and ended. Answer: `command_result` with `terminals`. Reading and\n`terminal_close` are idempotent by nature; the open commands dedupe their `clientRequestId`.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2016,9 +2219,13 @@
       "description": "End a terminal this GOAT owns.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "terminalId": {
@@ -2042,6 +2249,8 @@
       "description": "List a folder's Git branches and remote-tracking refs (v1 `vcs.listRefs`; the fields after\nthe ids are v1 `VcsListRefsInput`, git.ts:146-157 @ 916b5ccc1b2). Answer: `command_result`\nwith `listRefs`. A folder outside any Git repository, or one that does not exist, answers\n`isRepo: false` with no refs. A read: every frame is answered afresh, never replayed.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "cursor": {
@@ -2081,6 +2290,8 @@
           "type": "boolean"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -2122,6 +2333,8 @@
           "type": "integer"
         },
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "terminalId": {
@@ -2197,6 +2410,8 @@
       "description": "List one folder of a workspace (lane P3-F; v1 `projects.listEntries` with `directoryPath`).\n`cwd` is the workspace root (absolute, `~` allowed); `directoryPath` is relative to it, `\"\"`\nfor the root. Answer: `command_result` with `workspaceListing`. Reading is idempotent.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "cwd": {
@@ -2206,6 +2421,8 @@
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -2223,6 +2440,142 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
+      "description": "Read a file of a workspace (lane P3-F; v1 `projects.readFile`, `ProjectReadFileInput`\nproject.ts:454-460 @ 916b5ccc1b2). `relativePath` is relative to `cwd`, or an absolute host\npath as v1 allows for reads (only workspace-relative paths are writable); non-empty, at most\n[crate::limits::WORKSPACE_FILE_PATH_MAX_UTF16] UTF-16 units (serde is authoritative: the JSON\nSchema's `maxLength` counts code points, an accepted residual). `range` (new) reads one page.\nAnswer: `command_result` with `workspaceFile`; a refusal's `error.reason` is a v1\n`ProjectFileFailure` tag (see [CommandError]). As v1: a binary file (a NUL byte) is refused\nwith `binary_file`; text that is not UTF-8 is answered, decoded lossily, with\n`textFormat.encoding` `unsupported`. The answer always fits one frame: the host ends\n`contents` early (`truncated`, `nextOffset` = the next unread byte) rather than exceed it, and\nrefuses with `payload_too_large` when the request id leaves no room for any text. The\n`clientRequestId` is reserved with these arguments (another command or other arguments on it\nare an `idempotency_conflict`), but each identical frame reads the file afresh: never replayed.",
+      "properties": {
+        "allowMissing": {
+          "description": "An absent file answers `exists: false` with empty contents instead of a refusal.",
+          "type": "boolean"
+        },
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "cwd": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "range": {
+          "$ref": "#/$defs/WorkspaceFileRange"
+        },
+        "relativePath": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00]*$",
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "workspace_read_file",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "cwd",
+        "relativePath"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Save a file of a workspace (lane P3-F; v1 `projects.writeFile`, `ProjectWriteFileInput`\nproject.ts:542-549). `relativePath` must be inside `cwd` (no absolute path). `contents` is at\nmost [crate::limits::WORKSPACE_FILE_CONTENTS_MAX_BYTES] UTF-8 bytes. With `expectedVersion`\nthe host saves only if the file still has that version, else refuses with\n`changed_on_disk` (or `deleted_on_disk`) and writes nothing. `textFormat` keeps the BOM and\nline endings the file was read with; a `textFormat` the host cannot write back (encoding\n`unsupported`, or `mixed` line endings) is refused with `unsupported_text_format`, as v1.\n`expectedVersion` is at most [crate::limits::WORKSPACE_FILE_VERSION_MAX_BYTES] UTF-8 bytes\n(serde is authoritative; the schema counts code points). Answer: `command_result` with\n`workspaceFileWritten`.\nResidual, as v1 (atomicWorkspaceWrite.ts:284-296 @ 916b5ccc1b2): the staged file is checked,\nthen published by name with one rename, so a folder swapped for a link in between can move\nthe save elsewhere. It needs write access inside the workspace and only redirects the\nperson's own save; descriptor-relative writes (`openat`/`renameat`) are a follow-up.",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "contents": {
+          "type": "string"
+        },
+        "cwd": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "expectedVersion": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "relativePath": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00]*$",
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "textFormat": {
+          "$ref": "#/$defs/WorkspaceTextFormat"
+        },
+        "type": {
+          "const": "workspace_write_file",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "cwd",
+        "relativePath",
+        "contents"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Mint a URL for a workspace file (images, PDF, media; v1 FilePreviewPanel.tsx:1015 minted one\nwith `assetEnvironment.createUrl`). Paths as `workspace_read_file`. Answer: `command_result`\nwith `assetUrl`, the same shape and rules as `create_asset_url`. A read: answered afresh,\nnever replayed. The host refuses it with `not_available` until its asset service lands\n(lane P3-F, shared with P3-R's `create_asset_url`).",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "cwd": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "relativePath": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "^[^\\x00]*$",
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "workspace_asset_url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "cwd",
+        "relativePath"
+      ],
+      "type": "object"
+    },
+    {
       "description": "Watch exactly these open folders of a workspace (lane P3-F). Sending it again with the same\n`subId` replaces the set; `unsubscribe` (or closing the connection) drops every watch. At most\n[crate::limits::WORKSPACE_WATCH_DIRS_MAX] folders. The host answers `workspace_watching` once\nthe new folders are watched, then `workspace_changed` when a folder's listing may differ.",
       "properties": {
         "cwd": {
@@ -2235,6 +2588,8 @@
           "type": "array"
         },
         "subId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {
@@ -2279,12 +2634,16 @@
           ]
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "mode": {
           "$ref": "#/$defs/InputModeKnown"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "text": {
@@ -2325,6 +2684,8 @@
           ]
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "cwd": {
@@ -2337,7 +2698,7 @@
           "$ref": "#/$defs/ThreadKindKnown"
         },
         "machine": {
-          "$ref": "#/$defs/MachineRef",
+          "$ref": "#/$defs/ClosedMachineRef",
           "description": "Destination machine; omitted for the local host. If offline, the UI keeps the send\nqueued. It never automatically resends; `clientRequestId` makes execution at most once."
         },
         "mode": {
@@ -2372,6 +2733,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "runtimeMode": {
@@ -2426,9 +2789,13 @@
       "description": "Stop the thread's current run (the explicit Stop button).",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2451,9 +2818,13 @@
       "description": "Release a queue held after a stop.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2483,6 +2854,8 @@
           ]
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "optionId": {
@@ -2496,6 +2869,8 @@
           "$ref": "#/$defs/RequestOutcomeKnown"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "requestId": {
@@ -2530,9 +2905,13 @@
       "description": "Retry a workspace_preparation failure without sending a new message. When supported,\na thread outside that state is refused as failed_precondition / not_retryable.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2556,12 +2935,16 @@
       "description": "Thread actions are answered by command_result; their effects arrive as thread.changed.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "expectedLatestRunId": {
           "$ref": "#/$defs/RunId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2584,9 +2967,13 @@
       "additionalProperties": false,
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2610,9 +2997,13 @@
       "description": "A person takes over the tab or desktop an open `handoff` request holds (lane P3-V stage 0,\nv1 `PreviewHandoffs.ts` opening transition, :341-355). Repeatable and state-free: it writes\nno log line, never replays a cached reply (each call is checked afresh) and changes nothing\nin GOAT 2; its `clientRequestId` is reserved with its arguments, so another command reusing\nit is `idempotency_conflict`. The\nhost routes it to the lane that owns the target; handing the screen back is\n`resolve_request {outcome: accept}`. Answered by `command_result`: ok, or the existing\ncommand reasons: `thread_not_found` (no such thread), `request_not_found` (no such request,\nor one that is no longer open: answered, expired, withdrawn), `invalid_request` (an open\nrequest of another kind), `not_available` (no screen owner in this host build yet).",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "requestId": {
@@ -2639,9 +3030,13 @@
       "additionalProperties": false,
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "snoozedUntil": {
@@ -2669,9 +3064,13 @@
       "additionalProperties": false,
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2694,12 +3093,16 @@
       "additionalProperties": false,
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "enabled": {
           "type": "boolean"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2723,6 +3126,8 @@
       "description": "Pin a thread (v1 `thread.pin`, orchestrationV2.ts:2994-2999; Orchestrator.ts:3126-3140):\nwritten as `thread.changed {pinnedAt, pinOrderKey}`. Pinning a pinned thread changes nothing\n(it keeps its time and key). `orderKey` is the client's sort key (v1 fractional index); the\nhost never invents one.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "orderKey": {
@@ -2735,6 +3140,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2757,9 +3164,13 @@
       "description": "Unpin a thread (v1 `thread.unpin`, orchestrationV2.ts:3000-3004): clears `pinnedAt` and\n`pinOrderKey`; unpinning an unpinned thread changes nothing.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2782,6 +3193,8 @@
       "description": "Move a pinned thread (v1 `thread.pin.reorder`, orchestrationV2.ts:3005-3010): sets\n`pinOrderKey`.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "orderKey": {
@@ -2791,6 +3204,8 @@
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2816,9 +3231,13 @@
           "type": "boolean"
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2839,11 +3258,44 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "type": {
+          "const": "regenerate_thread_title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2870,6 +3322,8 @@
       "description": "Change engine settings or follow-up mode; written as `thread.changed`, applies from the\nnext run.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "followUpMode": {
@@ -2893,6 +3347,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "runtimeMode": {
@@ -2926,6 +3382,8 @@
       "description": "Workspace-specific change from v1 thread.metadata.update; stale guards refuse with\nconflict / stale_workspace. Kept separate so the existing change_thread remains unchanged.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "expectedBranch": {
@@ -2949,6 +3407,8 @@
           ]
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -2982,6 +3442,8 @@
           "$ref": "#/$defs/GitRefName"
         },
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "continuationPrompt": {
@@ -2991,6 +3453,8 @@
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "runSetupScript": {
@@ -3020,12 +3484,16 @@
       "description": "Replace the text of a queued input (`input.changed {text}`).",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "inputId": {
           "$ref": "#/$defs/InputId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "text": {
@@ -3053,12 +3521,16 @@
       "description": "Remove a queued input (`input.changed {cancelled: true}`).",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "inputId": {
           "$ref": "#/$defs/InputId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -3082,6 +3554,8 @@
       "description": "Set the queue order; `inputIds` lists every queued input in the new order.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "inputIds": {
@@ -3091,6 +3565,8 @@
           "type": "array"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -3114,12 +3590,16 @@
       "description": "Steer a queued input into the running turn (`input.changed {mode: steer}`).",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "inputId": {
           "$ref": "#/$defs/InputId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "threadId": {
@@ -3143,6 +3623,8 @@
       "description": "Create a member bot and its `bot` thread.",
       "properties": {
         "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "face": {
@@ -3158,6 +3640,8 @@
           "type": "string"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
           "type": "string"
         },
         "type": {

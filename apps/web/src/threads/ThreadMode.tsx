@@ -7,7 +7,7 @@ import { ProviderGlyph } from "@goat2/provider-icons";
 import * as P from "../paper/parts.tsx";
 import { ThreadFrame } from "./ThreadFrame.tsx";
 import { useClient, useHostContext, useHostSelector, useThread, useThreadView } from "../host/HostProvider.tsx";
-import { reviewComments as lineComments, NewThreadCanvas, NewThreadDetailsToggle, NewThreadHero, NewThreadToolbar, ProjectAvatar, resetNewThreadWorkspace, sideChat, ThreadSidebarHeader, ThreadSidebarList, ThreadTitlebarControls, useNewThreadTarget, usePublishHostProjects, useThreadRightPanel, useThreadSidebarWidth, useThreadTerminalDrawer, V1Boundary, V1SideChatCloseConfirm, V1SideChatSurface, V1SideChatToggle, V1ThreadComposer, V1ThreadRightPanel, V1ThreadTerminal, V1ThreadTimeline } from "@v1/surfaces";
+import { reviewComments as lineComments, NewThreadCanvas, NewThreadDetailsToggle, NewThreadHero, NewThreadToolbar, ProjectAvatar, resetNewThreadWorkspace, sideChat, ThreadSidebarHeader, ThreadSidebarList, ThreadTitlebarControls, useNewThreadTarget, usePublishHostProjects, useThreadRightPanel, useThreadSidebarWidth, useThreadTerminalDrawer, V1Boundary, V1SideChatCloseConfirm, V1SideChatSurface, V1SideChatToggle, V1ThreadComposer, V1ThreadNotesButton, V1ThreadRightPanel, V1ThreadTerminal, V1ThreadTimeline } from "@v1/surfaces";
 import type { RuntimeModeKnown } from "@goat2/contracts-rs";
 import { useProviderEntries } from "../providers/context.tsx";
 import { useHostProjects } from "../host/useHostProjects.ts";
@@ -237,7 +237,7 @@ export function ThreadMode({ ui, setUi, rail, lights, stamp, toggleSidebar }: {
           ) : null}
           onCloseSideChats={sideChats.closeSideChats} onOpenSideChatThread={open}
           onNewSideChat={sideChatAvailable ? () => { sideChats.newSideChat({ focus: true }); } : undefined}
-          newSideChatShortcut={sideChat.newSideChatShortcutLabel} sideChatParentTitle={selected?.title ?? null} />
+          newSideChatShortcut={sideChat.newSideChatShortcutLabel} sideChatParent={sideChatAvailable ? { card: selected, cards: snap.cards } : null} />
         <V1SideChatCloseConfirm />
       </V1Boundary>}
       toggle={<V1Boundary style={{ display: "contents", ["--workspace-topbar-height" as string]: "28px" }}>
@@ -245,7 +245,7 @@ export function ThreadMode({ ui, setUi, rail, lights, stamp, toggleSidebar }: {
         <ThreadTitlebarControls sidebarOpen={ui.sidebarOpen} onToggleSidebar={toggleSidebar} onOpenGoat={() => setUi({ mode: "bots", botId: "main", panelThreadId: null })}
           {...(ui.sidebarOpen ? { width: RAIL + sidebarWidth.width - TITLEBAR_LEFT - 12, bell: { count: bellCount, props: plannedProps("notifications") as HTMLAttributes<HTMLButtonElement> } } : {})} />
       </V1Boundary>}
-      menu={plannedProps("thread-filters")}
+      menu={plannedProps("thread-details")} notes={<V1ThreadNotesButton />}
       bottom={btn("Toggle terminal drawer", terminalDrawer.toggle, {
         "aria-pressed": terminalDrawer.open, "aria-disabled": !terminalDrawer.available, "data-terminal-drawer-toggle": "",
         title: terminalDrawer.available ? `Toggle terminal drawer${terminalDrawer.shortcutLabel ? ` (${terminalDrawer.shortcutLabel})` : ""}` : "Terminal drawer is unavailable",
@@ -350,6 +350,14 @@ function ThreadColumn({ card, onStarted, sideChatOf, empty, onSideCommand, notic
     const r = await client.command(body);
     if (!r.ok) setError(r.error?.message ?? "The host did not take this.");
     return r;
+  };
+  // P5-W Retry: one retry_thread per failed preparation run until the host answers (v1 retryingWorkspacePreparationRunIds,
+  // useWorktreeSetup.ts:142-148); a second click while it is in flight sends nothing.
+  const retryingPreparation = useRef(new Set<string>());
+  const retryPreparation = (runId: string) => {
+    if (!card || retryingPreparation.current.has(runId)) return;
+    retryingPreparation.current.add(runId);
+    void run({ type: "retry_thread", threadId: card.id }).finally(() => retryingPreparation.current.delete(runId));
   };
   const modelChange = useThreadModelChange(card?.id ?? null, card?.engine.modelSelection);
   // Gap G9: once the thread has started, its provider is locked (v1 deriveLockedProvider); a new thread picks freely.
@@ -542,6 +550,8 @@ function ThreadColumn({ card, onStarted, sideChatOf, empty, onSideCommand, notic
             history={{ hasOlder: thread.hasOlder, loading: view.pageReqId !== null, onLoadOlder: () => client.readOlder(card.id) }}
             pending={pending}
             starting={thread.starting.length > 0}
+            // P5-W: a failed workspace preparation's Retry re-prepares the run without a new message (retry_thread).
+            onRetryWorkspacePreparation={retryPreparation}
             // The outbox's own status (no v1 counterpart): one quiet line per unlogged message under v1's rows.
             footer={outbox.length > 0 ? <div className="mx-auto flex w-full max-w-3xl flex-col gap-1 px-5 pb-3">{outbox.map((o) => (
               <div key={o.clientRequestId} data-outbox={o.status} className="flex justify-end gap-2 text-muted-foreground text-xs">

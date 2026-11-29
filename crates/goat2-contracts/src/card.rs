@@ -10,6 +10,94 @@ use crate::log::Fold;
 use crate::model::{ModelSelection, RuntimeMode};
 
 crate::open_enum! {
+    pub enum TitleRegenerationOutcome {
+        Renamed => "renamed",
+        Unchanged => "unchanged",
+        Failed => "failed",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleRegeneration {
+    pub request_id: crate::RequestId,
+    #[serde(
+        deserialize_with = "regeneration_timestamp",
+        serialize_with = "serialize_regeneration_timestamp"
+    )]
+    #[schemars(regex(pattern = crate::serde_util::RFC3339_PATTERN))]
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LastTitleRegeneration {
+    pub request_id: crate::RequestId,
+    pub outcome: TitleRegenerationOutcome,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "regeneration_message",
+        serialize_with = "serialize_regeneration_message"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "String", length(max = 200))]
+    pub message: Option<String>,
+    #[serde(
+        deserialize_with = "regeneration_timestamp",
+        serialize_with = "serialize_regeneration_timestamp"
+    )]
+    #[schemars(regex(pattern = crate::serde_util::RFC3339_PATTERN))]
+    pub completed_at: String,
+}
+
+fn regeneration_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = String::deserialize(d)?;
+    if crate::serde_util::is_rfc3339(&value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("invalid timestamp"))
+    }
+}
+
+fn serialize_regeneration_timestamp<S: serde::Serializer>(
+    value: &str,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    if !crate::serde_util::is_rfc3339(value) {
+        return Err(serde::ser::Error::custom("invalid timestamp"));
+    }
+    s.serialize_str(value)
+}
+
+fn regeneration_message<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(d)?;
+    if value.chars().count() > crate::limits::NEEDS_YOU_SUMMARY_MAX_CHARS {
+        return Err(serde::de::Error::custom(
+            "title regeneration message too long",
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn serialize_regeneration_message<S: serde::Serializer>(
+    value: &Option<String>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    if value
+        .as_ref()
+        .is_some_and(|v| v.chars().count() > crate::limits::NEEDS_YOU_SUMMARY_MAX_CHARS)
+    {
+        return Err(serde::ser::Error::custom(
+            "title regeneration message too long",
+        ));
+    }
+    value.serialize(s)
+}
+
+crate::open_enum! {
     /// Who created the thread.
     pub enum ThreadKind => ThreadKindKnown {
     /// One per bot, forever.
@@ -257,10 +345,41 @@ crate::open_enum! {
     }
 }
 
+crate::open_enum! {
+    /// Reason the thread actor stopped writing.
+    pub enum FenceReason {
+        LogWriteFailed => "log_write_failed",
+    }
+}
+
+/// In-memory thread write fence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadFence {
+    pub at: crate::IsoDateTime,
+    pub reason: FenceReason,
+}
+
 /// One row per thread. Every text field is bounded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadCard {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::present_nonnull"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "TitleRegeneration")]
+    pub title_regeneration: Option<TitleRegeneration>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::present_nonnull"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "LastTitleRegeneration")]
+    pub last_title_regeneration: Option<LastTitleRegeneration>,
     /// Wire-only origin set by a forwarding host; absent means this host. Never stored.
     #[serde(
         default,
@@ -270,6 +389,29 @@ pub struct ThreadCard {
     #[ts(optional)]
     #[schemars(with = "crate::MachineRef")]
     pub machine: Option<crate::MachineRef>,
+    /// Wire-only. Never written to card.json, a checkpoint, goat.jsonl or the card index (the
+    /// store strips it). This field is the contract for the host and the UI; at this version
+    /// the host doesn't publish it yet (lane E wires it to the thread actor's fence after a
+    /// failed log write), so clients don't receive it today.
+    ///
+    /// Contract for the host: set it only when the thread actor trips its fence after a failed
+    /// log write. The fence lives in memory, so a host restart clears it. Tripping writes
+    /// nothing, so cardSeq does not move: republish the card at the same cardSeq (like the
+    /// read-state refresh, CardUpdate::Refreshed) and include fenced in every later snapshot
+    /// until restart.
+    ///
+    /// Contract for clients: replace a card that arrives at the same cardSeq; the cards resume
+    /// cursor stays at the last written cardSeq. While fenced is present, show the thread as
+    /// stopped and drop its live run, queue and starting rows. The card's other fields reflect
+    /// the last written state.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::present_nonnull"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "ThreadFence")]
+    pub fenced: Option<ThreadFence>,
     pub id: ThreadId,
     pub kind: ThreadKind,
     /// At most [CARD_TITLE_MAX_CHARS] characters.

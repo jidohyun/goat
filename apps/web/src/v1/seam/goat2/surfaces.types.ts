@@ -127,6 +127,9 @@ export declare const SettingsSidebarNav: ComponentType<{ pathname: string; place
 /** Settings > Providers (v1 ProviderSettingsPanel for GOAT 2's environment); instanceId focuses one provider. */
 export declare const ProvidersSettingsScreen: ComponentType<{ instanceId?: string }>;
 
+/** Settings > General: v1's tool-call visibility row (Show all / Hide successful / Hide all / Zen) for this browser. */
+export declare const GeneralSettingsScreen: ComponentType;
+
 /** Where the GOAT 2 frame is, for v1 code that reads its router location (settings paths, ?instanceId=). */
 export interface V1Location { readonly pathname: string; readonly hash?: string; readonly search?: Readonly<Record<string, unknown>> }
 export declare const setV1Location: (location: V1Location) => void;
@@ -233,6 +236,8 @@ export declare const sideChat: {
 /** P3-W: v1's right panel tab frame for a thread (seam goat2/rightPanel/V1ThreadRightPanel.tsx): Chrome-style tabs,
  * "+" menu, "Open a surface", full view and collapse; inline beside the chat column, a sheet below 980px. Render it
  * inside a V1Boundary as the workspace row's last column. */
+/** P3-W: the thread header's notes button (v1 ThreadNotesButton look) as a Planned shell: GOAT 2 has no notes service. */
+export declare const V1ThreadNotesButton: ComponentType;
 export declare const V1ThreadRightPanel: ComponentType<{
   readonly threadId: string | null;
   /** The thread's workspace folder (terminal and files need one, as v1's active project). */
@@ -248,8 +253,11 @@ export declare const V1ThreadRightPanel: ComponentType<{
   /** P3-W: the "+" menu's "New side chat" (P3-T's newSideChat); absent when the thread offers no side chat. */
   readonly onNewSideChat?: (() => void) | undefined;
   readonly newSideChatShortcut?: string | undefined;
-  /** P3-W: the parent thread's title, for a side chat tab's tooltip "Side N · <parent>". */
-  readonly sideChatParentTitle?: string | null | undefined;
+  /** P3-W: the parent thread's card and the cards its shell reads, for a side chat tab's tooltip "Side N · <title> · <status>". */
+  readonly sideChatParent?: {
+    readonly card: import("@goat2/contracts-rs").ThreadCard;
+    readonly cards: Readonly<Record<string, import("@goat2/contracts-rs").ThreadCard>>;
+  } | null | undefined;
   /** P3-B: Ask in a Browser tab hands its page here (the thread's composer). Absent: no composer, Ask is hidden. */
   readonly onAsk?: ((page: { readonly url: string; readonly title: string }) => void) | undefined;
 }>;
@@ -283,6 +291,8 @@ export declare const V1ThreadTimeline: ComponentType<{
   pending?: ReadonlyArray<{ readonly id: string; readonly text: string; readonly createdAt: string }>;
   /** The host admitted an input to start the next run that no run carries yet: show the Working row. */
   starting?: boolean;
+  /** P5-W: Retry on a failed workspace preparation (sends retry_thread). */
+  onRetryWorkspacePreparation?: ((runId: string) => void) | undefined;
 }>;
 
 /** One open request as the dock reads it: a request.opened line (with its time). */
@@ -498,7 +508,8 @@ export declare const V1FleetScreen: ComponentType<{
   readonly onTab: (tab: V1FleetTab) => void;
   readonly selectedMachineId: string | null;
   readonly onSelectMachine: (machineId: string | null) => void;
-  readonly onOpenSettings: () => void;
+  /** A machine row's "Settings…": Settings › Machines on that machine. */
+  readonly onOpenSettings: (machineId: string) => void;
 }>;
 /** The Machines sidebar beside Fleet (Paper M7): search, Overview, This Mac, Your machines, Cloud, Machine settings…. */
 export declare const V1FleetSidebar: ComponentType<{

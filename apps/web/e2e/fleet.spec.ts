@@ -23,9 +23,33 @@ test("Fleet Table tab shows this device from the host's fleet feed", async ({ pa
   await expect(row).toContainText("56%"); // 9 of 16 GiB
   await expect(row).toContainText("59%"); // 582 of 994 GiB used
   await expect(page.locator("[data-fleet-sidebar]")).toContainText("This Mac · 2 running");
-  // Analysis is not served yet: the tab is visible and disabled.
-  await expect(screen.getByRole("tab", { name: "Analysis" })).toBeDisabled();
   await page.screenshot({ path: join(out, "fleet-m7.png") });
+});
+
+test("Fleet Analysis tab shows this device's telemetry (Paper M7a-W)", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/?fake=1");
+  await page.getByTitle("Fleet").click();
+  await page.getByRole("tab", { name: "Analysis" }).click();
+  const analysis = page.locator("[data-fleet-analysis]");
+  await expect(analysis.getByRole("heading", { name: "Fleet" })).toBeVisible();
+  await expect(analysis.getByRole("status")).toHaveText("2 running");
+  await expect(analysis).toContainText("HOTTEST");
+  await expect(analysis).toContainText("HOSTS 1/1");
+  const host = analysis.locator("[data-fleet-host]");
+  await expect(host).toHaveCount(1);
+  await expect(host).toContainText("This device");
+  await expect(host).toContainText("23%"); // CPU
+  await expect(host).toContainText("56%"); // memory
+  await expect(host).toContainText("0.3"); // load per core
+  await page.screenshot({ path: join(out, "fleet-m7a.png") });
+  // The tab is remembered: leaving Fleet and coming back opens Analysis again.
+  await page.getByTitle("Threads", { exact: true }).first().click();
+  await page.getByTitle("Fleet").click();
+  await expect(page.locator("[data-fleet-analysis]")).toBeVisible();
+  // Table brings the table back.
+  await page.getByRole("tab", { name: "Table" }).click();
+  await expect(page.locator("[data-fleet-screen]").getByRole("table")).toBeVisible();
 });
 
 test("a refusal after a snapshot shows its reason and the machine as last known", async ({ page }) => {
@@ -44,4 +68,24 @@ test("a refusal after a snapshot shows its reason and the machine as last known"
   // The connection is open: the machines say last known, not reconnecting.
   await expect(page.locator("[data-fleet-sidebar]")).toContainText("This Mac · Last known");
   await expect(page.locator("[data-fleet-screen]")).not.toContainText("Reconnecting");
+  // The last-known running count is dimmed like the bars (slice D1).
+  await expect(page.locator("[data-fleet-running]")).toHaveCSS("opacity", "0.55");
+});
+
+test("Settings › Machines (Paper M1): a Fleet row's Settings… opens this machine's page", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/?fake=1");
+  await page.getByTitle("Fleet").click();
+  await page.locator("[data-fleet-screen]").getByRole("button", { name: "Settings…" }).click();
+  const settings = page.locator('[data-settings-page="machines"]');
+  await expect(settings.getByRole("heading", { name: "This device" })).toBeVisible();
+  await expect(settings.getByRole("status")).toHaveText("Online · This Mac · GOAT 0.0.0+demo");
+  await expect(settings).toContainText("Running2");
+  await expect(settings).toContainText("Memory free7 GBof 16 GB");
+  await expect(settings).toContainText("Load31%per core");
+  // Controls other lanes own are drawn and disabled with the Planned tooltip.
+  await expect(settings.getByRole("switch").first()).toHaveAttribute("aria-disabled", "true");
+  await expect(settings.getByRole("button", { name: /Pair and revoke devices/ }).first()).toBeDisabled();
+  await expect(settings.getByRole("button", { name: /Add a machine over SSH/ })).toBeDisabled();
+  await page.screenshot({ path: join(out, "settings-machines-m1.png") });
 });

@@ -310,6 +310,12 @@ export class FakeHost implements Transport {
       } as CommandResult);
       return;
     }
+    // File reads and saves (P3-F slice 3): the demo host has no file contents yet; refused before
+    // the dedupe cache so it never keeps a path or a file's contents.
+    if (frame.type === "workspace_read_file" || frame.type === "workspace_write_file" || frame.type === "workspace_asset_url") {
+      this.emit({ ...this.fail("not_available", "Files cannot be opened in the demo host yet."), reqId: frame.reqId });
+      return;
+    }
     // Commands that carry secrets or paths are refused before the dedupe cache, so the cache never
     // keeps their arguments (and a reused request id gets the refusal, not a conflict). A set_provider_instance
     // without config or environment carries only id, driver, name and agent: the provider scenes serve it.
@@ -410,7 +416,7 @@ export class FakeHost implements Transport {
     return { type: "command_result", ok: false, error: { code, reason, message, retryable: false } };
   }
 
-  private run(frame: Exclude<Extract<ClientFrame, { reqId: string; clientRequestId: string }>, { type: "terminal_open" | "workspace_list_entries" }>): Omit<CommandResult, "reqId"> {
+  private run(frame: Exclude<Extract<ClientFrame, { reqId: string; clientRequestId: string }>, { type: "terminal_open" | "workspace_list_entries" | "workspace_read_file" | "workspace_write_file" | "workspace_asset_url" }>): Omit<CommandResult, "reqId"> {
     const now = this.opts.now();
     switch (frame.type) {
       case "open_machine":
@@ -527,6 +533,28 @@ export class FakeHost implements Transport {
         if (!t) return this.fail("thread_not_found", "No such thread.");
         this.append(t, { type: "thread.changed", ...(frame.modelSelection ? { modelSelection: frame.modelSelection } : {}), ...(frame.runtimeMode ? { runtimeMode: frame.runtimeMode } : {}), ...(frame.followUpMode ? { followUpMode: frame.followUpMode } : {}) });
         this.touch(t, { engine: { ...t.card.engine, ...(frame.modelSelection ? { modelSelection: frame.modelSelection } : {}), ...(frame.runtimeMode ? { runtimeMode: frame.runtimeMode } : {}) }, ...(frame.followUpMode ? { followUpMode: frame.followUpMode } : {}) });
+        return this.ok({ threadId: t.card.id });
+      }
+      case "regenerate_thread_title": {
+        const t = this.world.threads[frame.threadId];
+        if (!t) return this.fail("thread_not_found", "No such thread.");
+        if (t.card.titleRegeneration) {
+          const previous = { requestId: t.card.titleRegeneration.requestId, outcome: "failed" as const, message: "Title generation failed.", completedAt: now };
+          this.append(t, { type: "thread.changed", lastTitleRegeneration: previous });
+          delete t.card.titleRegeneration;
+          this.touch(t, { lastTitleRegeneration: previous });
+        }
+        const pending = { requestId: frame.clientRequestId, startedAt: now };
+        this.append(t, { type: "thread.changed", titleRegeneration: pending });
+        this.touch(t, { titleRegeneration: pending });
+        setTimeout(() => {
+          if (t.card.titleRegeneration?.requestId !== pending.requestId) return;
+          const title = "New conversation";
+          const result = { requestId: pending.requestId, outcome: "renamed" as const, completedAt: this.opts.now() };
+          this.append(t, { type: "thread.changed", title, titleSource: "auto", lastTitleRegeneration: result });
+          delete t.card.titleRegeneration;
+          this.touch(t, { title, titleSource: "auto", lastTitleRegeneration: result });
+        }, 10);
         return this.ok({ threadId: t.card.id });
       }
       case "rename_thread":

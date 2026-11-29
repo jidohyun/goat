@@ -1073,7 +1073,7 @@
       ]
     },
     "CommandError": {
-      "description": "`command_result.error`, the v1 `AgentSurfaceError` shape.\n\nReasons the host uses (code / reason): `not_found` / `thread_not_found`, `request_not_found`,\n`bot_not_found`; `permission_denied` / `not_allowed`; `conflict` / `steer_refused` (a steer\nrefused at admission, nothing sent), `idempotency_conflict` (same `clientRequestId`, different\narguments), `notes_changed` (stale notes revision); `failed_precondition` / `not_queued` (the input left the queue, or\n`reorder_queued` did not list exactly the queued inputs); `resource_exhausted` / `child_budget`,\n`payload_too_large`; `conflict` / `stale_run` (the thread received another run before\nsettlement, v1 Orchestrator.ts:2801-2806); `unavailable` / `not_available` (the command's host module has not\nlanded yet); `invalid_request` / `invalid_request`; `internal` / `internal`.",
+      "description": "`command_result.error`, the v1 `AgentSurfaceError` shape.\n\nReasons the host uses (code / reason): `not_found` / `thread_not_found`, `request_not_found`,\n`bot_not_found`; `permission_denied` / `not_allowed`; `conflict` / `steer_refused` (a steer\nrefused at admission, nothing sent), `idempotency_conflict` (same `clientRequestId`, different\narguments), `notes_changed` (stale notes revision); `failed_precondition` / `not_queued` (the input left the queue, or\n`reorder_queued` did not list exactly the queued inputs); `resource_exhausted` / `child_budget`,\n`payload_too_large`; `conflict` / `stale_run` (the thread received another run before\nsettlement, v1 Orchestrator.ts:2801-2806); `unavailable` / `not_available` (the command's host module has not\nlanded yet); `invalid_request` / `invalid_request`; `internal` / `internal`.\n\n`workspace_read_file`, `workspace_write_file` and `workspace_asset_url` refuse with a v1\n`ProjectFileFailure` tag as `reason` (project.ts:482-491 @ 916b5ccc1b2; an open domain, so a\nnewer host may add tags): `workspace_path_outside_root`, `resolved_path_outside_root`,\n`path_not_file`, `binary_file`, `changed_on_disk`, `deleted_on_disk`,\n`unsupported_text_format`, `operation_failed`. Messages never include the path or contents.",
       "properties": {
         "code": {
           "$ref": "#/$defs/AgentSurfaceErrorCode"
@@ -1310,6 +1310,14 @@
               "type": "null"
             }
           ]
+        },
+        "workspaceFile": {
+          "$ref": "#/$defs/WorkspaceFile",
+          "description": "`workspace_read_file`: the file's text (or one page of it)."
+        },
+        "workspaceFileWritten": {
+          "$ref": "#/$defs/WorkspaceFileWritten",
+          "description": "`workspace_write_file`: the file was saved."
         },
         "workspaceListing": {
           "anyOf": [
@@ -2091,6 +2099,19 @@
       ],
       "type": "string"
     },
+    "FenceReason": {
+      "anyOf": [
+        {
+          "enum": [
+            "log_write_failed"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
     "FileChangeDetail": {
       "description": "v1 `OrchestrationV2FileChangeDetail`.",
       "properties": {
@@ -2161,8 +2182,36 @@
       ],
       "type": "object"
     },
+    "FleetAgentWork": {
+      "description": "One provider instance's share of host-maintained work counters.",
+      "properties": {
+        "attention": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "instanceId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "type": "string"
+        },
+        "running": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "instanceId",
+        "running",
+        "attention"
+      ],
+      "type": "object"
+    },
     "FleetMachine": {
-      "additionalProperties": false,
       "properties": {
         "cached": {
           "type": [
@@ -2182,6 +2231,10 @@
         },
         "status": {
           "$ref": "#/$defs/MachineStatus"
+        },
+        "work": {
+          "$ref": "#/$defs/FleetMachineWork",
+          "description": "Host-maintained counts, never computed by a UI walk over threads."
         }
       },
       "required": [
@@ -2189,8 +2242,37 @@
       ],
       "type": "object"
     },
+    "FleetMachineWork": {
+      "description": "Counts maintained by the host. Each thread counts once: attention wins over running.\nAttention means openAsks + openResends > 0 (usage_limit excluded); running means a live run.\nAgent rows use card.engine.providerInstanceId, with labels supplied by the providers feed.\nAgents are sorted by running descending, then instanceId ascending; at most 32 are sent.",
+      "properties": {
+        "agents": {
+          "items": {
+            "$ref": "#/$defs/FleetAgentWork"
+          },
+          "maxItems": 32,
+          "type": "array"
+        },
+        "attention": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "running": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "running",
+        "attention",
+        "agents"
+      ],
+      "type": "object"
+    },
     "FleetSnapshot": {
-      "additionalProperties": false,
       "properties": {
         "machines": {
           "items": {
@@ -2249,6 +2331,26 @@
             }
           ],
           "description": "Outcome of the last finished run, for the `failed` status after later events."
+        },
+        "nativeAgents": {
+          "description": "Store contract (implemented by the thread-store fold; until then these fields stay absent):\nnative history, keyed by (driver, subagentId). Each item.completed, including late\nitems after run.finished, updates runId, status, title, task, model, childThreadId and last seq/at;\nfirst seq/at stay fixed. On run.finished the run's non-terminal entries become interrupted.\nKeep the newest 256 by lastSeq; count evictions saturating in nativeAgentsTruncated.\nThis fold is carried in card.json and checkpoints, not the startup card index; the store\nrestores it on first touch. Old data reads empty with nativeAgentsFrom absent. Tracking\nstarts at the applied seq when first folded by the implementing store, or 1 for new threads. UI history\nis partial if nativeAgentsFrom is absent or > 1, or nativeAgentsTruncated > 0.",
+          "items": {
+            "$ref": "#/$defs/NativeAgentSummary"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "nativeAgentsFrom": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nativeAgentsTruncated": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
         },
         "openRequests": {
           "description": "Requests still open (including `resend`), so the inbox renders without earlier lines.",
@@ -2706,7 +2808,6 @@
       ]
     },
     "HostSample": {
-      "additionalProperties": false,
       "properties": {
         "admission": {
           "$ref": "#/$defs/HostAdmission"
@@ -3007,6 +3108,10 @@
       ],
       "type": "object"
     },
+    "IsoDateTime": {
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+      "type": "string"
+    },
     "ItemCompleted": {
       "description": "`item.completed`: a finished item. User messages and final assistant text are copied;\ntool calls keep name, summary and engine locator only.",
       "properties": {
@@ -3048,6 +3153,30 @@
     "ItemId": {
       "description": "A finished item inside a run (TurnItem id).",
       "type": "string"
+    },
+    "LastTitleRegeneration": {
+      "properties": {
+        "completedAt": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+          "type": "string"
+        },
+        "message": {
+          "maxLength": 200,
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/TitleRegenerationOutcome"
+        },
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "requestId",
+        "outcome",
+        "completedAt"
+      ],
+      "type": "object"
     },
     "LatestRunOutcome": {
       "anyOf": [
@@ -3320,7 +3449,6 @@
       ]
     },
     "MachineRef": {
-      "additionalProperties": false,
       "properties": {
         "name": {
           "maxLength": 256,
@@ -3359,7 +3487,6 @@
       ]
     },
     "MachineStatus": {
-      "additionalProperties": false,
       "properties": {
         "directRoute": {
           "anyOf": [
@@ -3536,6 +3663,71 @@
       "required": [
         "instanceId",
         "model"
+      ],
+      "type": "object"
+    },
+    "NativeAgentSummary": {
+      "description": "A bounded projection of a provider-native subagent. Status is the enclosing\n`TurnItem.status` (`turn_item.rs`, `TurnItemBody::Subagent`). Store contract: the thread-store\nfold clamps title and task to 200 characters and model to 64 before serialization; readers\nreject overlong values.",
+      "properties": {
+        "childThreadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "driver": {
+          "$ref": "#/$defs/EngineDriver"
+        },
+        "firstAt": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+          "type": "string"
+        },
+        "firstSeq": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lastAt": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+          "type": "string"
+        },
+        "lastSeq": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "runId": {
+          "$ref": "#/$defs/RunId"
+        },
+        "status": {
+          "$ref": "#/$defs/TurnItemStatus"
+        },
+        "subagentId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "task": {
+          "maxLength": 200,
+          "type": "string"
+        },
+        "title": {
+          "maxLength": 200,
+          "type": "string"
+        }
+      },
+      "required": [
+        "driver",
+        "subagentId",
+        "runId",
+        "status",
+        "firstSeq",
+        "lastSeq",
+        "firstAt",
+        "lastAt"
       ],
       "type": "object"
     },
@@ -6197,6 +6389,10 @@
           "$ref": "#/$defs/Epoch",
           "description": "Generation of this thread's `goat.jsonl`."
         },
+        "fenced": {
+          "$ref": "#/$defs/ThreadFence",
+          "description": "Wire-only. Never written to card.json, a checkpoint, goat.jsonl or the card index (the\nstore strips it). This field is the contract for the host and the UI; at this version\nthe host doesn't publish it yet (lane E wires it to the thread actor's fence after a\nfailed log write), so clients don't receive it today.\n\nContract for the host: set it only when the thread actor trips its fence after a failed\nlog write. The fence lives in memory, so a host restart clears it. Tripping writes\nnothing, so cardSeq does not move: republish the card at the same cardSeq (like the\nread-state refresh, CardUpdate::Refreshed) and include fenced in every later snapshot\nuntil restart.\n\nContract for clients: replace a card that arrives at the same cardSeq; the cards resume\ncursor stays at the last written cardSeq. While fenced is present, show the thread as\nstopped and drop its live run, queue and starting rows. The card's other fields reflect\nthe last written state."
+        },
         "followUpMode": {
           "$ref": "#/$defs/FollowUpMode"
         },
@@ -6229,6 +6425,9 @@
             "string",
             "null"
           ]
+        },
+        "lastTitleRegeneration": {
+          "$ref": "#/$defs/LastTitleRegeneration"
         },
         "latestAnswerExcerpt": {
           "description": "Start of the last answer, at most [CARD_EXCERPT_MAX_CHARS] characters (v1\n`latestAnswerExcerpt`).",
@@ -6371,6 +6570,9 @@
           "description": "At most [CARD_TITLE_MAX_CHARS] characters.",
           "type": "string"
         },
+        "titleRegeneration": {
+          "$ref": "#/$defs/TitleRegeneration"
+        },
         "titleSource": {
           "anyOf": [
             {
@@ -6465,6 +6667,9 @@
             "null"
           ]
         },
+        "lastTitleRegeneration": {
+          "$ref": "#/$defs/LastTitleRegeneration"
+        },
         "modelSelection": {
           "anyOf": [
             {
@@ -6543,6 +6748,9 @@
             "string",
             "null"
           ]
+        },
+        "titleRegeneration": {
+          "$ref": "#/$defs/TitleRegeneration"
         },
         "titleSource": {
           "anyOf": [
@@ -6670,6 +6878,22 @@
           "type": "string"
         }
       ]
+    },
+    "ThreadFence": {
+      "description": "In-memory thread write fence.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/IsoDateTime"
+        },
+        "reason": {
+          "$ref": "#/$defs/FenceReason"
+        }
+      },
+      "required": [
+        "at",
+        "reason"
+      ],
+      "type": "object"
     },
     "ThreadId": {
       "description": "A GOAT thread. Also the folder name under `~/.goat2/threads/`.",
@@ -6924,6 +7148,37 @@
         "preparation"
       ],
       "type": "object"
+    },
+    "TitleRegeneration": {
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "startedAt": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "startedAt"
+      ],
+      "type": "object"
+    },
+    "TitleRegenerationOutcome": {
+      "anyOf": [
+        {
+          "enum": [
+            "renamed",
+            "unchanged",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
     },
     "TitleSource": {
       "anyOf": [
@@ -8244,6 +8499,93 @@
       ],
       "type": "string"
     },
+    "WorkspaceFile": {
+      "description": "v1 `ProjectReadFileResult`. Without a range the host reads the whole file up to\n[crate::limits::WORKSPACE_FILE_CONTENTS_MAX_BYTES] (`truncated` true when it stopped short); a\nclient that wants a large file's first page asks for a range (the Files tab asks for 16 KB first,\na host-side default of the viewer, not a wire constant).",
+      "properties": {
+        "byteLength": {
+          "description": "The whole file's size in bytes.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "contents": {
+          "description": "UTF-8 text of the bytes read (the requested range, or the file from its start): at most\n[crate::limits::WORKSPACE_FILE_CONTENTS_MAX_BYTES] bytes, so the answer fits a frame however\nJSON escapes it.",
+          "type": "string"
+        },
+        "exists": {
+          "description": "False only for an absent file read with `allowMissing` (v1).",
+          "type": "boolean"
+        },
+        "nextOffset": {
+          "description": "The next unread source byte after `contents` (a UTF-8 boundary, or just past an invalid run\ndecoded as U+FFFD); equal to `byteLength` at the end of the file. Present with `offset`.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "The byte offset `contents` starts at: the request's for a ranged read, 0 for a whole read\nthat stopped early; absent for a whole read that returned the file whole.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relativePath": {
+          "type": "string"
+        },
+        "textFormat": {
+          "$ref": "#/$defs/WorkspaceTextFormat"
+        },
+        "truncated": {
+          "description": "True when `contents` stops before the end of the file (the range, the read cap, or the frame\nbound); `nextOffset` then says where the next unread byte is.",
+          "type": "boolean"
+        },
+        "version": {
+          "description": "Opaque, at most [crate::limits::WORKSPACE_FILE_VERSION_MAX_BYTES]: send it back as\n`expectedVersion` to save only if the file is unchanged. Present only when the whole file was\nread.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "relativePath",
+        "contents",
+        "byteLength",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "WorkspaceFileWritten": {
+      "description": "v1 `ProjectWriteFileResult`.",
+      "properties": {
+        "relativePath": {
+          "type": "string"
+        },
+        "version": {
+          "description": "The saved file's new version (see [WorkspaceFile::version]).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "relativePath"
+      ],
+      "type": "object"
+    },
+    "WorkspaceLineEnding": {
+      "anyOf": [
+        {
+          "enum": [
+            "lf",
+            "crlf",
+            "cr",
+            "mixed"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
     "WorkspaceListing": {
       "description": "v1 `ProjectListEntriesResult` for one folder.",
       "properties": {
@@ -8268,6 +8610,42 @@
       "description": "Bounded display note; the runtime limit counts UTF-16 units.",
       "maxLength": 2000,
       "type": "string"
+    },
+    "WorkspaceTextEncoding": {
+      "anyOf": [
+        {
+          "enum": [
+            "utf-8",
+            "unsupported"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "WorkspaceTextFormat": {
+      "additionalProperties": false,
+      "description": "v1 `ProjectTextFormat`: how a text file is stored, so a save writes it back the same way.",
+      "properties": {
+        "bom": {
+          "description": "The file starts with a UTF-8 byte order mark.",
+          "type": "boolean"
+        },
+        "encoding": {
+          "$ref": "#/$defs/WorkspaceTextEncoding"
+        },
+        "lineEnding": {
+          "$ref": "#/$defs/WorkspaceLineEnding"
+        }
+      },
+      "required": [
+        "encoding",
+        "bom",
+        "lineEnding"
+      ],
+      "type": "object"
     },
     "WorktreeContinuationDelivery": {
       "anyOf": [
@@ -8951,6 +9329,26 @@
         "machine": {
           "$ref": "#/$defs/MachineRef",
           "description": "Forwarded origin; absent for this host."
+        },
+        "nativeAgents": {
+          "description": "Snapshot/resync replaces native history in full; live updates use existing item and run frames.",
+          "items": {
+            "$ref": "#/$defs/NativeAgentSummary"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "nativeAgentsFrom": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nativeAgentsTruncated": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
         },
         "subId": {
           "type": "string"

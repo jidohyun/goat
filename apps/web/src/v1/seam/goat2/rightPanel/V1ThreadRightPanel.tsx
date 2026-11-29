@@ -22,7 +22,7 @@
 //   closing one (its x, the tab menu's close others / to the right / all) goes through onCloseSideChats, which archives
 //   the side chat (asking first when it has a conversation) before its tab goes; other tabs close as in v1.
 //   P3-W's tab row (seam components/RightPanelTabs.tsx) shows a side chat tab as its "Side N" title with the tooltip
-//   "Side N · <parent title>", its tab menu's "Open as a full thread" calls onOpenSideChatThread, and the "+" menu's
+//   "Side N · <parent title> · <parent status>", its tab menu's "Open as a full thread" calls onOpenSideChatThread, and the "+" menu's
 //   "New side chat" calls onNewSideChat (P3-T's newSideChat).
 // - P3-T: a terminal tab draws the thread's terminals (PersistentThreadTerminalPanel, v1 ChatRightPanel terminal
 //   surface); "+" -> Terminal opens a host terminal into a new tab (v1 usePanelTerminalActions addTerminalSurface).
@@ -58,6 +58,9 @@ import { isElectron } from "../../../env";
 import { Planned } from "../../../../planned/Planned.tsx";
 import { PLANNED, type PlannedId } from "../../../../planned/registry.ts";
 import { GOAT2_ENVIRONMENT_ID } from "../environment";
+import { cardShell } from "../sidebar/cardShell";
+import { sideChatParentStatus } from "../../../components/sideChat/sideChat.logic";
+import type { ThreadCard } from "@goat2/contracts-rs";
 import { goat2PreviewSnapshot, useGoat2ThreadBrowser } from "../../previewStateStore";
 import { V1BrowserTab, type Goat2BrowserAskPage } from "../browser/V1BrowserTab";
 import { goat2RuntimeTabId } from "../browser/Goat2BrowserHost";
@@ -121,15 +124,25 @@ export interface V1ThreadRightPanelProps {
   readonly sideChat?: ((threadId: string) => ReactNode) | null;
   /** P3-T: closes side chat tabs (archives their side chats); without it they close as any tab. */
   readonly onCloseSideChats?: (threadIds: readonly string[]) => void;
-  /** P3-T: opens a side chat as a full thread. Not called yet: P3-W's tab menu item "Open as a full thread" is not added. */
+  /** P3-T: opens a side chat as a full thread; the tab menu's "Open as a full thread" (P3-W's RightPanelTabs) calls it. */
   readonly onOpenSideChatThread?: (threadId: string) => void;
   /** P3-T's newSideChat (focus its composer): the "+" menu's "New side chat"; absent when the thread offers no side chat. */
   readonly onNewSideChat?: (() => void) | undefined;
   readonly newSideChatShortcut?: string | undefined;
-  /** The parent thread's title, for a side chat tab's tooltip. */
-  readonly sideChatParentTitle?: string | null | undefined;
+  /** The parent thread's card (and the cards its shell reads), for a side chat tab's tooltip "Side N · <title> · <status>"
+   * (PRD part3/side-chat.md section 3); the status is v1's sideChatParentStatus, as V1SideChatSurface shows it. */
+  readonly sideChatParent?: { readonly card: ThreadCard; readonly cards: Readonly<Record<string, ThreadCard>> } | null | undefined;
   /** Ask in a Browser tab: puts the page into this thread's composer. Absent when there is no composer (Ask hidden). */
   readonly onAsk?: ((page: Goat2BrowserAskPage) => void) | undefined;
+}
+
+// The side chat tooltip's parent part (v1 sideChatParentStatus over the parent's shell, the same call V1SideChatSurface
+// makes for its empty-state status, so both always agree).
+const IDLE_PARENT = { runtime: null, latestRun: null, hasPendingApprovals: false, hasPendingUserInput: false, goal: null } as const;
+function sideChatParentLabel(parent: V1ThreadRightPanelProps["sideChatParent"]): string | null {
+  if (!parent) return null;
+  const status = sideChatParentStatus(cardShell(parent.card, parent.cards) ?? IDLE_PARENT);
+  return parent.card.title + " · " + status.label;
 }
 
 const sideChatThreadId = (surface: RightPanelSurface): string | null =>
@@ -347,7 +360,7 @@ function PresentRightPanel(
       onAddSideChat={props.onNewSideChat}
       addSideChatShortcut={props.newSideChatShortcut}
       onOpenSideChatThread={props.onOpenSideChatThread}
-      sideChatParentTitle={props.sideChatParentTitle}
+      sideChatParentTitle={sideChatParentLabel(props.sideChatParent)}
       browserAvailable
       terminalAvailable={hasWorkspace && terminals !== null}
       diffAvailable={hasWorkspace}

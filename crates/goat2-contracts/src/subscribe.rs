@@ -80,7 +80,9 @@ crate::open_enum! {
 
 /// Frames a client sends: subscriptions, then commands. Every command carries `reqId` (matched by
 /// `command_result`) and `clientRequestId` (idempotency: the host applies one id once and replays
-/// its result).
+/// its result). Client-sent `reqId`, `clientRequestId` and `subId` are non-empty and at most
+/// 256 UTF-16 units. Command responses echo `reqId`, so this keeps reply envelopes small.
+/// JSON Schema counts code points rather than UTF-16 units; serde is authoritative.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(
     tag = "type",
@@ -89,23 +91,29 @@ crate::open_enum! {
 )]
 pub enum ClientFrame {
     /// Open a remote machine. R-D handles remote connections; until then it is unavailable.
-    /// Like other commands, request ids and unknown interest strings have no per-field limit;
-    /// the host's `WS_MAX_CLIENT_MESSAGE_BYTES` bounds the whole incoming frame.
     #[serde(deserialize_with = "closed_open_machine")]
     #[schemars(extend("additionalProperties" = false))]
     OpenMachine {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
+        #[schemars(with = "ClosedMachineRef")]
         machine: crate::MachineRef,
     },
     /// Set the remote machine stream interest; R-D applies the level and connection policy.
-    /// Request ids and unknown levels have no per-field limit; the host bounds the whole frame
-    /// with `WS_MAX_CLIENT_MESSAGE_BYTES`.
     #[serde(deserialize_with = "closed_set_machine_interest")]
     #[schemars(extend("additionalProperties" = false))]
     SetMachineInterest {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
+        #[schemars(with = "ClosedMachineRef")]
         machine: crate::MachineRef,
         level: MachineInterest,
     },
@@ -113,20 +121,28 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_subscribe_fleet")]
     #[schemars(extend("additionalProperties" = false))]
     SubscribeFleet {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
     },
     SubscribeProviders {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
     },
     /// Start the inbox feed (structure/71 I-1, v1 `DecisionFeed`): the host sends `inbox` with
     /// every open item at once and again on each change.
     SubscribeInbox {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
     },
     /// Start the bot attention feed (structure/71 I-2, v1 channel attention stream): `attention`
     /// frames carry events whose `sequence` is greater than `afterSequence` (all when absent).
     /// A sequence never repeats.
     SubscribeAttention {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
         #[serde(
             default,
@@ -139,12 +155,16 @@ pub enum ClientFrame {
     },
     /// Start the settings feed: `settings` at subscribe and after each change.
     SubscribeSettings {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
     },
     /// Subscribe to the whole list of live projects in stored order. Sent on subscribe and change.
     #[serde(deserialize_with = "closed_subscribe_projects")]
     #[schemars(extend("additionalProperties" = false))]
     SubscribeProjects {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
     },
     /// Subscribe to whole live host pressure, disk and admission snapshots on subscribe and change.
@@ -153,11 +173,17 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_subscribe_host_status")]
     #[schemars(extend("additionalProperties" = false))]
     SubscribeHostStatus {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
     },
     /// Change host settings; absent fields stay as they are. Answered by `command_result`.
     UpdateSettings {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -171,14 +197,22 @@ pub enum ClientFrame {
     /// (`not_available`, `invalid_request`, `thread_not_found`, `request_not_found`). Until lanes E
     /// and P2-E deliver answers, the host refuses every answer with `not_available`.
     AnswerSecretRequest {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         request_id: crate::ids::RequestId,
         answer: crate::secret::SecretRequestAnswer,
     },
     UpdateBot {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         bot_id: BotId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,12 +238,20 @@ pub enum ClientFrame {
         instructions: Option<String>,
     },
     ListBotNotes {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         bot_id: BotId,
     },
     WriteBotNotes {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         bot_id: BotId,
         text: String,
@@ -221,7 +263,11 @@ pub enum ClientFrame {
     /// `~/.goat2/ui-state.json` (batched writes), never in the thread log. Cards then derive
     /// `unread` from it.
     MarkRead {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         #[serde(with = "crate::serde_util::safe_u64")]
@@ -230,7 +276,11 @@ pub enum ClientFrame {
         seq: u64,
     },
     GetTurnItem {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         item_id: ItemId,
@@ -240,7 +290,11 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_create_asset_url")]
     #[schemars(extend("additionalProperties" = false))]
     CreateAssetUrl {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         attachment_id: String,
@@ -251,14 +305,22 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_mcp_app_request")]
     #[schemars(extend("additionalProperties" = false))]
     McpAppRequest {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         item_id: ItemId,
         request: crate::mcp_app::McpAppRequestBody,
     },
     RefreshProviders {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -268,18 +330,30 @@ pub enum ClientFrame {
         refresh_models: Option<bool>,
     },
     ProviderInstallStart {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         instance_id: ProviderInstanceId,
     },
     ProviderInstallCancel {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         instance_id: ProviderInstanceId,
         operation_id: String,
     },
     ProviderAuthStart {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         instance_id: ProviderInstanceId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,7 +362,11 @@ pub enum ClientFrame {
     },
     /// Contains secrets: never log or persist this frame, including goat.jsonl and tracing.
     ProviderAuthRespond {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         instance_id: ProviderInstanceId,
         #[serde(with = "crate::serde_util::auth_operation_id")]
@@ -302,24 +380,40 @@ pub enum ClientFrame {
         response: ProviderAuthResponse,
     },
     ProviderAuthCancel {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         instance_id: ProviderInstanceId,
         flow_id: String,
     },
     ProviderAuthLogout {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         instance_id: ProviderInstanceId,
     },
     AcceptAcpRegistryUrlAuth {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         instance_id: ProviderInstanceId,
         elicitation_id: String,
     },
     SearchAcpRegistry {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         query: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -327,12 +421,20 @@ pub enum ClientFrame {
         limit: Option<u32>,
     },
     PrepareAcpRegistryAgent {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         agent_id: String,
     },
     SetProviderInstance {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         instance_id: ProviderInstanceId,
         driver: String,
@@ -361,20 +463,28 @@ pub enum ClientFrame {
 
     /// Start `subscribeCards`. No cursor means "from the start".
     SubscribeCards {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
         after: Option<CardCursor>,
     },
     /// Start `subscribeThread`. No cursor means "from the latest checkpoint".
     SubscribeThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
         thread_id: ThreadId,
         after: Option<ThreadCursor>,
     },
     Unsubscribe {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
     },
     /// Older lines for scroll-back: up to `limit` lines with `seq < before`.
     ReadPage {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
         thread_id: ThreadId,
         #[serde(with = "crate::serde_util::safe_u64")]
@@ -385,6 +495,8 @@ pub enum ClientFrame {
     },
     /// The client's text offset did not match; resend this item's text from offset 0.
     ResyncItem {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
         item_id: ItemId,
     },
@@ -392,6 +504,8 @@ pub enum ClientFrame {
     /// `vcs_diff` with the same `reqId`, or `error` naming it. `runId` picks a turn for the `turn`
     /// scope (the latest when absent). `ignoreWhitespace` defaults to true (v1 `getTurnDiff`).
     VcsDiff {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
         thread_id: ThreadId,
         scope: crate::vcs::DiffScope,
@@ -413,6 +527,8 @@ pub enum ClientFrame {
     /// `paths` are repository-relative, a renamed file lists its old and new path. Answer:
     /// `vcs_patch` with the same `reqId`, or `error` naming it.
     VcsPatch {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
         thread_id: ThreadId,
         from: String,
@@ -426,7 +542,11 @@ pub enum ClientFrame {
     /// Start a terminal for a thread (lane P3-T). `cwd` defaults to the thread's folder, `shell`
     /// (program and arguments) to the machine's shell. Answer: `command_result` with `terminal`.
     TerminalOpen {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,7 +561,11 @@ pub enum ClientFrame {
     /// Hand an idle thread's engine session to its interactive CLI in a terminal.
     /// Answer: `command_result` with `terminal`.
     TerminalOpenTui {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         cols: u16,
@@ -450,13 +574,21 @@ pub enum ClientFrame {
     /// A thread's terminals, live and ended. Answer: `command_result` with `terminals`. Reading and
     /// `terminal_close` are idempotent by nature; the open commands dedupe their `clientRequestId`.
     TerminalList {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
     },
     /// End a terminal this GOAT owns.
     TerminalClose {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         terminal_id: String,
     },
@@ -467,7 +599,11 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_list_refs")]
     #[schemars(extend("additionalProperties" = false))]
     ListRefs {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         cwd: crate::ProjectText,
         /// Case-insensitive substring of the ref name (v1 `filterBranchesForListQuery`).
@@ -502,6 +638,8 @@ pub enum ClientFrame {
     /// Stream a terminal's output: the buffer from `after` (the start when absent or from another
     /// attach), then live `terminal_output`. `cols`/`rows` size the terminal if this is the first view.
     SubscribeTerminal {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
         terminal_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -530,16 +668,111 @@ pub enum ClientFrame {
     /// `cwd` is the workspace root (absolute, `~` allowed); `directoryPath` is relative to it, `""`
     /// for the root. Answer: `command_result` with `workspaceListing`. Reading is idempotent.
     WorkspaceListEntries {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         cwd: String,
         directory_path: String,
+    },
+    /// Read a file of a workspace (lane P3-F; v1 `projects.readFile`, `ProjectReadFileInput`
+    /// project.ts:454-460 @ 916b5ccc1b2). `relativePath` is relative to `cwd`, or an absolute host
+    /// path as v1 allows for reads (only workspace-relative paths are writable); non-empty, at most
+    /// [crate::limits::WORKSPACE_FILE_PATH_MAX_UTF16] UTF-16 units (serde is authoritative: the JSON
+    /// Schema's `maxLength` counts code points, an accepted residual). `range` (new) reads one page.
+    /// Answer: `command_result` with `workspaceFile`; a refusal's `error.reason` is a v1
+    /// `ProjectFileFailure` tag (see [CommandError]). As v1: a binary file (a NUL byte) is refused
+    /// with `binary_file`; text that is not UTF-8 is answered, decoded lossily, with
+    /// `textFormat.encoding` `unsupported`. The answer always fits one frame: the host ends
+    /// `contents` early (`truncated`, `nextOffset` = the next unread byte) rather than exceed it, and
+    /// refuses with `payload_too_large` when the request id leaves no room for any text. The
+    /// `clientRequestId` is reserved with these arguments (another command or other arguments on it
+    /// are an `idempotency_conflict`), but each identical frame reads the file afresh: never replayed.
+    #[serde(deserialize_with = "closed_workspace_read_file")]
+    #[schemars(extend("additionalProperties" = false))]
+    WorkspaceReadFile {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        client_request_id: String,
+        cwd: crate::ProjectText,
+        #[schemars(length(min = 1, max = 512), regex(pattern = r"^[^\x00]*$"))]
+        relative_path: String,
+        /// An absent file answers `exists: false` with empty contents instead of a refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[schemars(with = "bool")]
+        allow_missing: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[schemars(with = "crate::workspace_files::WorkspaceFileRange")]
+        range: Option<crate::workspace_files::WorkspaceFileRange>,
+    },
+    /// Save a file of a workspace (lane P3-F; v1 `projects.writeFile`, `ProjectWriteFileInput`
+    /// project.ts:542-549). `relativePath` must be inside `cwd` (no absolute path). `contents` is at
+    /// most [crate::limits::WORKSPACE_FILE_CONTENTS_MAX_BYTES] UTF-8 bytes. With `expectedVersion`
+    /// the host saves only if the file still has that version, else refuses with
+    /// `changed_on_disk` (or `deleted_on_disk`) and writes nothing. `textFormat` keeps the BOM and
+    /// line endings the file was read with; a `textFormat` the host cannot write back (encoding
+    /// `unsupported`, or `mixed` line endings) is refused with `unsupported_text_format`, as v1.
+    /// `expectedVersion` is at most [crate::limits::WORKSPACE_FILE_VERSION_MAX_BYTES] UTF-8 bytes
+    /// (serde is authoritative; the schema counts code points). Answer: `command_result` with
+    /// `workspaceFileWritten`.
+    /// Residual, as v1 (atomicWorkspaceWrite.ts:284-296 @ 916b5ccc1b2): the staged file is checked,
+    /// then published by name with one rename, so a folder swapped for a link in between can move
+    /// the save elsewhere. It needs write access inside the workspace and only redirects the
+    /// person's own save; descriptor-relative writes (`openat`/`renameat`) are a follow-up.
+    #[serde(deserialize_with = "closed_workspace_write_file")]
+    #[schemars(extend("additionalProperties" = false))]
+    WorkspaceWriteFile {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        client_request_id: String,
+        cwd: crate::ProjectText,
+        #[schemars(length(min = 1, max = 512), regex(pattern = r"^[^\x00]*$"))]
+        relative_path: String,
+        contents: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[schemars(with = "String", length(min = 1, max = 128))]
+        expected_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[schemars(with = "crate::workspace_files::WorkspaceTextFormat")]
+        text_format: Option<crate::workspace_files::WorkspaceTextFormat>,
+    },
+    /// Mint a URL for a workspace file (images, PDF, media; v1 FilePreviewPanel.tsx:1015 minted one
+    /// with `assetEnvironment.createUrl`). Paths as `workspace_read_file`. Answer: `command_result`
+    /// with `assetUrl`, the same shape and rules as `create_asset_url`. A read: answered afresh,
+    /// never replayed. The host refuses it with `not_available` until its asset service lands
+    /// (lane P3-F, shared with P3-R's `create_asset_url`).
+    #[serde(deserialize_with = "closed_workspace_asset_url")]
+    #[schemars(extend("additionalProperties" = false))]
+    WorkspaceAssetUrl {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        client_request_id: String,
+        cwd: crate::ProjectText,
+        #[schemars(length(min = 1, max = 512), regex(pattern = r"^[^\x00]*$"))]
+        relative_path: String,
     },
     /// Watch exactly these open folders of a workspace (lane P3-F). Sending it again with the same
     /// `subId` replaces the set; `unsubscribe` (or closing the connection) drops every watch. At most
     /// [crate::limits::WORKSPACE_WATCH_DIRS_MAX] folders. The host answers `workspace_watching` once
     /// the new folders are watched, then `workspace_changed` when a folder's listing may differ.
     SubscribeWorkspace {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         sub_id: String,
         cwd: String,
         directories: Vec<String>,
@@ -550,7 +783,11 @@ pub enum ClientFrame {
     /// Put an input in a thread's mailbox. `mode` is the sender's request; `interrupt` only from
     /// the explicit "stop and send" button.
     SendInput {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         text: String,
@@ -577,7 +814,11 @@ pub enum ClientFrame {
     },
     /// Create a thread, optionally with its first input.
     StartThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         #[serde(deserialize_with = "known_thread_kind")]
         #[ts(as = "ThreadKindKnown")]
@@ -600,10 +841,10 @@ pub enum ClientFrame {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::serde_util::present_nonnull"
+            deserialize_with = "closed_optional_machine_ref"
         )]
         #[ts(optional)]
-        #[schemars(with = "crate::MachineRef")]
+        #[schemars(with = "ClosedMachineRef")]
         machine: Option<crate::MachineRef>,
         /// Required for ordinary threads. A side chat can inherit its parent's selection.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -637,19 +878,31 @@ pub enum ClientFrame {
     },
     /// Stop the thread's current run (the explicit Stop button).
     StopThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
     },
     /// Release a queue held after a stop.
     ResumeQueue {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
     },
     /// Answer an open request. For kind `resend` the outcome is `resend` or `dropped`.
     ResolveRequest {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         request_id: RequestId,
@@ -673,7 +926,11 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_retry_thread")]
     #[schemars(extend("additionalProperties" = false))]
     RetryThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
     },
@@ -681,7 +938,11 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_settle_thread")]
     #[schemars(extend("additionalProperties" = false))]
     SettleThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         #[serde(
@@ -696,7 +957,11 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_unsettle_thread")]
     #[schemars(extend("additionalProperties" = false))]
     UnsettleThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
     },
@@ -713,7 +978,11 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_handoff_take_over")]
     #[schemars(extend("additionalProperties" = false))]
     HandoffTakeOver {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         request_id: crate::ids::RequestId,
@@ -721,7 +990,11 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_snooze_thread")]
     #[schemars(extend("additionalProperties" = false))]
     SnoozeThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         #[serde(deserialize_with = "valid_snooze_timestamp")]
@@ -731,14 +1004,22 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_unsnooze_thread")]
     #[schemars(extend("additionalProperties" = false))]
     UnsnoozeThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
     },
     #[serde(deserialize_with = "closed_set_auto_settle")]
     #[schemars(extend("additionalProperties" = false))]
     SetAutoSettle {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         enabled: bool,
@@ -748,7 +1029,11 @@ pub enum ClientFrame {
     /// (it keeps its time and key). `orderKey` is the client's sort key (v1 fractional index); the
     /// host never invents one.
     PinThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         #[serde(
@@ -767,14 +1052,22 @@ pub enum ClientFrame {
     /// Unpin a thread (v1 `thread.unpin`, orchestrationV2.ts:3000-3004): clears `pinnedAt` and
     /// `pinOrderKey`; unpinning an unpinned thread changes nothing.
     UnpinThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
     },
     /// Move a pinned thread (v1 `thread.pin.reorder`, orchestrationV2.ts:3005-3010): sets
     /// `pinOrderKey`.
     ReorderPinnedThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         #[serde(with = "crate::serde_util::pin_order_key")]
@@ -783,13 +1076,32 @@ pub enum ClientFrame {
         order_key: String,
     },
     ArchiveThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         archived: bool,
     },
-    RenameThread {
+    #[serde(deserialize_with = "closed_regenerate_thread_title")]
+    #[schemars(extend("additionalProperties" = false))]
+    RegenerateThreadTitle {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        client_request_id: String,
+        thread_id: ThreadId,
+    },
+    RenameThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         title: String,
@@ -797,7 +1109,11 @@ pub enum ClientFrame {
     /// Change engine settings or follow-up mode; written as `thread.changed`, applies from the
     /// next run.
     ChangeThread {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -825,7 +1141,11 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_change_thread_workspace")]
     #[schemars(extend("additionalProperties" = false))]
     ChangeThreadWorkspace {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         workspace_strategy: crate::WorkspaceStrategy,
@@ -850,7 +1170,11 @@ pub enum ClientFrame {
     #[serde(deserialize_with = "closed_handoff_worktree")]
     #[schemars(extend("additionalProperties" = false))]
     HandoffWorktree {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         branch: crate::GitRefName,
@@ -889,7 +1213,11 @@ pub enum ClientFrame {
     },
     /// Replace the text of a queued input (`input.changed {text}`).
     EditQueued {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         input_id: InputId,
@@ -897,28 +1225,44 @@ pub enum ClientFrame {
     },
     /// Remove a queued input (`input.changed {cancelled: true}`).
     CancelQueued {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         input_id: InputId,
     },
     /// Set the queue order; `inputIds` lists every queued input in the new order.
     ReorderQueued {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         input_ids: Vec<InputId>,
     },
     /// Steer a queued input into the running turn (`input.changed {mode: steer}`).
     PromoteToSteer {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
         input_id: InputId,
     },
     /// Create a member bot and its `bot` thread.
     CreateBot {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         name: String,
         purpose: String,
@@ -994,6 +1338,9 @@ impl ClientFrame {
             | Self::RenameThread {
                 client_request_id, ..
             }
+            | Self::RegenerateThreadTitle {
+                client_request_id, ..
+            }
             | Self::ChangeThread {
                 client_request_id, ..
             }
@@ -1055,6 +1402,15 @@ impl ClientFrame {
                 client_request_id, ..
             }
             | Self::WorkspaceListEntries {
+                client_request_id, ..
+            }
+            | Self::WorkspaceReadFile {
+                client_request_id, ..
+            }
+            | Self::WorkspaceWriteFile {
+                client_request_id, ..
+            }
+            | Self::WorkspaceAssetUrl {
                 client_request_id, ..
             }
             | Self::RefreshProviders {
@@ -1187,6 +1543,24 @@ pub struct CommandValue {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub workspace_listing: Option<crate::workspace_files::WorkspaceListing>,
+    /// `workspace_read_file`: the file's text (or one page of it).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::present_nonnull"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "crate::workspace_files::WorkspaceFile")]
+    pub workspace_file: Option<crate::workspace_files::WorkspaceFile>,
+    /// `workspace_write_file`: the file was saved.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::present_nonnull"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "crate::workspace_files::WorkspaceFileWritten")]
+    pub workspace_file_written: Option<crate::workspace_files::WorkspaceFileWritten>,
 }
 
 /// Failure class, v1 `AgentSurfaceErrorCode` (`agentSurface/envelope.ts`). The domain cause goes in
@@ -1219,6 +1593,12 @@ pub enum AgentSurfaceErrorCode {
 /// `payload_too_large`; `conflict` / `stale_run` (the thread received another run before
 /// settlement, v1 Orchestrator.ts:2801-2806); `unavailable` / `not_available` (the command's host module has not
 /// landed yet); `invalid_request` / `invalid_request`; `internal` / `internal`.
+///
+/// `workspace_read_file`, `workspace_write_file` and `workspace_asset_url` refuse with a v1
+/// `ProjectFileFailure` tag as `reason` (project.ts:482-491 @ 916b5ccc1b2; an open domain, so a
+/// newer host may add tags): `workspace_path_outside_root`, `resolved_path_outside_root`,
+/// `path_not_file`, `binary_file`, `changed_on_disk`, `deleted_on_disk`,
+/// `unsupported_text_format`, `operation_failed`. Messages never include the path or contents.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandError {
@@ -1372,6 +1752,29 @@ pub enum HostFrame {
         sub_id: String,
         thread_id: ThreadId,
         cursor: ThreadCursor,
+        /// Snapshot/resync replaces native history in full; live updates use existing item and run frames.
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            with = "crate::log::native_agent_fields::list"
+        )]
+        #[ts(optional, as = "Option<Vec<crate::NativeAgentSummary>>")]
+        #[schemars(with = "Vec<crate::NativeAgentSummary>", length(max = 256))]
+        native_agents: Vec<crate::NativeAgentSummary>,
+        #[serde(
+            default,
+            skip_serializing_if = "crate::log::native_agent_fields::is_zero"
+        )]
+        #[ts(optional, as = "Option<u32>")]
+        native_agents_truncated: u32,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::log::native_agent_fields::seq_opt"
+        )]
+        #[ts(optional, as = "Option<u64>")]
+        #[schemars(with = "u64")]
+        native_agents_from: Option<u64>,
     },
     /// Ephemeral cursor state, never written to goat.jsonl or the card: latest only per
     /// (threadId, snapshot.identity.targetId). Delivered to connections subscribed with
@@ -1574,6 +1977,15 @@ pub enum HostFrame {
     },
 }
 
+fn client_frame_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let id =
+        String::deserialize(d).map_err(|_| serde::de::Error::custom("invalid client frame"))?;
+    if id.is_empty() || id.encode_utf16().count() > crate::limits::CLIENT_FRAME_ID_MAX_UTF16 {
+        return Err(serde::de::Error::custom("invalid client frame"));
+    }
+    Ok(id)
+}
+
 // Variant-level deserializers keep the public enum shape and leave older frames open.
 // Map every parse failure to the same message so rejected input cannot leak into errors.
 macro_rules! closed_frame {
@@ -1589,57 +2001,96 @@ macro_rules! closed_frame {
     };
 }
 
+// Commands have a closed nested machine reference even though wire records are open.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ClosedMachineRef {
+    #[schemars(
+        length(min = 1, max = 256),
+        regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+    )]
+    node_id: String,
+    #[schemars(
+        length(min = 1, max = 256),
+        regex(
+            pattern = r"^[^\x00-\x1f\x7f-\x9f\u2028\u2029]*[^\s\x00-\x1f\x7f-\x9f\u2028\u2029][^\x00-\x1f\x7f-\x9f\u2028\u2029]*$"
+        )
+    )]
+    name: String,
+}
+fn closed_machine_ref<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::MachineRef, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Raw {
+        node_id: String,
+        name: String,
+    }
+    let raw = Raw::deserialize(d).map_err(|_| serde::de::Error::custom("invalid client frame"))?;
+    serde_json::from_value(serde_json::json!({"nodeId":raw.node_id,"name":raw.name}))
+        .map_err(|_| serde::de::Error::custom("invalid client frame"))
+}
+pub(crate) fn closed_optional_machine_ref<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::MachineRef>, D::Error> {
+    closed_machine_ref(d).map(Some)
+}
 closed_frame!(closed_open_machine, (String, String, crate::MachineRef), {
-    req_id: String, client_request_id: String, machine: crate::MachineRef
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, #[serde(deserialize_with = "closed_machine_ref")] machine: crate::MachineRef
 }, |r: Raw| (r.req_id, r.client_request_id, r.machine));
 closed_frame!(closed_set_machine_interest, (String, String, crate::MachineRef, MachineInterest), {
-    req_id: String, client_request_id: String, machine: crate::MachineRef, level: MachineInterest
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, #[serde(deserialize_with = "closed_machine_ref")] machine: crate::MachineRef, level: MachineInterest
 }, |r: Raw| (r.req_id, r.client_request_id, r.machine, r.level));
-closed_frame!(closed_subscribe_fleet, String, { sub_id: String }, |r: Raw| r.sub_id);
-closed_frame!(closed_subscribe_host_status, String, { sub_id: String }, |r: Raw| r.sub_id);
-closed_frame!(closed_subscribe_projects, String, { sub_id: String }, |r: Raw| r.sub_id);
+closed_frame!(closed_subscribe_fleet, String, { #[serde(deserialize_with = "client_frame_id")] sub_id: String }, |r: Raw| r.sub_id);
+closed_frame!(closed_subscribe_host_status, String, { #[serde(deserialize_with = "client_frame_id")] sub_id: String }, |r: Raw| r.sub_id);
+closed_frame!(closed_subscribe_projects, String, { #[serde(deserialize_with = "client_frame_id")] sub_id: String }, |r: Raw| r.sub_id);
 closed_frame!(closed_retry_thread, (String, String, ThreadId), {
-    req_id: String, client_request_id: String, thread_id: ThreadId
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId
+}, |r: Raw| (r.req_id, r.client_request_id, r.thread_id));
+closed_frame!(closed_regenerate_thread_title, (String, String, ThreadId), {
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id));
 closed_frame!(closed_change_thread_workspace, (String, String, ThreadId, crate::WorkspaceStrategy, Option<Option<crate::AbsoluteWorktreePath>>, Option<Option<crate::GitRefName>>), {
-    req_id: String, client_request_id: String, thread_id: ThreadId, workspace_strategy: crate::WorkspaceStrategy,
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId, workspace_strategy: crate::WorkspaceStrategy,
     #[serde(default, deserialize_with = "crate::serde_util::present_nullable")] expected_worktree_path: Option<Option<crate::AbsoluteWorktreePath>>,
     #[serde(default, deserialize_with = "crate::serde_util::present_nullable")] expected_branch: Option<Option<crate::GitRefName>>
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id, r.workspace_strategy, r.expected_worktree_path, r.expected_branch));
 closed_frame!(closed_handoff_worktree, (String, String, ThreadId, crate::GitRefName, Option<crate::GitRefName>, Option<bool>, Option<bool>, Option<crate::ContinuationPrompt>), {
-    req_id: String, client_request_id: String, thread_id: ThreadId, branch: crate::GitRefName,
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId, branch: crate::GitRefName,
     #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")] base_ref: Option<crate::GitRefName>,
     #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")] start_from_origin: Option<bool>,
     #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")] run_setup_script: Option<bool>,
     #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")] continuation_prompt: Option<crate::ContinuationPrompt>
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id, r.branch, r.base_ref, r.start_from_origin, r.run_setup_script, r.continuation_prompt));
 closed_frame!(closed_settle_thread, (String, String, ThreadId, Option<RunId>), {
-    req_id: String, client_request_id: String, thread_id: ThreadId,
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId,
     #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")]
     expected_latest_run_id: Option<RunId>
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id, r.expected_latest_run_id));
 closed_frame!(closed_unsettle_thread, (String, String, ThreadId), {
-    req_id: String, client_request_id: String, thread_id: ThreadId
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id));
 closed_frame!(closed_handoff_take_over, (String, String, ThreadId, crate::ids::RequestId), {
-    req_id: String, client_request_id: String, thread_id: ThreadId, request_id: crate::ids::RequestId
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId, request_id: crate::ids::RequestId
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id, r.request_id));
 closed_frame!(closed_snooze_thread, (String, String, ThreadId, String), {
-    req_id: String, client_request_id: String, thread_id: ThreadId,
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId,
     #[serde(deserialize_with = "valid_snooze_timestamp")]
     snoozed_until: String
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id, r.snoozed_until));
 closed_frame!(closed_unsnooze_thread, (String, String, ThreadId), {
-    req_id: String, client_request_id: String, thread_id: ThreadId
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id));
 closed_frame!(closed_set_auto_settle, (String, String, ThreadId, bool), {
-    req_id: String, client_request_id: String, thread_id: ThreadId, enabled: bool
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId, enabled: bool
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id, r.enabled));
 closed_frame!(closed_create_asset_url, (String, String, ThreadId, String), {
-    req_id: String, client_request_id: String, thread_id: ThreadId, attachment_id: String
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId, attachment_id: String
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id, r.attachment_id));
 closed_frame!(closed_mcp_app_request, (String, String, ThreadId, ItemId, crate::mcp_app::McpAppRequestBody), {
-    req_id: String, client_request_id: String, thread_id: ThreadId, item_id: ItemId,
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId, item_id: ItemId,
     request: crate::mcp_app::McpAppRequestBody
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id, r.item_id, r.request));
 
@@ -1659,7 +2110,9 @@ fn closed_list_refs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ListRefsFi
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Raw {
+        #[serde(deserialize_with = "client_frame_id")]
         req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
         client_request_id: String,
         cwd: crate::ProjectText,
         #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")]
@@ -1693,6 +2146,131 @@ fn closed_list_refs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ListRefsFi
         r.refresh,
         r.limit,
     ))
+}
+
+/// A workspace file path as v1 checks it: non-empty and at most
+/// [crate::limits::WORKSPACE_FILE_PATH_MAX_UTF16] UTF-16 units (no NUL, which no host path holds).
+fn valid_workspace_file_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains('\0')
+        && path.encode_utf16().count() <= crate::limits::WORKSPACE_FILE_PATH_MAX_UTF16
+}
+
+type WorkspaceReadFileFields = (
+    String,
+    String,
+    crate::ProjectText,
+    String,
+    Option<bool>,
+    Option<crate::workspace_files::WorkspaceFileRange>,
+);
+/// `workspace_read_file` is closed; the path and range are bounded (no value is echoed on refusal).
+fn closed_workspace_read_file<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<WorkspaceReadFileFields, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Raw {
+        #[serde(deserialize_with = "client_frame_id")]
+        req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        client_request_id: String,
+        cwd: crate::ProjectText,
+        relative_path: String,
+        #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")]
+        allow_missing: Option<bool>,
+        #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")]
+        range: Option<crate::workspace_files::WorkspaceFileRange>,
+    }
+    let invalid = || serde::de::Error::custom("invalid client frame");
+    let r = Raw::deserialize(d).map_err(|_| invalid())?;
+    let range_ok = r.range.is_none_or(|range| {
+        range.length >= 1
+            && range.length as usize <= crate::limits::WORKSPACE_FILE_CONTENTS_MAX_BYTES
+    });
+    if !valid_workspace_file_path(&r.relative_path) || !range_ok {
+        return Err(invalid());
+    }
+    Ok((
+        r.req_id,
+        r.client_request_id,
+        r.cwd,
+        r.relative_path,
+        r.allow_missing,
+        r.range,
+    ))
+}
+
+type WorkspaceWriteFileFields = (
+    String,
+    String,
+    crate::ProjectText,
+    String,
+    String,
+    Option<String>,
+    Option<crate::workspace_files::WorkspaceTextFormat>,
+);
+/// `workspace_write_file` is closed; path, contents and version are bounded.
+fn closed_workspace_write_file<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<WorkspaceWriteFileFields, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Raw {
+        #[serde(deserialize_with = "client_frame_id")]
+        req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        client_request_id: String,
+        cwd: crate::ProjectText,
+        relative_path: String,
+        contents: String,
+        #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")]
+        expected_version: Option<String>,
+        #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")]
+        text_format: Option<crate::workspace_files::WorkspaceTextFormat>,
+    }
+    let invalid = || serde::de::Error::custom("invalid client frame");
+    let r = Raw::deserialize(d).map_err(|_| invalid())?;
+    let version_ok = r.expected_version.as_ref().is_none_or(|v| {
+        !v.is_empty() && v.len() <= crate::limits::WORKSPACE_FILE_VERSION_MAX_BYTES
+    });
+    if !valid_workspace_file_path(&r.relative_path)
+        || r.contents.len() > crate::limits::WORKSPACE_FILE_CONTENTS_MAX_BYTES
+        || !version_ok
+    {
+        return Err(invalid());
+    }
+    Ok((
+        r.req_id,
+        r.client_request_id,
+        r.cwd,
+        r.relative_path,
+        r.contents,
+        r.expected_version,
+        r.text_format,
+    ))
+}
+
+/// `workspace_asset_url` is closed; the path is bounded.
+fn closed_workspace_asset_url<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<(String, String, crate::ProjectText, String), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Raw {
+        #[serde(deserialize_with = "client_frame_id")]
+        req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        client_request_id: String,
+        cwd: crate::ProjectText,
+        relative_path: String,
+    }
+    let invalid = || serde::de::Error::custom("invalid client frame");
+    let r = Raw::deserialize(d).map_err(|_| invalid())?;
+    if !valid_workspace_file_path(&r.relative_path) {
+        return Err(invalid());
+    }
+    Ok((r.req_id, r.client_request_id, r.cwd, r.relative_path))
 }
 
 fn valid_snooze_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
