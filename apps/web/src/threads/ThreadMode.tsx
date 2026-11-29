@@ -7,9 +7,9 @@ import { ProviderGlyph } from "@goat2/provider-icons";
 import * as P from "../paper/parts.tsx";
 import { ThreadFrame } from "./ThreadFrame.tsx";
 import { useClient, useHostContext, useHostSelector, useThread, useThreadView } from "../host/HostProvider.tsx";
-import { reviewComments as lineComments, NewThreadCanvas, NewThreadDetailsToggle, NewThreadHero, NewThreadToolbar, resetNewThreadWorkspace, sideChat, ThreadSidebarHeader, ThreadHeaderBreadcrumb, ThreadSidebarList, ThreadTitlebarControls, useNewThreadTarget, usePublishHostProjects, useThreadRightPanel, useThreadSidebarWidth, useThreadTerminalDrawer, V1Boundary, V1SideChatCloseConfirm, V1SideChatSurface, V1SideChatToggle, V1ThreadComposer, V1ThreadNotesButton, V1ThreadRightPanel, V1ThreadTerminal, V1ThreadTimeline } from "@v1/surfaces";
+import { reviewComments as lineComments, NewThreadCanvas, NewThreadDetailsToggle, NewThreadHero, NewThreadToolbar, resetNewThreadWorkspace, sideChat, ThreadSidebarHeader, ThreadHeaderBreadcrumb, ThreadSidebarList, ThreadTitlebarControls, useNewThreadTarget, usePublishHostProjects, useThreadRightPanel, useThreadSidebarWidth, useThreadTerminalDrawer, V1Boundary, V1SideChatCloseConfirm, V1SideChatSurface, V1SideChatToggle, V1ThreadComposer, V1ThreadDetailsPopover, V1ThreadNotesButton, V1ThreadRightPanel, V1ThreadTerminal, V1ThreadTimeline } from "@v1/surfaces";
 import type { RuntimeModeKnown } from "@goat2/contracts-rs";
-import { useProviderEntries } from "../providers/context.tsx";
+import { useProviderEntries, useProvidersRefused } from "../providers/context.tsx";
 import { useHostProjects } from "../host/useHostProjects.ts";
 import type { ThreadCard, TurnItem } from "../host/wire.ts";
 import { FENCED_TEXT, type TranscriptEntry, type WorkStep } from "../host/store.ts";
@@ -21,7 +21,7 @@ import { needsYouCount } from "../requests/needsYouCount.ts";
 import { ReadVisits, excerptKey, isThreadUnread, type ReadPosition } from "./readState.ts";
 import { duration } from "../lib/format.ts";
 import { useComposerDock } from "../requests/useDock.tsx";
-import { DEFAULT_SELECTION, ModelChip, defaultSelection, modelChangePending, noModelReason, selectionToSend, useModelChangePending, useThreadModelChange, type Selection } from "../providers/ModelChip.tsx";
+import { DEFAULT_SELECTION, ModelChip, defaultSelection, modelChangePending, startableSelection, selectionToSend, useModelChangePending, useThreadModelChange, type Selection } from "../providers/ModelChip.tsx";
 import { useProviderLock } from "../providers/lock.ts";
 import { followUpModeOf } from "../host/followUpMode.ts";
 import { askText, draftWithInsert, NEW_THREAD_COMPOSER, publishMainComposer, useMainComposer } from "./mainComposer.ts";
@@ -259,7 +259,7 @@ export function ThreadMode({ ui, setUi, rail, lights, stamp, toggleSidebar }: {
       })}
       panel={btn("Toggle right panel", rightPanel.toggle, { "aria-pressed": rightPanel.open, "data-right-panel-toggle": "", title: "Toggle right panel" })}
       sideChat={sideChatAvailable ? <V1SideChatToggle pressed={sideChatShown} onToggle={sideChats.toggleSideChat} shortcutLabel={sideChat.sideChatShortcutLabel} /> : null}
-      threadPanel={selected === null && !opening ? <NewThreadDetailsToggle /> : undefined}
+      threadPanel={selected ? <V1ThreadDetailsPopover key={selected.id} threadId={selected.id} card={selected} cards={snap.cards} /> : !opening ? <NewThreadDetailsToggle /> : undefined}
       header={selected ? <ThreadHeaderBreadcrumb project={project(selected)} title={selected.title} /> : null}
       main={<div data-chat-column="" style={{ backgroundColor: "#FFFFFF", display: "flex", flexDirection: "column", height: "100%", minHeight: 0, overflow: "clip", width: "100%" }}>
         {/* An open thread whose card has not arrived yet (cold start without a cache, or after cards_reset): a blank pane
@@ -323,6 +323,7 @@ function ThreadColumn({ card, onStarted, sideChatOf, empty, onSideCommand, notic
   onSideCommand?: (prompt: string) => boolean; notice?: { readonly text: string; readonly dismiss: () => void } | null;
 }) {
   const providerEntries = useProviderEntries();
+  const providersRefused = useProvidersRefused();
   const client = useClient();
   const { now } = useHostContext();
   const thread = useThread(card?.id ?? null);
@@ -457,9 +458,10 @@ function ThreadColumn({ card, onStarted, sideChatOf, empty, onSideCommand, notic
       return;
     }
     // Fast stated for a model with a Fast switch, as the chip shows it (v1 withImplicitFastModeDefault).
-    // Nothing to run (the provider list arrived without an enabled provider that reports a model): say so, keep the text.
-    if (!newSelection) { setError(noModelReason); return; }
-    const r = await run({ type: "start_thread", kind: "user", title: text.slice(0, 80), modelSelection: selectionToSend(newSelection, providerEntries ?? []), runtimeMode: newRuntimeMode, text, ...(newTarget.cwd ? { cwd: newTarget.cwd } : {}), ...(newTarget.workspaceStrategy ? { workspaceStrategy: newTarget.workspaceStrategy } : {}) });
+    // The model must be one an enabled provider lists now (startableSelection); otherwise say why and keep the text.
+    const startable = startableSelection(newSelection, providerEntries, providersRefused);
+    if (!startable.ok) { setError(startable.reason); return; }
+    const r = await run({ type: "start_thread", kind: "user", title: text.slice(0, 80), modelSelection: selectionToSend(startable.selection, providerEntries ?? []), runtimeMode: newRuntimeMode, text, ...(newTarget.cwd ? { cwd: newTarget.cwd } : {}), ...(newTarget.workspaceStrategy ? { workspaceStrategy: newTarget.workspaceStrategy } : {}) });
     // The person may have opened another thread while this one was being created.
     if (r.ok && r.value?.threadId) resetNewThreadWorkspace();
     if (r.ok && r.value?.threadId && mounted.current) { setDraft(""); replaceNextPlace(); onStarted(r.value.threadId); }
