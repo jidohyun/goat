@@ -1795,21 +1795,34 @@ pub enum AgentSurfaceErrorCode {
 
 /// `command_result.error`, the v1 `AgentSurfaceError` shape.
 ///
-/// Reasons the host uses (code / reason): `not_found` / `thread_not_found`, `request_not_found`,
-/// `bot_not_found`, `attachment_not_found` (`create_asset_url`); `permission_denied` / `not_allowed`;
-/// `conflict` / `steer_refused` (a steer
-/// refused at admission, nothing sent), `idempotency_conflict` (same `clientRequestId`, different
-/// arguments), `notes_changed` (stale notes revision); `failed_precondition` / `not_queued` (the input left the queue, or
-/// `reorder_queued` did not list exactly the queued inputs); `resource_exhausted` / `child_budget`,
-/// `payload_too_large`; `conflict` / `stale_run` (the thread received another run before
-/// settlement, v1 Orchestrator.ts:2801-2806); `unavailable` / `not_available` (the command's host module has not
-/// landed yet); `invalid_request` / `invalid_request`; `internal` / `internal`.
+/// Reasons the host uses (code / reason), as `goat2-host` `api/commands.rs` `Reason::code` maps them:
+/// - `not_found` / `thread_not_found`, `request_not_found`, `bot_not_found`, `attachment_not_found`
+///   (`create_asset_url`), `provider_not_found`;
+/// - `permission_denied` / `not_allowed`;
+/// - `failed_precondition` / `steer_refused` (a steer refused at admission, nothing sent),
+///   `restart_required`, `driver_unavailable`;
+/// - `conflict` / `idempotency_conflict` (same `clientRequestId`, different arguments), `not_queued` (the
+///   input left the queue, or `reorder_queued` did not list exactly the queued inputs), `stale_run` (the
+///   thread received another run before settlement, v1 Orchestrator.ts:2801-2806), and `notes_changed`
+///   (stale notes revision; planned, not sent yet);
+/// - `resource_exhausted` / `child_budget`;
+/// - `invalid_request` / `invalid_request`, `payload_too_large`;
+/// - `unavailable` / `not_available` (the command's host module has not landed yet);
+/// - `internal` / `internal`.
 ///
 /// `workspace_read_file`, `workspace_write_file` and `workspace_asset_url` refuse with a v1
 /// `ProjectFileFailure` tag as `reason` (project.ts:482-491 @ 916b5ccc1b2; an open domain, so a
-/// newer host may add tags): `workspace_path_outside_root`, `resolved_path_outside_root`,
-/// `path_not_file`, `binary_file`, `changed_on_disk`, `deleted_on_disk`,
-/// `unsupported_text_format`, `operation_failed`. Messages never include the path or contents.
+/// newer host may add tags), as `goat2-host` `files/file_io.rs` `FileFailure` maps them:
+/// `permission_denied` / `workspace_path_outside_root`, `resolved_path_outside_root`;
+/// `failed_precondition` / `path_not_file`, `binary_file`, `unsupported_text_format`;
+/// `conflict` / `changed_on_disk`; `not_found` / `deleted_on_disk`; `internal` / `operation_failed`.
+/// Messages never include the path or contents.
+///
+/// `workspace_list_entries` refuses with the listing's own reasons (`files/paths.rs` `FilesError`):
+/// `invalid_request` / `invalid_request` (root not absolute); `not_found` / `workspace_root_not_found`;
+/// `failed_precondition` / `workspace_root_not_directory`; `internal` / `workspace_root_stat_failed`;
+/// `not_found` / `directory_list_failed` (the folder is gone) or `failed_precondition` /
+/// `directory_list_failed` (it could not be read).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandError {
@@ -1871,13 +1884,18 @@ pub enum HostFrame {
     },
     /// Drop every card held for this subscription; fresh cards follow. With `machine` (R-D): drop only that
     /// machine's cards and DROP that machine's `cursor.remotes` entry (the next `cards_caught_up` carries the
-    /// new one; a client that resubscribes before it sends none for that machine); the local cursor is
-    /// untouched. `epoch` is then the new generation of the host's projection of that machine. Sent only to a
-    /// subscription with `includeRemote`, never before its first `cards_caught_up`, and only when that
-    /// machine's entry cannot be served (another generation, ahead, or older than the host keeps). A machine
-    /// that left the mesh gets one such reset with no cards after it, and the next fleet frame no longer lists
-    /// it; one that leaves before the first `cards_caught_up` is simply left out. A machine's own store
-    /// changing epoch is never a reset: the host sends the differences as card_changed / card_removed.
+    /// new one; a client that resubscribes before it sends none for that machine); the local cards, the local
+    /// cursor and the client's caught-up state are untouched. `epoch` is then the new generation of the host's
+    /// projection of that machine. Sent only to a subscription with `includeRemote`, and only when that
+    /// machine's entry cannot be served (another generation, ahead, or older than the host keeps). A client
+    /// that sets `includeRemote` must apply it to that machine only; a client that treats every `cards_reset`
+    /// as a full reset must not set `includeRemote`. Order: never before the first `cards_caught_up` of a
+    /// cursorless subscription; a subscription that sent a cursor gets, for each unservable machine, this reset
+    /// first, then that machine's fresh cards, then its first `cards_caught_up` (local catch-up may interleave).
+    /// Per machine, no card from before the reset comes after it. A machine that left the mesh gets one such
+    /// reset with no cards after it, and the next fleet frame no longer lists it; one that leaves before the
+    /// first `cards_caught_up` of a cursorless subscription is simply left out. A machine's own store changing
+    /// epoch is never a reset: the host sends the differences as card_changed / card_removed.
     CardsReset {
         sub_id: String,
         reason: ResetReason,
