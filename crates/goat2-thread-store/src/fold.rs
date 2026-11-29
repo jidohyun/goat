@@ -124,6 +124,11 @@ fn note_native_agent(card: &ThreadCard, fold: &mut Fold, line: &LogLine, e: &Ite
     };
     let title = native_text(e.item.title.as_deref());
     let task = native_text(Some(prompt));
+    // C5-10: the item that last updated the entry, and the one that created it. An id the contract
+    // cannot carry (empty, over 256 UTF-16 units) is left out rather than breaking card.json.
+    let item_id = Some(&e.item.id)
+        .filter(|id| !id.as_str().is_empty() && id.as_str().encode_utf16().count() <= 256)
+        .cloned();
     if let Some(entry) = fold
         .native_agents
         .iter_mut()
@@ -136,6 +141,7 @@ fn note_native_agent(card: &ThreadCard, fold: &mut Fold, line: &LogLine, e: &Ite
         entry.child_thread_id = child_thread_id.clone();
         entry.last_seq = line.seq;
         entry.last_at = line.at.clone();
+        entry.item_id = item_id;
         return;
     }
     fold.native_agents.push(NativeAgentSummary {
@@ -146,6 +152,8 @@ fn note_native_agent(card: &ThreadCard, fold: &mut Fold, line: &LogLine, e: &Ite
         title,
         task,
         model: None,
+        item_id: item_id.clone(),
+        first_item_id: item_id,
         child_thread_id: child_thread_id.clone(),
         first_seq: line.seq,
         last_seq: line.seq,
@@ -589,9 +597,10 @@ fn apply_event(card: &mut ThreadCard, fold: &mut Fold, line: &LogLine) {
             }
         }
         LogEvent::ChildStarted(e) => {
+            // The bot's own record of its children (the host reports unreported ones at restart).
+            // The card's ChildCounts are derived by the store from the children themselves.
             if !fold.running_child_ids.contains(&e.child_thread_id) {
                 fold.running_child_ids.push(e.child_thread_id.clone());
-                card.children.total += 1;
             }
         }
         LogEvent::ChildReported(e) => {
@@ -610,7 +619,6 @@ fn apply_event(card: &mut ThreadCard, fold: &mut Fold, line: &LogLine) {
 /// kind `resend`) -> needs_you; active run -> running; queued inputs -> queued; last run failed ->
 /// failed; else idle.
 pub fn refresh_status(card: &mut ThreadCard, fold: &Fold) {
-    card.children.running = fold.running_child_ids.len() as u32;
     refresh_counts(card, fold);
     if let Some(request) = fold.open_requests.last() {
         card.status = ThreadStatus::NeedsYou;
