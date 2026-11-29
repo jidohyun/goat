@@ -8098,3 +8098,125 @@ async fn a_person_stop_marks_the_run_and_a_parent_stop_does_not() {
     assert_eq!(finished[1].outcome, RunOutcome::Completed);
     assert_eq!(finished[1].stopped_by, None);
 }
+
+/// A person's Stop on a bot cascades to its wait child: the bot's run reads stoppedBy person,
+/// the child's cascaded stop does not. The marker survives a host restart, and the async child
+/// that restart settlement interrupts is not marked either.
+#[tokio::test]
+async fn a_person_stop_is_marked_through_a_restart_and_its_cascade_is_not() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().to_path_buf();
+    let (bot, wait_child, async_child) = first_generation(path.clone(), |t| {
+        Box::pin(async move {
+            let bot = main_bot(&t);
+            send(&t, &bot, "sbc-1", "work", InputMode::Followup).await;
+            eventually("bot running", || running(&t, &bot)).await;
+            let me = caller(&t, &bot).await;
+            let async_child = child_id(
+                &t.host
+                    .thread_start(
+                        &me,
+                        ThreadStartArgs {
+                            task: "async".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await,
+            );
+            let host = t.host.clone();
+            let wait_call = tokio::spawn(async move {
+                host.thread_start(
+                    &me,
+                    ThreadStartArgs {
+                        task: "wait".into(),
+                        mode: Some(StartMode::Wait),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+            eventually("two children", || {
+                t.host
+                    .store()
+                    .cards()
+                    .iter()
+                    .filter(|c| c.kind == ThreadKind::Worker)
+                    .count()
+                    == 2
+            })
+            .await;
+            let wait_child = t
+                .host
+                .store()
+                .cards()
+                .into_iter()
+                .find(|c| c.kind == ThreadKind::Worker && c.id != async_child)
+                .unwrap()
+                .id;
+            eventually("children running", || {
+                running(&t, &async_child) && running(&t, &wait_child)
+            })
+            .await;
+
+            t.host
+                .command(ClientFrame::StopThread {
+                    req_id: "r".into(),
+                    client_request_id: "sbc-stop".into(),
+                    thread_id: bot.clone(),
+                })
+                .await
+                .unwrap();
+            // Wait on the log: the fake clears its turns before the actors write run.finished.
+            eventually("bot run finished", || run_finishes(&t, &bot).len() == 1).await;
+            eventually("wait child run finished", || {
+                run_finishes(&t, &wait_child).len() == 1
+            })
+            .await;
+            let _ = wait_call.await.unwrap();
+            let bot_finish = &run_finishes(&t, &bot)[0];
+            assert_eq!(bot_finish.outcome, RunOutcome::Interrupted);
+            assert_eq!(
+                bot_finish.stopped_by,
+                Some(goat2_contracts::StoppedBy::Person)
+            );
+            let child_finish = &run_finishes(&t, &wait_child)[0];
+            assert_eq!(child_finish.outcome, RunOutcome::Interrupted);
+            assert_eq!(
+                child_finish.stopped_by, None,
+                "the cascade to a wait child is not the person's stop"
+            );
+            assert_eq!(
+                t.host.store().card(&wait_child).unwrap().latest_run_outcome,
+                Some(goat2_contracts::LatestRunOutcome::Interrupted)
+            );
+            assert!(running(&t, &async_child), "the async child keeps running");
+            (bot, wait_child, async_child)
+        })
+    });
+
+    // Next host generation: the async child's run is settled interrupted, unmarked.
+    let t = open_at(&path, None, FakeEngine::new(manual()), 2).await;
+    let settled = run_finishes(&t, &async_child);
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0].outcome, RunOutcome::Interrupted);
+    assert_eq!(
+        settled[0].stopped_by, None,
+        "restart settlement is unmarked"
+    );
+    assert_eq!(
+        t.host
+            .store()
+            .card(&async_child)
+            .unwrap()
+            .latest_run_outcome,
+        Some(goat2_contracts::LatestRunOutcome::Interrupted)
+    );
+    assert_eq!(
+        t.host.store().card(&bot).unwrap().latest_run_outcome,
+        Some(goat2_contracts::LatestRunOutcome::StoppedByPerson)
+    );
+    assert_eq!(
+        t.host.store().card(&wait_child).unwrap().latest_run_outcome,
+        Some(goat2_contracts::LatestRunOutcome::Interrupted)
+    );
+}
