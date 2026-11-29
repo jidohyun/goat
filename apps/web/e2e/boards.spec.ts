@@ -1319,6 +1319,60 @@ test("new thread has v1's BranchToolbar and details card: New worktree goes out 
   await expect(page.getByText("Add project script")).toHaveCount(0);
 });
 
+test("a fenced thread (the host stopped writing it) shows stopped: no Stop, no Working row, no queue (lane C C5-3)", async ({ page }) => {
+  await open(page, "1OXX-1");
+  const id = await page.locator("[data-timeline]").first().getAttribute("data-timeline");
+  await expect(page.getByLabel("Stop")).toBeVisible();
+  await expect(page.getByText("Also add a regression test for the sidebar key change")).toBeVisible();
+  // A message the host refused before the fence keeps its row.
+  await page.evaluate(() => {
+    const fake = (window as unknown as { __goat2Fake: { send: (f: { type: string; reqId?: string }) => void; emit: (f: unknown) => void } }).__goat2Fake;
+    const send = fake.send.bind(fake);
+    fake.send = (f) => {
+      if (f.type === "send_input") fake.emit({ type: "command_result", reqId: f.reqId, ok: false, error: { code: "unavailable", reason: "internal", message: "The host could not write it.", retryable: true } });
+      else send(f);
+    };
+  });
+  await page.getByLabel("Message", { exact: true }).fill("refused before");
+  await page.getByLabel("Message", { exact: true }).press("Enter");
+  await expect(page.locator('[data-outbox="failed"]')).toBeVisible();
+  const sentBefore = (await received(page, "send_input")).length;
+  // The host republishes the card at the same cardSeq with fenced set (its other fields may be stale).
+  await page.evaluate((threadId) => {
+    const fake = (window as unknown as { __goat2Fake: { cardSubs: Set<string>; world: { threads: Record<string, { card: Record<string, unknown> }> }; emit: (f: unknown) => void } }).__goat2Fake;
+    const card = { ...fake.world.threads[threadId!]!.card, fenced: { at: new Date().toISOString(), reason: "log_write_failed" } };
+    for (const subId of fake.cardSubs) fake.emit({ type: "card_changed", subId, card });
+  }, id);
+  await expect(page.locator("[data-thread-fenced]")).toHaveText("This thread stopped writing. Restart GOAT to continue.");
+  await expect(page.getByLabel("Stop")).toHaveCount(0);
+  await expect(page.locator('[data-timeline-row-kind="working"]')).toHaveCount(0);
+  await expect(page.getByText("Also add a regression test for the sidebar key change")).toHaveCount(0);
+  // The host takes nothing for it: a message stays in the composer with the notice, and nothing is sent.
+  await page.getByLabel("Message", { exact: true }).fill("are you there?");
+  await page.getByLabel("Message", { exact: true }).press("Enter");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("are you there?");
+  await expect(page.getByRole("alert").filter({ hasText: "This thread stopped writing" })).not.toHaveCount(0);
+  // Resend does nothing while fenced: the row stays "Not sent" with its Delete.
+  await page.locator('[data-outbox="failed"]').getByRole("button", { name: "Resend" }).click();
+  await expect(page.locator('[data-outbox="failed"]').getByRole("button", { name: "Delete" })).toBeVisible();
+  expect(await received(page, "send_input")).toHaveLength(sentBefore);
+});
+
+test("a fenced bot thread takes nothing from bot home: the draft stays with the notice (lane C C5-3)", async ({ page }) => {
+  await open(page, "2R-1");
+  await page.evaluate(() => {
+    const fake = (window as unknown as { __goat2Fake: { cardSubs: Set<string>; world: { threads: Record<string, { card: Record<string, unknown> }> }; emit: (f: unknown) => void } }).__goat2Fake;
+    const card = { ...fake.world.threads["t-reviewer"]!.card, fenced: { at: new Date().toISOString(), reason: "log_write_failed" } };
+    for (const subId of fake.cardSubs) fake.emit({ type: "card_changed", subId, card });
+  });
+  await expect(page.locator("[data-thread-fenced]")).toHaveText("This thread stopped writing. Restart GOAT to continue.");
+  const input = page.getByLabel("Message Reviewer");
+  await input.fill("still there?");
+  await input.press("Enter");
+  await expect(input).toHaveValue("still there?");
+  expect(await received(page, "send_input")).toHaveLength(0);
+});
+
 test("New worktree takes its base from the host's refs (list_refs, lane R-REF): Select ref lists the project's branches and the pick goes out as baseRef", async ({ page }) => {
   await open(page, "1NEM-1");
   await page.evaluate(() => {
@@ -1346,4 +1400,56 @@ test("New worktree takes its base from the host's refs (list_refs, lane R-REF): 
   await page.getByLabel("Message", { exact: true }).press("Enter");
   await expect.poll(() => received(page, "start_thread")).toHaveLength(1);
   expect((await received(page, "start_thread"))[0]).toMatchObject({ workspaceStrategy: { type: "worktree", baseRef: "feature/billing", startFromOrigin: true } });
+});
+
+test("a refused message's row stays on one line in a narrow chat column: Resend and Delete never wrap (P3-T S13 report)", async ({ page }) => {
+  await open(page, "1NEM-1");
+  const reason = "This session is open in the terminal. Close it or send from there.";
+  await page.evaluate((message) => {
+    const fake = (window as unknown as { __goat2Fake: { send: (f: { type: string; reqId?: string }) => void; emit: (f: unknown) => void } }).__goat2Fake;
+    const send = fake.send.bind(fake);
+    fake.send = (f) => {
+      if (f.type === "send_input") fake.emit({ type: "command_result", reqId: f.reqId, ok: false, error: { code: "failed_precondition", reason: "not_allowed", message, retryable: false } });
+      else send(f);
+    };
+  }, reason);
+  await page.setViewportSize({ width: 760, height: 800 });
+  await page.getByLabel("Message", { exact: true }).fill("Reply with the full list of files you changed in this run, one per line");
+  await page.getByLabel("Message", { exact: true }).press("Enter");
+  const row = page.locator('[data-outbox="failed"]');
+  await expect(row).toBeVisible();
+  for (const name of ["Resend", "Delete"]) {
+    const box = (await row.getByRole("button", { name, exact: true }).boundingBox())!;
+    expect(box.height).toBeLessThan(20);
+  }
+  expect((await row.boundingBox())!.height).toBeLessThan(20);
+});
+
+test("an answer's single newlines render as line breaks, in the thread view and the bot chat (owner 2026-11-30, GOAT 2 delta to v1's Insight-only breaks)", async ({ page }) => {
+  await open(page, "1NEM-1");
+  const lines = Array.from({ length: 12 }, (_, i) => String(i + 1)).join("\n");
+  await fakeAppend(page, "t-billing", { type: "item.completed", runId: "run-b2", engineLocator: null,
+    item: item("t-billing", "run-b2", "it-lines", T0, { type: "assistant_message", messageId: "m-lines", text: lines, streaming: false }) });
+  const answer = page.locator("[data-timeline=t-billing] p", { hasText: "12" }).last();
+  await expect(answer.locator("br")).toHaveCount(11);
+  // A blank line still makes a new paragraph, and markdown blocks keep their shape.
+  await fakeAppend(page, "t-billing", { type: "item.completed", runId: "run-b2", engineLocator: null,
+    item: item("t-billing", "run-b2", "it-paras", T0, { type: "assistant_message", messageId: "m-paras", text: "first\nline\n\n- a\n- b", streaming: false }) });
+  const tl = page.locator("[data-timeline=t-billing]");
+  await expect(tl.locator("p", { hasText: "first" }).last().locator("br")).toHaveCount(1);
+  await expect(tl.locator("li", { hasText: /^a$/ }).last()).toBeVisible();
+  // A table and a fenced code block render as before: cells stay cells, code keeps its newlines and gets no line breaks.
+  await fakeAppend(page, "t-billing", { type: "item.completed", runId: "run-b2", engineLocator: null,
+    item: item("t-billing", "run-b2", "it-blocks", T0, { type: "assistant_message", messageId: "m-blocks", text: "| k | v |\n| --- | --- |\n| one | 1 |\n| two | 2 |\n\n```ts\nconst a = 1;\nconst b = 2;\n```", streaming: false }) });
+  const table = tl.locator("table", { hasText: "two" }).last();
+  await expect(table.locator("tbody tr")).toHaveCount(2);
+  await expect(table.locator("br")).toHaveCount(0);
+  const code = tl.locator("pre", { hasText: "const b = 2;" }).last();
+  await expect(code).toContainText("const a = 1;");
+  await expect(code.locator("br")).toHaveCount(0);
+
+  await open(page, "2R-1");
+  await fakeAppend(page, "t-reviewer", { type: "item.completed", runId: "run-r9", engineLocator: null,
+    item: item("t-reviewer", "run-r9", "it-bot-lines", T0, { type: "assistant_message", messageId: "m-bot-lines", text: "one\ntwo\nthree", streaming: false }) });
+  await expect(page.locator("[data-bot-markdown] p", { hasText: "three" }).last().locator("br")).toHaveCount(2);
 });
