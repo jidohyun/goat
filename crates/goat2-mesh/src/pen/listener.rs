@@ -29,14 +29,53 @@ const LIMITS: Limits = Limits {
     total: 128,
 };
 
-/// One proved connection: the caller, the stream, and the caller's bytes that came with line 3. Its
-/// live place is freed when it is dropped.
+/// One proved connection: the caller, the stream, and the caller's bytes that came with line 3. The live
+/// place belongs to the stream, so it is freed only when the connection itself is dropped, wherever the
+/// stream was moved (review of 045623595e5, P1).
 #[derive(Debug)]
 pub struct Delivery {
     pub identity: ServiceIdentity,
-    pub stream: TcpStream,
+    pub stream: LiveStream,
     pub rest: Vec<u8>,
+}
+
+/// A delivered connection holding its live place: read and write it as the TcpStream it wraps.
+#[derive(Debug)]
+pub struct LiveStream {
+    stream: TcpStream,
     _slot: LiveSlot,
+}
+
+impl tokio::io::AsyncRead for LiveStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for LiveStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, data)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 /// A running listener. `port` is what the program registers; dropping it stops accepting.
@@ -98,25 +137,41 @@ async fn accept_loop(
         let Ok(permit) = handshakes.clone().try_acquire_owned() else {
             continue; // the 17th: closed at accept
         };
-        let pin = pin.borrow().clone();
+        let mut current = pin.clone();
+        let pin = current.borrow_and_update().clone();
         let (live, tx) = (live.clone(), tx.clone());
         tokio::spawn(async move {
             let proved = prove_delivery(&mut stream, &pin, accepted).await;
             drop(permit);
             let Ok(proved) = proved else { return }; // closed with no reply
+            // The host moved its node to another mesh or key during the handshake: the proof was
+            // against the old pin (review of 045623595e5, P2 3).
+            if current.has_changed().unwrap_or(true) && !same_pin(&current.borrow(), &pin) {
+                return;
+            }
             let Some(slot) = LiveSlot::take(&live, &proved.identity.caller.node_id, limits) else {
                 return; // over a live cap: closed at once
             };
             let _ = tx
                 .send(Delivery {
                     identity: proved.identity,
-                    stream,
+                    stream: LiveStream {
+                        stream,
+                        _slot: slot,
+                    },
                     rest: proved.rest,
-                    _slot: slot,
                 })
                 .await;
         });
     }
+}
+
+fn same_pin(a: &DeliveryPin, b: &DeliveryPin) -> bool {
+    a.channel == b.channel
+        && a.key.bytes() == b.key.bytes()
+        && a.name == b.name
+        && a.mesh == b.mesh
+        && a.self_id == b.self_id
 }
 
 #[derive(Default)]

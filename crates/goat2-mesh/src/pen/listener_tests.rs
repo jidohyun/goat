@@ -24,6 +24,15 @@ fn pin() -> DeliveryPin {
 /// The node's side of one delivery for caller `node` (26 lowercase letters): returns the connection
 /// after line 3, or None when the program closed it first.
 async fn deliver(port: u16, node: &str) -> Option<BufReader<TcpStream>> {
+    deliver_hook(port, node, || {}).await
+}
+
+/// As deliver, running `between` after line 2 arrived and before line 3 is written.
+async fn deliver_hook(
+    port: u16,
+    node: &str,
+    between: impl FnOnce(),
+) -> Option<BufReader<TcpStream>> {
     let mut s = BufReader::new(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
     let nd = [9u8; 32];
     s.get_mut()
@@ -35,6 +44,7 @@ async fn deliver(port: u16, node: &str) -> Option<BufReader<TcpStream>> {
         return None;
     }
     let ng = decode_key32(&line2[..43]).unwrap();
+    between();
     let j = format!(
         r#"{{"v":1,"mesh":"{MESH}","self":"{SELF}","caller":{{"nodeId":"{node}","signPub":"{KEY_PUB}","noisePub":"{KEY_PUB}","name":"n1"}},"stream":"goat2"}}"#
     );
@@ -144,4 +154,105 @@ async fn a_wrong_proof_or_another_mesh_never_becomes_a_delivery() {
     let mut s = deliver(l.port, &node('a')).await.unwrap();
     assert!(closed(&mut s).await);
     assert!(l.deliveries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_stream_moved_out_of_its_delivery_keeps_its_place_until_the_connection_drops() {
+    let (_pin_tx, pin_rx) = watch::channel(pin());
+    let limits = Limits {
+        handshakes: 4,
+        per_node: 1,
+        total: 4,
+    };
+    let mut l = listen_with(pin_rx, limits).await.unwrap();
+    let _a = deliver(l.port, &node('a')).await.unwrap();
+    let Delivery { stream, .. } = l.deliveries.recv().await.unwrap(); // identity and rest dropped here
+    let handed_off = tokio::spawn(async move { stream });
+    let stream = handed_off.await.unwrap();
+    let mut over = deliver(l.port, &node('a')).await.unwrap();
+    assert!(
+        closed(&mut over).await,
+        "the moved stream still holds the place"
+    );
+    drop(stream);
+    let _again = deliver(l.port, &node('a')).await.unwrap();
+    assert!(l.deliveries.recv().await.is_some());
+}
+
+#[tokio::test]
+async fn a_pin_change_during_the_handshake_drops_the_old_proof() {
+    let (pin_tx, pin_rx) = watch::channel(pin());
+    let mut l = listen_with(pin_rx, LIMITS).await.unwrap();
+    // the node's line 3 still names the old mesh, which the proof (taken at accept) accepts
+    let mut s = deliver_hook(l.port, &node('a'), || {
+        pin_tx.send_modify(|p| p.mesh = node('z'))
+    })
+    .await
+    .unwrap();
+    assert!(closed(&mut s).await);
+    assert!(l.deliveries.try_recv().is_err());
+    // a send that leaves the pin as it was drops nothing
+    pin_tx.send_modify(|p| p.mesh = MESH.into());
+    let _s = deliver_hook(l.port, &node('a'), || pin_tx.send_modify(|_| {}))
+        .await
+        .unwrap();
+    assert!(l.deliveries.recv().await.is_some());
+}
+
+#[tokio::test]
+async fn two_proofs_racing_for_the_last_place_get_exactly_one() {
+    let (_pin_tx, pin_rx) = watch::channel(pin());
+    let limits = Limits {
+        handshakes: 4,
+        per_node: 2,
+        total: 1,
+    };
+    let mut l = listen_with(pin_rx, limits).await.unwrap();
+    let (na, nb) = (node('a'), node('b'));
+    let (a, b) = tokio::join!(deliver(l.port, &na), deliver(l.port, &nb));
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    let d = l.deliveries.recv().await.unwrap();
+    let (a_closed, b_closed) = tokio::join!(closed(&mut a), closed(&mut b));
+    assert_ne!(a_closed, b_closed, "exactly one connection is closed");
+    assert_eq!(
+        d.identity.caller.node_id,
+        if a_closed { node('b') } else { node('a') }
+    );
+    assert!(l.deliveries.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn failed_proofs_give_their_handshake_place_back() {
+    let (_pin_tx, pin_rx) = watch::channel(pin());
+    let limits = Limits {
+        handshakes: 1,
+        per_node: 4,
+        total: 4,
+    };
+    let mut l = listen_with(pin_rx, limits).await.unwrap();
+    for _ in 0..3 {
+        let mut s = BufReader::new(TcpStream::connect(("127.0.0.1", l.port)).await.unwrap());
+        s.get_mut().write_all(b"not a hello\n").await.unwrap();
+        assert!(closed(&mut s).await);
+    }
+    let _s = deliver(l.port, &node('a')).await.unwrap();
+    assert!(l.deliveries.recv().await.is_some());
+}
+
+#[tokio::test]
+async fn dropping_the_listener_stops_accepting() {
+    let (_pin_tx, pin_rx) = watch::channel(pin());
+    let l = listen_with(pin_rx, LIMITS).await.unwrap();
+    let port = l.port;
+    drop(l);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    match TcpStream::connect(("127.0.0.1", port)).await {
+        Err(_) => {}
+        Ok(s) => assert!(
+            closed(&mut BufReader::new(s)).await,
+            "nothing serves the port"
+        ),
+    }
 }

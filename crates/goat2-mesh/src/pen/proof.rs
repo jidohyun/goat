@@ -107,7 +107,6 @@ where
         .write_all(&service_answer(pin.channel, &pin.key, &pin.name, &nd, &ng))
         .await?;
     let line3 = read_line(stream, &mut buf, SERVICE_LINE3_CAP).await?;
-    before(deadline)?;
     let identity = verify_service_identity(
         &line3,
         &ServicePin {
@@ -120,6 +119,8 @@ where
             self_id: &pin.self_id,
         },
     )?;
+    // after verifying, so no step can carry the proof past the deadline (review of 045623595e5, P2 2)
+    before(deadline)?;
     Ok(ProvenDelivery {
         identity,
         rest: buf,
