@@ -181,21 +181,41 @@ pub fn scrub_tool_call(item: &mut goat2_contracts::TurnItem, redaction: &OutputR
     else {
         return;
     };
-    let scrub = |value: &mut serde_json::Value| {
-        let before = value.clone();
-        redaction.value_in_place(value);
-        redact_credentials(value);
-        *value != before
-    };
-    if !input.is_null() && scrub(input) {
+    if !input.is_null() && scrub(input, redaction) {
         *input = serde_json::Value::Null;
     }
-    if let Some(meta) = output_meta.as_deref() {
-        let mut value = serde_json::to_value(meta).unwrap_or(serde_json::Value::Null);
-        if scrub(&mut value) {
-            *output_meta = serde_json::from_value(value).ok().map(Box::new);
-        }
+    scrub_output_meta(output_meta, redaction);
+}
+
+/// The compact output metadata through the same rules, on every path an item leaves the driver
+/// (events and the expanded view's read_item). Kept only while it still reads as the contract's
+/// type within its bound: a replacement marker can be longer than a short secret it replaced.
+pub fn scrub_output_meta(
+    output_meta: &mut Option<Box<goat2_contracts::CompactToolOutput>>,
+    redaction: &OutputRedaction,
+) {
+    let Some(meta) = output_meta.as_deref() else {
+        return;
+    };
+    let mut value = serde_json::to_value(meta).unwrap_or(serde_json::Value::Null);
+    if !scrub(&mut value, redaction) {
+        return;
     }
+    *output_meta = serde_json::from_value::<goat2_contracts::CompactToolOutput>(value)
+        .ok()
+        .filter(|meta| {
+            goat2_contracts::compact_tool_output_bytes(meta)
+                <= goat2_contracts::COMPACT_TOOL_OUTPUT_MAX_BYTES
+        })
+        .map(Box::new);
+}
+
+/// Token, home and credential rules over one value; whether anything changed.
+fn scrub(value: &mut serde_json::Value, redaction: &OutputRedaction) -> bool {
+    let before = value.clone();
+    redaction.value_in_place(value);
+    redact_credentials(value);
+    *value != before
 }
 
 /// One command's live output.

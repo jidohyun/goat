@@ -177,3 +177,39 @@ fn a_credential_named_value_is_replaced_whole_at_any_depth() {
         })
     );
 }
+/// Scrubbed metadata stays within the contract's bound: a credential-named value shorter than
+/// the replacement marker grows, and a result pushed over 8,192 bytes is no metadata
+/// (pen-cc-03 round 2).
+#[test]
+fn scrubbed_metadata_over_the_bound_is_dropped() {
+    use goat2_contracts::{
+        COMPACT_TOOL_OUTPUT_MAX_BYTES, CompactToolOutput, compact_tool_output_bytes,
+    };
+    use goat2_engine_codex::output::{OutputRedaction, scrub_output_meta};
+    let redaction = OutputRedaction::new("session-token-0123456789", &[]);
+    let growth = goat2_secret_redaction::replacement().len() - 1;
+    let meta = |pad: usize| -> Option<Box<CompactToolOutput>> {
+        let value = serde_json::json!({"threadId": "thr-1", "token": "x", "pad": "a".repeat(pad)});
+        Some(Box::new(serde_json::from_value(value).unwrap()))
+    };
+    let base = compact_tool_output_bytes(&meta(0).unwrap());
+    // Exactly at the bound after the marker replaces "x": kept, with the marker.
+    let mut at = meta(COMPACT_TOOL_OUTPUT_MAX_BYTES - base - growth);
+    scrub_output_meta(&mut at, &redaction);
+    let at = at.expect("kept at the bound");
+    assert_eq!(
+        compact_tool_output_bytes(&at),
+        COMPACT_TOOL_OUTPUT_MAX_BYTES
+    );
+    assert_eq!(at.extra["token"], goat2_secret_redaction::replacement());
+    // One byte more: over the bound once scrubbed, so dropped.
+    let mut over = meta(COMPACT_TOOL_OUTPUT_MAX_BYTES - base - growth + 1);
+    scrub_output_meta(&mut over, &redaction);
+    assert!(over.is_none());
+    // Nothing to scrub: unchanged.
+    let mut clean: Option<Box<CompactToolOutput>> = Some(Box::new(
+        serde_json::from_value(serde_json::json!({"threadId": "thr-1"})).unwrap(),
+    ));
+    scrub_output_meta(&mut clean, &redaction);
+    assert_eq!(clean.unwrap().thread_id.as_deref(), Some("thr-1"));
+}

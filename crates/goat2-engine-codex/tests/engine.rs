@@ -236,7 +236,8 @@ async fn read_item_fetches_full_details_from_the_requested_turn() {
         json!({"type": "mcpToolCall", "id": "mcp", "server": "server", "tool": "call", "status": "completed", "arguments": {}, "result": {"content": [{"type": "text", "text": "result"}]}}),
         json!({"type": "mcpToolCall", "id": "call", "server": "goat", "tool": "goat_call", "status": "completed",
             "arguments": {"path": "html.render", "args": {"apiKey": "sk-live-0123456789abcdef", "note": "Authorization: Bearer abcdefghijklmnop0123456789", "title": "Report"}},
-            "result": {"content": [{"type": "text", "text": "password=hunter2-hunter2"}]}}),
+            "result": {"content": [{"type": "text", "text": "password=hunter2-hunter2"}],
+                "structuredContent": {"htmlRender": {"attachmentId": "att-1", "title": "Report Authorization: Bearer abcdefghijklmnop0123456789", "height": 400}}}}),
     ];
     // One thread/items/read per item (never the whole history), answered from the asked turn only.
     let mut id = 3;
@@ -300,7 +301,13 @@ async fn read_item_fetches_full_details_from_the_requested_turn() {
         .read_item(&locator("wanted-turn", "call"))
         .await
         .unwrap();
-    let TurnItemBody::DynamicTool { input, output, .. } = item.body else {
+    let TurnItemBody::DynamicTool {
+        input,
+        output,
+        output_meta,
+        ..
+    } = item.body
+    else {
         panic!("not a tool call");
     };
     let replacement = goat2_secret_redaction::replacement();
@@ -312,10 +319,21 @@ async fn read_item_fetches_full_details_from_the_requested_turn() {
         !args.contains("sk-live-0123456789abcdef") && !args.contains("abcdefghijklmnop0123456789"),
         "{args}"
     );
+    // The output keeps the live stream's rule; the credential ruleset is for args and metadata.
+    // (v1 mcpToolResultOutput: the structured content when it has no image, unchanged.)
     assert_eq!(
         output,
-        Some(json!([{"type": "text", "text": "password=hunter2-hunter2"}]))
+        Some(
+            json!({"htmlRender": {"attachmentId": "att-1", "title": "Report Authorization: Bearer abcdefghijklmnop0123456789", "height": 400}})
+        )
     );
+    // The metadata reads as the logged item has it: the credential ruleset applied (round 2).
+    let title = output_meta
+        .and_then(|m| m.html_render)
+        .map(|p| p.title)
+        .unwrap();
+    assert!(!title.contains("abcdefghijklmnop0123456789"), "{title}");
+    assert!(title.starts_with("Report"), "{title}");
     assert!(
         h.session
             .read_item(&locator("missing", "cmd"))
