@@ -169,7 +169,8 @@ pub struct Runtime {
     /// The active run's scheduler slot, parked while the run waits on a child.
     pub run_slot: Option<Arc<sched::RunSlot>>,
     /// A write to the thread's log failed: no further write or run until the host restarts.
-    pub fenced: bool,
+    /// In memory only (a restart clears it); served on the thread's card as `fenced`.
+    pub fenced: Option<goat2_contracts::ThreadFence>,
     /// A start in flight on an engine that reports TurnStarted: its run is published for the
     /// agent's GOAT calls only once the engine says the turn GOAT started is running.
     pub start_gate: Option<StartGate>,
@@ -1386,6 +1387,31 @@ impl Host {
 
     pub(crate) fn runtime_of(&self, id: &ThreadId) -> Option<Runtime> {
         self.inner.runtime.lock().expect("runtime").get(id).cloned()
+    }
+
+    /// The stored card (which never holds wire-only fields) with the thread.s in-memory fence
+    /// overlaid. `WsHost::serve_card` adds the UI state (unread) on top for cards subscriptions.
+    pub(crate) fn with_fence(
+        &self,
+        mut card: goat2_contracts::ThreadCard,
+    ) -> goat2_contracts::ThreadCard {
+        card.fenced = self
+            .inner
+            .runtime
+            .lock()
+            .expect("runtime")
+            .get(&card.id)
+            .and_then(|rt| rt.fenced.clone());
+        card
+    }
+
+    /// Threads fenced since this host started.
+    pub(crate) fn fenced_threads(&self) -> Vec<ThreadId> {
+        let rt = self.inner.runtime.lock().expect("runtime");
+        rt.iter()
+            .filter(|(_, rt)| rt.fenced.is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// A starting run on an engine that reports TurnStarted: the session is live for this
