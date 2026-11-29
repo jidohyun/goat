@@ -39,7 +39,11 @@ export type HostFrame = { "type": "fleet", subId: string, snapshot: FleetSnapsho
 /**
  * Forwarded origin; absent for this host.
  */
-machine?: MachineRef, subId: string, threadId: ThreadId, cardSeq: number, } | { "type": "cards_caught_up", subId: string, cursor: CardCursor,
+machine?: MachineRef, subId: string, threadId: ThreadId,
+/**
+ * As `CardChanged`: with `machine` set, the host's seq in that machine's projection (R-D).
+ */
+cardSeq: number, } | { "type": "cards_caught_up", subId: string, cursor: CardCursor,
 /**
  * Remote machines whose cards the client gets only in part (R-D; the host caps each machine's
  * projection): sorted by `nodeId`, no repeats, at most 256, absent when empty (null is invalid).

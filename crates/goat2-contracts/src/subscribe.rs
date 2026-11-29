@@ -63,7 +63,8 @@ pub struct CardCursor {
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        deserialize_with = "remote_list::deserialize"
+        deserialize_with = "remote_list::deserialize",
+        serialize_with = "remote_list::serialize"
     )]
     #[ts(optional, as = "Option<Vec<RemoteCardCursor>>")]
     #[schemars(length(max = 256), extend("uniqueItems" = true))]
@@ -173,11 +174,27 @@ mod remote_list {
         T: Deserialize<'de> + super::ByNode,
     {
         let list = Vec::<T>::deserialize(d)?;
-        let sorted = list.windows(2).all(|w| w[0].node() < w[1].node());
-        if list.len() > super::MAX_CURSOR_REMOTES || !sorted {
+        if !valid(&list) {
             return Err(de::Error::custom("invalid remote list"));
         }
         Ok(list)
+    }
+
+    /// The same rule on write, so a host bug can't send a list every client refuses (lane C review).
+    pub(super) fn serialize<S, T>(list: &[T], s: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+        T: serde::Serialize + super::ByNode,
+    {
+        if !valid(list) {
+            return Err(serde::ser::Error::custom("invalid remote list"));
+        }
+        serde::Serialize::serialize(list, s)
+    }
+
+    fn valid<T: super::ByNode>(list: &[T]) -> bool {
+        list.len() <= super::MAX_CURSOR_REMOTES
+            && list.windows(2).all(|w| w[0].node() < w[1].node())
     }
 }
 
@@ -1831,12 +1848,14 @@ pub enum HostFrame {
         settings: crate::settings::HostSettings,
     },
     /// Drop every card held for this subscription; fresh cards follow. With `machine` (R-D): drop only that
-    /// machine's cards; `epoch` is then that machine's new epoch, the client replaces that machine's
-    /// `cursor.remotes` entry with it, and the local cursor is untouched. Sent only to a subscription with
-    /// `includeRemote`, and only when that machine's cursor cannot be served or its epoch changed while the
-    /// client was away. A machine that left the mesh gets one such reset with no cards after it, and the next
-    /// fleet frame no longer lists it. A remote epoch change during a live subscription is sent as
-    /// card_changed / card_removed for that machine instead.
+    /// machine's cards and DROP that machine's `cursor.remotes` entry (the next `cards_caught_up` carries the
+    /// new one; a client that resubscribes before it sends none for that machine); the local cursor is
+    /// untouched. `epoch` is then the new generation of the host's projection of that machine. Sent only to a
+    /// subscription with `includeRemote`, never before its first `cards_caught_up`, and only when that
+    /// machine's entry cannot be served (another generation, ahead, or older than the host keeps). A machine
+    /// that left the mesh gets one such reset with no cards after it, and the next fleet frame no longer lists
+    /// it; one that leaves before the first `cards_caught_up` is simply left out. A machine's own store
+    /// changing epoch is never a reset: the host sends the differences as card_changed / card_removed.
     CardsReset {
         sub_id: String,
         reason: ResetReason,
@@ -1850,7 +1869,9 @@ pub enum HostFrame {
         #[schemars(with = "crate::MachineRef")]
         machine: Option<crate::MachineRef>,
     },
-    /// A changed (or, after a reset, current) card. `card.cardSeq` is the new cursor.
+    /// A changed (or, after a reset, current) card. `card.cardSeq` is the new cursor for this host's cards; for a
+    /// card with `machine` set it is the host's seq in that machine's projection and never moves the local
+    /// cursor (R-D).
     CardChanged {
         sub_id: String,
         card: Box<ThreadCard>,
@@ -1868,6 +1889,7 @@ pub enum HostFrame {
         machine: Option<crate::MachineRef>,
         sub_id: String,
         thread_id: ThreadId,
+        /// As `CardChanged`: with `machine` set, the host's seq in that machine's projection (R-D).
         #[serde(with = "crate::serde_util::safe_u64")]
         #[ts(as = "u64")]
         #[schemars(with = "u64")]
@@ -1875,10 +1897,12 @@ pub enum HostFrame {
     },
     /// The subscription holds everything up to `cursor`, which is the whole cursor (local and remotes); the
     /// client keeps the latest one it got. Later frames on the same subscription are allowed (a slow machine
-    /// caught up): each carries the whole cursor, never behind an earlier one on that subscription, and the
-    /// host batches them (never one per card). For a cursorless subscription with `includeRemote`, the first
-    /// one comes only after the local store and every reachable machine have sent their cards (an unreachable
-    /// machine counts as caught up with what the host holds for it, or nothing).
+    /// caught up): each carries the whole cursor and is never behind an earlier one on that subscription,
+    /// meaning per entry: the local `cardSeq` and each machine's `cardSeq` never fall within the same epoch
+    /// (a machine-scoped reset in between starts that machine over). The host batches them (never one per
+    /// card). For a cursorless subscription with `includeRemote`, the first one comes only after the local
+    /// store and every reachable machine have sent their cards (an unreachable machine counts as caught up with
+    /// what the host holds for it, or nothing).
     CardsCaughtUp {
         sub_id: String,
         cursor: CardCursor,
@@ -1887,7 +1911,8 @@ pub enum HostFrame {
         #[serde(
             default,
             skip_serializing_if = "Vec::is_empty",
-            deserialize_with = "remote_list::deserialize"
+            deserialize_with = "remote_list::deserialize",
+            serialize_with = "remote_list::serialize"
         )]
         #[ts(optional, as = "Option<Vec<RemoteCardsTruncated>>")]
         #[schemars(length(max = 256), extend("uniqueItems" = true))]

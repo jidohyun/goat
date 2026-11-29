@@ -99,3 +99,20 @@ fn a_machine_scoped_reset_and_include_remote_false_round_trip() {
     let parsed: ClientFrame = serde_json::from_value(off.clone()).unwrap();
     assert_eq!(serde_json::to_value(parsed).unwrap(), off);
 }
+
+#[test]
+fn the_host_cannot_write_a_list_every_client_would_refuse() {
+    use goat2_contracts::RemoteCardCursor;
+    let entry = |node: &str| RemoteCardCursor {
+        node_id: node.into(),
+        epoch: Epoch::new("g"),
+        card_seq: 1,
+    };
+    let mut cursor = CardCursor::local(Epoch::new("e"), 1);
+    cursor.remotes = vec![entry("b"), entry("a")];
+    assert!(serde_json::to_value(&cursor).is_err(), "unsorted");
+    cursor.remotes = vec![entry("a"), entry("a")];
+    assert!(serde_json::to_value(&cursor).is_err(), "repeated");
+    cursor.remotes = vec![entry("a"), entry("b")];
+    assert!(serde_json::to_value(&cursor).is_ok());
+}
