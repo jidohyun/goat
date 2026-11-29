@@ -5277,10 +5277,10 @@
     },
     "RemoteCardCursor": {
       "additionalProperties": false,
-      "description": "One remote machine's position in its own card sequence (R-D).",
+      "description": "Where the client stands in one remote machine's cards (R-D). Opaque to the client: the host numbers each\nmachine's cards in its own projection, so `cardSeq` keeps rising when that machine's store changes epoch\n(the host sends that as card_changed / card_removed), and `epoch` changes only when the host's\nprojection of the machine starts over (a host restart), which makes an older cursor unservable.",
       "properties": {
         "cardSeq": {
-          "description": "That machine's own card seq.",
+          "description": "The host's seq in that machine's cards; a remote card's `cardSeq` on the wire is the same number.",
           "format": "uint64",
           "maximum": 9007199254740991,
           "minimum": 0,
@@ -5288,7 +5288,7 @@
         },
         "epoch": {
           "$ref": "#/$defs/Epoch",
-          "description": "That machine's card index epoch."
+          "description": "The generation of the host's projection of that machine."
         },
         "nodeId": {
           "description": "The machine (`MachineRef.nodeId`, the same rule).",

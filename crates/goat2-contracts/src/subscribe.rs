@@ -84,7 +84,10 @@ impl CardCursor {
 /// At most this many remote machines in one card cursor or one truncation list.
 pub const MAX_CURSOR_REMOTES: usize = 256;
 
-/// One remote machine's position in its own card sequence (R-D).
+/// Where the client stands in one remote machine's cards (R-D). Opaque to the client: the host numbers each
+/// machine's cards in its own projection, so `cardSeq` keeps rising when that machine's store changes epoch
+/// (the host sends that as card_changed / card_removed), and `epoch` changes only when the host's
+/// projection of the machine starts over (a host restart), which makes an older cursor unservable.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(extend("additionalProperties" = false))]
@@ -99,9 +102,9 @@ pub struct RemoteCardCursor {
         regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
     )]
     pub node_id: String,
-    /// That machine's card index epoch.
+    /// The generation of the host's projection of that machine.
     pub epoch: Epoch,
-    /// That machine's own card seq.
+    /// The host's seq in that machine's cards; a remote card's `cardSeq` on the wire is the same number.
     #[serde(with = "crate::serde_util::safe_u64")]
     #[ts(as = "u64")]
     #[schemars(with = "u64")]

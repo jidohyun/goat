@@ -2,7 +2,10 @@
 import type { Epoch } from "./Epoch.ts";
 
 /**
- * One remote machine's position in its own card sequence (R-D).
+ * Where the client stands in one remote machine's cards (R-D). Opaque to the client: the host numbers each
+ * machine's cards in its own projection, so `cardSeq` keeps rising when that machine's store changes epoch
+ * (the host sends that as card_changed / card_removed), and `epoch` changes only when the host's
+ * projection of the machine starts over (a host restart), which makes an older cursor unservable.
  */
 export type RemoteCardCursor = {
 /**
@@ -10,10 +13,10 @@ export type RemoteCardCursor = {
  */
 nodeId: string,
 /**
- * That machine's card index epoch.
+ * The generation of the host's projection of that machine.
  */
 epoch: Epoch,
 /**
- * That machine's own card seq.
+ * The host's seq in that machine's cards; a remote card's `cardSeq` on the wire is the same number.
  */
 cardSeq: number, };
