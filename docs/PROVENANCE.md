@@ -1627,3 +1627,28 @@ control socket itself, goat2-mesh).
 
 Perf note: nothing in v1 Pen's hot paths changes; the PRD's Pen hazards (10-minute full push, "is it on" probing,
 `pen pipe` losing its last traffic report on SIGHUP) are R-A's scope.
+## packages/secret-redaction and goat2-host secrets::redact (lane P3-V, owner decision 2026-11-29)
+
+| GOAT 2 path | Source (goat 916b5ccc1b2) | How |
+|---|---|---|
+| packages/secret-redaction/rules.json | apps/server/src/preview/PreviewPrivateMode.ts:20-29 (password and secret autocomplete fields); apps/server/src/preview/inPageFetch.ts:235-256 (`SECRET_NAME`, `authorization` / `cookie` / `set-cookie` header lines, JSON pairs with a secret-named key, case-sensitive token-shaped `Bearer` / `Basic`) | lifted as data, the one ruleset (owner: no second ruleset). Added: card autocomplete tokens (`cc-number`, `cc-csc`, `cc-exp*`), field name or id matching the secret-name pattern, query parameters with a secret name, JWT, `sk-`, GitHub (`gh?_`, `github_pat_`), Slack (`xox?-`), AWS access keys, and Luhn-checked 12-19 digit card numbers; `otp`, `cvc`, `cvv` added to the secret-name pattern. Patterns avoid lookaround, backreferences, `\s`, `\w`, `\b` and `.` so JavaScript and Rust match the same characters (v1's `\b` and `\w` became explicit ASCII classes with a kept leading group). Not carried: v1 `redactCookieValues` (masks the tab's actual cookie values; it needs runtime values, so it stays with the capturing code in P3-B). |
+| packages/secret-redaction/src/index.ts, test/fixtures.test.ts | new | thin TypeScript engine over rules.json (`isSensitiveField`, `isSecretName`, `redactText`); P3-B applies it at capture to snapshots, logs and mirrors. |
+| crates/goat2-host/src/secrets/redact.rs | new | thin Rust engine over the same rules.json (`include_str!`), same three functions, for host logs. |
+| packages/secret-redaction/fixtures.json | new | the drift guard: both engines must produce exactly these outputs (vitest and `secrets::redact::tests`), each also checked idempotent; a Rust test checks the `include_str!` path stays the workspace file. |
+
+Review r1 fixes (on `59a1b64`): one pattern dialect for both engines (ASCII only: JavaScript RegExp without u, Rust `regex::bytes` with `(?i-u)`, so case folding and classes agree; no m flag, line starts written as `(^|[\r\n])`, so a lone CR starts a line in both); card candidates are 4-4-4-4, Amex 4-6-5 or 13-19 contiguous digits with an issuer prefix (4, 51-55, 22-27, 34/37, 30/36/38/39, 6x) and the trailing non-digit kept, applied until settled so adjacent cards are each found, and ordinary numeric ids (all zeros, 1234...) are left alone; JSON pairs allow JSON whitespace (newlines) around the colon as v1 did; query names and values stop at `;`, and %XX in a query name is decoded where it encodes ASCII before the secret-name check.
+
+Review r2 fixes (on `4aab573`): a card candidate no longer consumes the character after it (the engines check that no ASCII digit follows; the dialect has no lookaround), so a valid card right after an invalid candidate is found in one pass and the apply-until-settled loop is gone; JSON keys are decoded (`json-ascii`: the simple escapes, `\uXXXX` below 0x80, anything else U+FFFD) before the secret-name check, so `"pass\u0077ord"` is caught; a number under a secret-named JSON key (`{"otp":123456}`) is redacted to `"[REDACTED]"`. Perf: one pass per rule again (r1's up to 8 card passes are removed).
+
+Review r3 fix (on `09030c1`): a query parameter name no longer matches `?`, so the rule cannot rescan the rest of the text from every `?` (quadratic in JavaScript's backtracking engine: 60,000 `?` took 3.5 s; Rust's engine is linear). `?a?token=x` now reads the name `token` (redacted). Perf guard: vitest runs every rule family on 20,000-200,000-unit adversarial inputs under 1 s each.
+
+Follow-up: `goat2-engine-codex` `src/scrub.rs` moves onto this ruleset (lane B, told when this merges). Perf: rules compile once (lazy); each text rule is one linear regex pass, no backtracking engine in Rust.
+
+## Fleet Analysis tab (lane R-E slice D2, 2026-11-30), from goat-si/goat `916b5ccc1b2` (MIT)
+
+Paper M7a-W (file 01M8J7ND26Y5SZHT62RK4X71JG, "Fleet — Analysis tab, light theme"; GOAT 2 renders light only).
+
+| GOAT 2 path | Source | How |
+|---|---|---|
+| `apps/web/src/v1/seam/goat2/fleet/FleetAnalysis.tsx` | v1 apps/web/src/components/fleet/fleetTelemetry.ts (fleetHostRows, hottestHost, hottestReading, signalTier, recordHostSamples, sparklinePath; lifted verbatim in slice C), FleetConsole.tsx (sample clock, Threads/Hosts sections) | new composition per the board with v1's telemetry logic. v1's FleetConsole.tsx itself is not lifted: it is a card above the graph reading v1 environment/server-config atoms and a throughput atom that walks every thread shell (O(T) per change, PRD perf.md #14). Board sections with no GOAT 2 source yet (mesh row, 1h throughput, quota, alerts, OpenCodex Home, events) are not drawn; v1's "Reported" (SSH launches) has no GOAT 2 equivalent. Load shows per core (the host sample carries no absolute load) |
+| `apps/web/src/v1/seam/goat2/fleet/fleetAdapter.ts` entries / observedAt | v1 apps/web/src/components/fleet/fleetConsoleTelemetry.ts:52-108 (reads, history, observedAt) | adapted: the view keeps each machine's v1 host entry and receive time, so history records each new reading once |

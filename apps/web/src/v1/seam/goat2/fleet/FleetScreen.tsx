@@ -10,6 +10,7 @@ import { FleetGraph } from "../../../components/fleet/FleetGraph";
 import { FleetConnectionIcon } from "../../../components/fleet/FleetConnectionGlyph";
 import { fleetConnectionLegend } from "../../../components/fleet/fleetConnection";
 import { createGoat2FleetAdapter, type Goat2FleetView } from "./fleetAdapter";
+import { FleetAnalysis } from "./FleetAnalysis";
 
 export type FleetTab = "table" | "analysis";
 
@@ -131,7 +132,8 @@ function MachinesTable(props: {
                 <LaptopGlyph size={15} />
                 <div style={{ ...text(13, 18, INK, 500), overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{machine.label}</div>
               </div>
-              <div role="cell" style={text(13, 18, INK)}>{machine.answering ? machine.running : "—"}</div>
+              {/* A last-known count (disconnected or refused) is dimmed like the row's bars. */}
+              <div role="cell" data-fleet-running="" style={{ ...text(13, 18, INK), opacity: answering ? 1 : 0.55 }}>{machine.answering ? machine.running : "—"}</div>
               {sample === undefined
                 ? <><div role="cell" style={text(12, 16, FAINT)}>{machineLine(view, machine, live)}</div><div role="cell" /><div role="cell" /></>
                 : <>
@@ -238,6 +240,13 @@ export function FleetScreen(props: FleetScreenProps) {
   const live = props.live && props.unavailable === null;
   const view = useGoat2FleetView(props.snapshot, props.live, props.unavailable !== null);
   const toggle = (id: string) => props.onSelectMachine(props.selectedMachineId === id ? null : id);
+  if (props.tab === "analysis" && view !== null) {
+    return (
+      <div data-fleet-screen="" style={{ boxSizing: "border-box", display: "flex", flex: "1 1 0%", flexDirection: "column", minHeight: 0, overflow: "hidden" }}>
+        <FleetAnalysis view={view} live={live} unavailable={props.unavailable} tabs={<Tabs tab={props.tab} onTab={props.onTab} analysis />} />
+      </div>
+    );
+  }
   return (
     <div data-fleet-screen="" style={{ boxSizing: "border-box", flex: "1 1 0%", minHeight: 0, overflowY: "auto", paddingBottom: 24, paddingInline: 40, paddingTop: 28 }}>
       <div style={{ boxSizing: "border-box", display: "flex", flexDirection: "column", gap: 22, maxWidth: 760 }}>
@@ -250,7 +259,7 @@ export function FleetScreen(props: FleetScreenProps) {
                 : props.unavailable === null ? summaryLine(view, live) : `Last known · ${props.unavailable}`}
             </div>
           </div>
-          <Tabs tab={props.tab} onTab={props.onTab} analysis={false} />
+          <Tabs tab={props.tab} onTab={props.onTab} analysis />
         </div>
         {view === null
           ? props.unavailable !== null ? <Message>{props.unavailable}</Message> : null
@@ -294,7 +303,8 @@ export function FleetSidebar(props: FleetSidebarProps) {
       <div style={{ alignItems: "center", backgroundColor: "#FFFFFF", borderRadius: 8, boxShadow: "#E6E6E6 0px 0px 0px 1px inset", boxSizing: "border-box", display: "flex", flexShrink: 0, height: 30, justifyContent: "center", position: "relative", width: 30 }}>
         <LaptopGlyph size={16} />
         {(() => {
-          const dot = view ? sidebarDotOf(view, machine.id, props.live) : DOT.waiting;
+          // A refused feed reads as last known here too (grey), as in the table.
+          const dot = view ? sidebarDotOf(view, machine.id, props.live && !view.refused) : DOT.waiting;
           return dot === null ? null : <div style={{ backgroundColor: dot, border: "2px solid #F7F7F7", borderRadius: 999, bottom: -2, boxSizing: "border-box", height: 10, position: "absolute", right: -2, width: 10 }} />;
         })()}
       </div>
