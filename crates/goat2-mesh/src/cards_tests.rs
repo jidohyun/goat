@@ -43,7 +43,7 @@ fn live(p: &mut MachineCards, cards: &[(&str, u64)]) {
 
 #[test]
 fn cards_are_renumbered_tagged_with_their_machine_and_caught_up_by_range() {
-    let mut p = MachineCards::new(machine(), 100);
+    let mut p = MachineCards::new(machine(), cap(100));
     live(&mut p, &[("a", 10), ("b", 11), ("c", 12)]);
     assert_eq!(p.seq(), 3);
     assert!(p.cards().iter().all(|c| c.machine == Some(machine())));
@@ -60,7 +60,7 @@ fn cards_are_renumbered_tagged_with_their_machine_and_caught_up_by_range() {
 
 #[test]
 fn a_machine_that_changed_epoch_replays_and_only_the_differences_go_out() {
-    let mut p = MachineCards::new(machine(), 100);
+    let mut p = MachineCards::new(machine(), cap(100));
     live(&mut p, &[("a", 10), ("b", 11), ("c", 12)]);
     let g = p.generation().clone();
     // the machine's store restarted its seqs under a new epoch
@@ -80,7 +80,7 @@ fn a_machine_that_changed_epoch_replays_and_only_the_differences_go_out() {
 
 #[test]
 fn another_generation_a_cursor_ahead_or_one_older_than_the_kept_removals_is_unservable() {
-    let mut p = MachineCards::new(machine(), 100_000);
+    let mut p = MachineCards::new(machine(), cap(100_000));
     live(&mut p, &[("a", 1)]);
     let g = p.generation().clone();
     assert_eq!(p.catch_up(&Epoch::new("other"), 0), Err(Unservable));
@@ -101,7 +101,7 @@ fn another_generation_a_cursor_ahead_or_one_older_than_the_kept_removals_is_unse
 
 #[test]
 fn over_the_cap_the_least_recently_active_card_gives_way_and_is_counted() {
-    let mut p = MachineCards::new(machine(), 2);
+    let mut p = MachineCards::new(machine(), cap(2));
     p.changed(card("old", 1, "t", "2026-11-01T00:00:00Z"));
     p.changed(card("mid", 2, "t", "2026-11-15T00:00:00Z"));
     assert_eq!(
@@ -122,7 +122,7 @@ fn over_the_cap_the_least_recently_active_card_gives_way_and_is_counted() {
 
 #[test]
 fn ten_thousand_cards_with_five_percent_churn_catch_up_exactly_the_changed_ones() {
-    let mut p = MachineCards::new(machine(), 20_000);
+    let mut p = MachineCards::new(machine(), cap(20_000));
     for i in 0..10_000u64 {
         p.changed(card(&format!("t{i:05}"), i + 1, "t", T));
     }
@@ -140,7 +140,7 @@ fn ten_thousand_cards_with_five_percent_churn_catch_up_exactly_the_changed_ones(
 
 #[test]
 fn a_replay_cut_short_is_dropped_and_the_next_link_replays_in_full() {
-    let mut p = MachineCards::new(machine(), 100);
+    let mut p = MachineCards::new(machine(), cap(100));
     live(&mut p, &[("a", 10), ("b", 11), ("c", 12)]);
     let g = p.generation().clone();
     // the machine starts a replay, sends one card, and the link drops
@@ -165,7 +165,7 @@ fn a_replay_cut_short_is_dropped_and_the_next_link_replays_in_full() {
 
 #[test]
 fn a_freed_place_with_cards_left_out_asks_for_a_replay_that_refills_it() {
-    let mut p = MachineCards::new(machine(), 2);
+    let mut p = MachineCards::new(machine(), cap(2));
     p.changed(card("a", 1, "t", "2026-11-20T00:00:00Z"));
     p.changed(card("b", 2, "t", "2026-11-21T00:00:00Z"));
     p.changed(card("c", 3, "t", "2026-11-01T00:00:00Z")); // older than both: left out
@@ -185,9 +185,40 @@ fn a_freed_place_with_cards_left_out_asks_for_a_replay_that_refills_it() {
 
 #[test]
 fn activity_is_compared_as_instants_not_text() {
-    let mut p = MachineCards::new(machine(), 1);
+    let mut p = MachineCards::new(machine(), cap(1));
     // 10:00+09:00 is 01:00Z: older than 02:00Z although it sorts after it as text
     p.changed(card("tokyo", 1, "t", "2026-11-30T10:00:00+09:00"));
     let out = p.changed(card("utc", 2, "t", "2026-11-30T02:00:00Z"));
     assert_eq!(ids(&out), ["-tokyo@2", "+utc@3"]);
+}
+
+fn cap(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).unwrap()
+}
+
+#[test]
+fn an_older_or_repeated_event_changes_nothing_for_a_removed_or_left_out_thread() {
+    let mut p = MachineCards::new(machine(), cap(1));
+    live(&mut p, &[("a", 10)]);
+    assert_eq!(ids(&p.removed(ThreadId::new("a"), 11)).len(), 1);
+    // a repeated card from before the removal does not bring the thread back
+    assert!(p.changed(card("a", 10, "t", T)).is_empty());
+    assert_eq!(p.len(), 0);
+    // left out: an older removal neither removes nor uncounts it
+    p.changed(card("held", 20, "t", "2026-11-30T00:00:00Z"));
+    p.changed(card("old", 21, "t", "2026-01-01T00:00:00Z"));
+    assert_eq!(p.omitted(), 1);
+    assert!(p.removed(ThreadId::new("old"), 19).is_empty());
+    assert_eq!(p.omitted(), 1);
+}
+
+#[test]
+fn a_replay_ending_under_another_epoch_is_dropped_and_replayed_in_full() {
+    let mut p = MachineCards::new(machine(), cap(100));
+    live(&mut p, &[("a", 10), ("b", 11)]);
+    p.reset(Epoch::new("remote-2"));
+    p.changed(card("a", 1, "t", T));
+    assert!(p.caught_up(Epoch::new("remote-3"), 1).is_empty());
+    assert_eq!(p.len(), 2, "nothing committed");
+    assert_eq!(p.resume_from(), None, "replay again in full");
 }

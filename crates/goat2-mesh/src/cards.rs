@@ -7,6 +7,7 @@
 //! the differences, so clients see card changes and removals, never a reset.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use goat2_contracts::{Epoch, MachineRef, ThreadCard, ThreadId};
@@ -32,7 +33,6 @@ pub struct Unservable;
 
 struct Held {
     card: Arc<ThreadCard>,
-    remote_seq: u64,
     activity: Activity,
 }
 
@@ -40,7 +40,11 @@ pub struct MachineCards {
     machine: MachineRef,
     generation: Epoch,
     last_seq: u64,
-    cap: usize,
+    cap: NonZeroUsize,
+    /// The machine's own seq last applied per thread, for every thread it sent in its current epoch: held, left
+    /// out, or removed (until that removal record is dropped). An older or repeated event changes nothing, in
+    /// any of those states (review of bac49cdf4da, cc-03 P1 2).
+    fence: HashMap<ThreadId, u64>,
     /// The machine's own store epoch and the newest seq of it applied: where to resubscribe from.
     remote: Option<(Epoch, u64)>,
     held: HashMap<ThreadId, Held>,
@@ -55,7 +59,8 @@ pub struct MachineCards {
     /// Threads the machine has that this projection leaves out (over the cap).
     omitted: BTreeSet<ThreadId>,
     /// A replay after the machine's store changed epoch, collected until it is caught up.
-    staging: Option<HashMap<ThreadId, ThreadCard>>,
+    /// The epoch the machine announced with `cards_reset` (none for a cursorless resubscribe).
+    staging: Option<(Option<Epoch>, HashMap<ThreadId, ThreadCard>)>,
     /// A held card was removed while others were left out: a replay would refill the projection.
     refill: bool,
 }
@@ -87,12 +92,13 @@ fn same(a: &ThreadCard, b: &ThreadCard) -> bool {
 
 impl MachineCards {
     /// An empty projection of `machine` holding at most `cap` cards (the least recently active go first).
-    pub fn new(machine: MachineRef, cap: usize) -> Self {
+    pub fn new(machine: MachineRef, cap: NonZeroUsize) -> Self {
         MachineCards {
             machine,
             generation: new_generation(),
             last_seq: 0,
-            cap: cap.max(1),
+            cap,
+            fence: HashMap::new(),
             remote: None,
             held: HashMap::new(),
             by_seq: BTreeMap::new(),
@@ -139,13 +145,14 @@ impl MachineCards {
     }
 
     /// The machine sent `cards_reset`: its cards follow and are compared at `caught_up`.
-    pub fn reset(&mut self, _epoch: Epoch) {
-        self.begin_replay();
+    pub fn reset(&mut self, epoch: Epoch) {
+        self.staging = Some((Some(epoch), HashMap::new()));
+        self.remote = None;
     }
 
     /// The host resubscribes to the machine from the start: its cards are staged and compared at `caught_up`.
     pub fn begin_replay(&mut self) {
-        self.staging = Some(HashMap::new());
+        self.staging = Some((None, HashMap::new()));
         self.remote = None;
     }
 
@@ -159,17 +166,12 @@ impl MachineCards {
 
     /// The machine sent a card (in its seq order).
     pub fn changed(&mut self, card: ThreadCard) -> Vec<CardChange> {
-        if let Some(staged) = self.staging.as_mut() {
+        if let Some((_, staged)) = self.staging.as_mut() {
             staged.insert(card.id.clone(), card);
             return Vec::new();
         }
         self.note_remote(card.card_seq);
-        // the machine's own order: an older or repeated card of a thread changes nothing
-        if self
-            .held
-            .get(&card.id)
-            .is_some_and(|h| h.remote_seq >= card.card_seq)
-        {
+        if !self.advance(&card.id, card.card_seq) {
             return Vec::new();
         }
         self.apply(card)
@@ -177,14 +179,17 @@ impl MachineCards {
 
     /// The machine removed a thread (in its seq order).
     pub fn removed(&mut self, thread_id: ThreadId, remote_seq: u64) -> Vec<CardChange> {
-        if let Some(staged) = self.staging.as_mut() {
+        if let Some((_, staged)) = self.staging.as_mut() {
             staged.remove(&thread_id);
             return Vec::new();
         }
         self.note_remote(remote_seq);
+        if !self.advance(&thread_id, remote_seq) {
+            return Vec::new();
+        }
         self.omitted.remove(&thread_id);
         match self.held.get(&thread_id) {
-            Some(h) if h.remote_seq < remote_seq => {
+            Some(_) => {
                 // a place is free while cards are left out: only a replay can bring them back (the projection
                 // keeps no omitted card; review of bac49cdf4da, P2 2)
                 if !self.omitted.is_empty() {
@@ -199,8 +204,20 @@ impl MachineCards {
     /// The machine sent `cards_caught_up` with its cursor. After a replay this reports the differences.
     pub fn caught_up(&mut self, epoch: Epoch, remote_seq: u64) -> Vec<CardChange> {
         let mut out = Vec::new();
-        if let Some(staged) = self.staging.take() {
+        if let Some((announced, staged)) = self.staging.take() {
+            // a replay commits only under the epoch it was announced with; anything else means the replay is not
+            // the one that began, so it is dropped and the next link replays in full (review of bac49cdf4da,
+            // cc-03 P1 3)
+            if announced.is_some_and(|e| e != epoch) {
+                self.remote = None;
+                return Vec::new();
+            }
             self.refill = false;
+            // the machine's seqs restart with its new epoch: the fence follows the replay
+            self.fence = staged
+                .iter()
+                .map(|(id, c)| (id.clone(), c.card_seq))
+                .collect();
             let gone: Vec<ThreadId> = self
                 .held
                 .keys()
@@ -211,12 +228,12 @@ impl MachineCards {
                 out.extend(self.remove(&id));
             }
             self.omitted.retain(|id| staged.contains_key(id));
-            // in the machine's new order, so the projection's seqs follow it
+            // in the machine's new order, so the projection's seqs follow it: O(n log n) once per replay
             let mut cards: Vec<ThreadCard> = staged.into_values().collect();
             cards.sort_by_key(|c| c.card_seq);
             for card in cards {
-                match self.held.get_mut(&card.id) {
-                    Some(h) if same(&h.card, &card) => h.remote_seq = card.card_seq,
+                match self.held.get(&card.id) {
+                    Some(h) if same(&h.card, &card) => {}
                     _ => out.extend(self.apply(card)),
                 }
             }
@@ -252,6 +269,17 @@ impl MachineCards {
             .collect()
     }
 
+    /// Records the machine's seq for the thread; false when it is not newer than the last one applied.
+    fn advance(&mut self, id: &ThreadId, remote_seq: u64) -> bool {
+        match self.fence.get(id) {
+            Some(last) if *last >= remote_seq => false,
+            _ => {
+                self.fence.insert(id.clone(), remote_seq);
+                true
+            }
+        }
+    }
+
     fn note_remote(&mut self, remote_seq: u64) {
         if let Some((_, seq)) = self.remote.as_mut() {
             *seq = (*seq).max(remote_seq);
@@ -264,10 +292,9 @@ impl MachineCards {
     }
 
     fn apply(&mut self, mut card: ThreadCard) -> Vec<CardChange> {
-        let remote_seq = card.card_seq;
         let mut out = Vec::new();
         let id = card.id.clone();
-        if !self.held.contains_key(&id) && self.held.len() >= self.cap {
+        if !self.held.contains_key(&id) && self.held.len() >= self.cap.get() {
             // over the cap: the least recently active card makes room, unless this one is older still
             let act = activity(&card);
             match self.by_activity.iter().next().cloned() {
@@ -298,7 +325,6 @@ impl MachineCards {
             id,
             Held {
                 card: card.clone(),
-                remote_seq,
                 activity: act,
             },
         );
@@ -322,6 +348,10 @@ impl MachineCards {
                 && self.seq_of.get(&i) == Some(&s)
             {
                 self.seq_of.remove(&i);
+                // the removal record is gone; so is the fence of a thread no longer held or left out
+                if !self.held.contains_key(&i) && !self.omitted.contains(&i) {
+                    self.fence.remove(&i);
+                }
             }
             self.floor = self.floor.max(s);
         }
