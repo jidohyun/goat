@@ -2305,9 +2305,12 @@ mod port_tests {
         released_by_this_host(port, &instance).await;
     }
 
-    /// After shutdown nothing of this host listens on `port`. The bind is retried for a bounded
-    /// time; `AddrInUse` counts as released only when the holder is not this host instance: under
-    /// load another test in this binary can bind port 0 and be handed the freed port.
+    /// After shutdown nothing of this host listens on `port`. The bind is retried until a
+    /// deadline: the port counts as released only when the bind succeeds, or when an HTTP server
+    /// that is not this host instance answers on it (under load another test in this binary can
+    /// bind port 0 and be handed the freed port). A timeout or a refused connection proves
+    /// nothing (a silent listener or a bound-only guard of this host looks the same, and another
+    /// test's short client socket lets go quickly), so it is retried; at the deadline it fails.
     async fn released_by_this_host(port: u16, instance: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let client = reqwest::Client::builder()
@@ -2315,29 +2318,29 @@ mod port_tests {
             .build()
             .unwrap();
         loop {
-            match reuse_listen(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
+            let why = match reuse_listen(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
                 Ok(listener) => return drop(listener),
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    match client
+                        .get(format!("http://127.0.0.1:{port}/health"))
+                        .send()
+                        .await
+                    {
+                        Ok(response) => match response.json::<serde_json::Value>().await {
+                            Ok(h) if h["instance"] == instance => {
+                                "this host still answers /health".to_owned()
+                            }
+                            // Another host instance, or an HTTP server that is not a host.
+                            _ => return,
+                        },
+                        Err(e) => format!("in use, /health gave no answer: {e}"),
+                    }
+                }
                 Err(e) => panic!("127.0.0.1:{port}: {e}"),
-            }
-            let health = client
-                .get(format!("http://127.0.0.1:{port}/health"))
-                .send()
-                .await;
-            let ours = match health {
-                Ok(response) => response
-                    .json::<serde_json::Value>()
-                    .await
-                    .is_ok_and(|h| h["instance"] == instance),
-                Err(_) => false,
             };
-            if !ours {
-                // Someone else holds the freed port, or it is closing: not this host.
-                return;
-            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "this host still listens on 127.0.0.1:{port} after shutdown"
+                "127.0.0.1:{port} not released after shutdown: {why}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
