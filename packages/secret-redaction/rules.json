@@ -49,7 +49,7 @@
     {
       "id": "query-secret-param",
       "kind": "named",
-      "pattern": "([?&;]([^=&;#\\t\\n\\f\\r ]+)=)[^&;#\\t\\n\\f\\r ]+",
+      "pattern": "([?&;]([^=?&;#\\t\\n\\f\\r ]+)=)[^&;#\\t\\n\\f\\r ]+",
       "flags": "",
       "nameGroup": 2,
       "keep": [

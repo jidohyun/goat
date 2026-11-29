@@ -267,6 +267,10 @@
     {
       "input": "{\"pin\": 1, \"cvv\": -0.5e3, \"count\": 7}",
       "output": "{\"pin\": 1, \"cvv\": \"[REDACTED]\", \"count\": 7}"
+    },
+    {
+      "input": "GET /x?a?token=abc&b=1",
+      "output": "GET /x?a?token=[REDACTED]&b=1"
     }
   ]
 }

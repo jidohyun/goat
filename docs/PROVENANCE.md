@@ -1346,4 +1346,6 @@ Review r1 fixes (on `59a1b64`): one pattern dialect for both engines (ASCII only
 
 Review r2 fixes (on `4aab573`): a card candidate no longer consumes the character after it (the engines check that no ASCII digit follows; the dialect has no lookaround), so a valid card right after an invalid candidate is found in one pass and the apply-until-settled loop is gone; JSON keys are decoded (`json-ascii`: the simple escapes, `\uXXXX` below 0x80, anything else U+FFFD) before the secret-name check, so `"pass\u0077ord"` is caught; a number under a secret-named JSON key (`{"otp":123456}`) is redacted to `"[REDACTED]"`. Perf: one pass per rule again (r1's up to 8 card passes are removed).
 
+Review r3 fix (on `09030c1`): a query parameter name no longer matches `?`, so the rule cannot rescan the rest of the text from every `?` (quadratic in JavaScript's backtracking engine: 60,000 `?` took 3.5 s; Rust's engine is linear). `?a?token=x` now reads the name `token` (redacted). Perf guard: vitest runs every rule family on 20,000-200,000-unit adversarial inputs under 1 s each.
+
 Follow-up: `goat2-engine-codex` `src/scrub.rs` moves onto this ruleset (lane B, told when this merges). Perf: rules compile once (lazy); each text rule is one linear regex pass, no backtracking engine in Rust.
