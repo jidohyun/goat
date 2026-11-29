@@ -61,7 +61,7 @@ describe("card reset timing (owner 2026-11-30)", () => {
 // Owner 2026-11-30 (P5-N on 9a9c073: 1,710 ms per 20 s): a hidden window streaming next to 10,000 cards, 50 card changes
 // a second, with a reader looking every 250 ms as the card watchers do, spends at most 500 ms per 20 s in the store fold.
 describe("hidden streaming fold (owner 2026-11-30)", () => {
-  it("50 card changes a second for 20 s next to 10,000 cards: the store fold stays within 500 ms", async () => {
+  it("50 card changes and 200 stream frames a second for 20 s next to 10,000 cards: the store fold stays within 500 ms", async () => {
     const g = globalThis as { document?: unknown };
     const had = "document" in g;
     const before = g.document;
@@ -75,6 +75,8 @@ describe("hidden streaming fold (owner 2026-11-30)", () => {
       for (let i = 0; i < 20 * 50; i++) {
         const t0 = performance.now();
         transport.emit({ type: "card_changed", subId, card: card(40, N + 1 + i, "t" + i) });
+        // A thread streams beside the cards (review P1 on c35b7fb): its frames must not publish the cards early.
+        for (let k = 0; k < 4; k++) transport.emit({ type: "text_append", subId: "stream", threadId: "t40", itemId: "x", offset: 0, text: "…" } as HostFrame);
         fold += performance.now() - t0;
         await vi.advanceTimersByTimeAsync(20);
       }

@@ -44,6 +44,8 @@ export const CARD_PUBLISH_MS = 16;
 /** ... and at most this often while the document is hidden (owner 2026-11-30, P5-N: the same 250 ms as the card
  * watchers, so a hidden window streaming next to 10,000 cards stays within PRD perf.md's hidden-window budget). */
 export const CARD_PUBLISH_HIDDEN_MS = 250;
+/** Frames of one thread's stream: they change only that thread's view, never the cards. */
+const THREAD_STREAM_FRAMES: ReadonlySet<string> = new Set(["thread_event", "text_append", "thread_usage"]);
 interface CardWatcher {
   readonly cb: (changes: CardChanges) => void;
   readonly intervalMs: number;
@@ -370,8 +372,10 @@ export class HostClient {
       this.writeCard(frame.card.id, frame.card);
       return;
     }
-    // Every other frame sees the cards before it.
-    if (this.cardDraft) this.publishCards();
+    // Every other frame sees the cards before it, except a thread's own stream (its lines, live text, token usage): those
+    // never read the cards, and publishing for them would undo the hidden cadence while a thread streams (review P1 on
+    // c35b7fb). Readers still see the latest cards: getSnapshot publishes the draft first.
+    if (this.cardDraft && !THREAD_STREAM_FRAMES.has(frame.type)) this.publishCards();
     this.applyFrame(frame);
   }
 
