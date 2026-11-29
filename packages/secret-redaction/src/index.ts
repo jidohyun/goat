@@ -15,23 +15,18 @@ export interface FieldAttributes {
 
 type TextRule =
   | { id: string; kind: "regex"; pattern: string; flags: string; keep: number[]; separator: string }
-  | { id: string; kind: "named"; pattern: string; flags: string; nameGroup: number; keep: number[]; wrap: string; decodeName?: "percent-ascii" }
+  | { id: string; kind: "named"; pattern: string; flags: string; nameGroup: number; keep: number[]; wrap: string; decodeName?: "percent-ascii" | "json-ascii" }
   | {
       id: string;
       kind: "luhn";
       pattern: string;
       flags: string;
       keep: number[];
-      after: number[];
       digitsGroup: number;
       minDigits: number;
       maxDigits: number;
       issuerPrefix: string;
-      repeat?: boolean;
     };
-
-/** Runs of a repeating rule before it must have settled (each run only removes digits). */
-const MAX_REPEATS = 8;
 
 const REPLACEMENT: string = rules.replacement;
 const fieldTypes = new Set(rules.fields.types.map(asciiLower));
@@ -69,6 +64,28 @@ function decodePercentAscii(value: string): string {
   return value.replace(/%([0-7][0-9A-Fa-f])/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
 }
 
+const JSON_SIMPLE_ESCAPES: Record<string, string> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+
+/** JSON string escapes decoded; \\uXXXX only below 0x80, any other code unit becomes U+FFFD (no pattern
+ *  matches it, so both engines agree). Anything that is not a valid escape stays as written. */
+function decodeJsonAscii(value: string): string {
+  return value.replace(/\\(?:u([0-9A-Fa-f]{4})|(["\\/bfnrt]))/g, (whole, hex: string | undefined, simple: string | undefined) => {
+    if (hex !== undefined) {
+      const code = parseInt(hex, 16);
+      return code < 0x80 ? String.fromCharCode(code) : "\uFFFD";
+    }
+    return simple !== undefined ? (JSON_SIMPLE_ESCAPES[simple] ?? whole) : whole;
+  });
+}
+
+function decodeName(raw: string, how: "percent-ascii" | "json-ascii" | undefined): string {
+  if (how === "percent-ascii") return decodePercentAscii(raw);
+  if (how === "json-ascii") return decodeJsonAscii(raw);
+  return raw;
+}
+
+const isAsciiDigit = (char: string | undefined) => char !== undefined && char >= "0" && char <= "9";
+
 function luhn(digits: string): boolean {
   let sum = 0;
   for (let i = 0; i < digits.length; i++) {
@@ -86,23 +103,29 @@ const kept = (groups: (string | undefined)[], keep: number[]) => keep.map((g) =>
 
 function applyRule(text: string, rule: TextRule, regex: RegExp, issuer: RegExp | null): string {
   return text.replace(regex, (match: string, ...rest: unknown[]) => {
-    const groups = [match, ...(rest.filter((v) => typeof v === "string" || v === undefined) as (string | undefined)[])];
+    // replace() passes (match, ...groups, offset, input[, namedGroups]); offset is the first number.
+    const offsetAt = rest.findIndex((v) => typeof v === "number");
+    const groups = [match, ...(rest.slice(0, offsetAt) as (string | undefined)[])];
+    const offset = rest[offsetAt] as number;
+    const input = rest[offsetAt + 1] as string;
     switch (rule.kind) {
       case "regex":
         return kept(groups, rule.keep) + rule.separator + REPLACEMENT;
       case "named": {
         const raw = groups[rule.nameGroup] ?? "";
-        const name = rule.decodeName === "percent-ascii" ? decodePercentAscii(raw) : raw;
+        const name = decodeName(raw, rule.decodeName);
         return secretName.test(name) ? kept(groups, rule.keep) + rule.wrap + REPLACEMENT + rule.wrap : match;
       }
       case "luhn": {
         const digits = (groups[rule.digitsGroup] ?? "").replace(/[^0-9]/g, "");
+        // No lookaround in the dialect: a candidate followed by a digit is part of a longer run.
         const valid =
+          !isAsciiDigit(input[offset + match.length]) &&
           digits.length >= rule.minDigits &&
           digits.length <= rule.maxDigits &&
           (issuer?.test(digits) ?? true) &&
           luhn(digits);
-        return valid ? kept(groups, rule.keep) + REPLACEMENT + kept(groups, rule.after) : match;
+        return valid ? kept(groups, rule.keep) + REPLACEMENT : match;
       }
     }
   });
@@ -111,14 +134,7 @@ function applyRule(text: string, rule: TextRule, regex: RegExp, issuer: RegExp |
 /** Replaces every secret the ruleset recognises in `text` with the replacement marker. */
 export function redactText(text: string): string {
   let out = text;
-  for (const { rule, regex, issuer } of textRules) {
-    const runs = rule.kind === "luhn" && rule.repeat ? MAX_REPEATS : 1;
-    for (let run = 0; run < runs; run++) {
-      const next = applyRule(out, rule, regex, issuer);
-      if (next === out) break;
-      out = next;
-    }
-  }
+  for (const { rule, regex, issuer } of textRules) out = applyRule(out, rule, regex, issuer);
   return out;
 }
 

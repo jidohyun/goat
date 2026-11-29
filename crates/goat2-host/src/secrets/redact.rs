@@ -17,8 +17,6 @@ pub const RULES_JSON: &str = include_str!("../../../../packages/secret-redaction
 pub const FIXTURES_JSON: &str = include_str!("../../../../packages/secret-redaction/fixtures.json");
 /// The workspace-relative path of [RULES_JSON].
 pub const RULES_PATH: &str = "packages/secret-redaction/rules.json";
-/// Runs of a repeating rule before it must have settled (each run only removes digits).
-const MAX_REPEATS: usize = 8;
 
 #[derive(Deserialize)]
 struct Rules {
@@ -69,13 +67,10 @@ enum TextRule {
         pattern: String,
         flags: String,
         keep: Vec<usize>,
-        after: Vec<usize>,
         digits_group: usize,
         min_digits: usize,
         max_digits: usize,
         issuer_prefix: String,
-        #[serde(default)]
-        repeat: bool,
     },
 }
 
@@ -116,7 +111,20 @@ static RULES: LazyLock<Compiled> = LazyLock::new(|| {
         .into_iter()
         .map(|rule| {
             let (regex, issuer) = match &rule {
-                TextRule::Regex { pattern, flags, .. } | TextRule::Named { pattern, flags, .. } => {
+                TextRule::Regex { pattern, flags, .. } => (compile(pattern, flags), None),
+                TextRule::Named {
+                    pattern,
+                    flags,
+                    decode_name,
+                    ..
+                } => {
+                    assert!(
+                        matches!(
+                            decode_name.as_deref(),
+                            None | Some("percent-ascii" | "json-ascii")
+                        ),
+                        "rules.json uses an unknown decodeName {decode_name:?}"
+                    );
                     (compile(pattern, flags), None)
                 }
                 TextRule::Luhn {
@@ -222,6 +230,51 @@ fn decode_percent_ascii(value: &[u8]) -> Vec<u8> {
     out
 }
 
+/// JSON string escapes decoded; a \uXXXX escape only below 0x80, any other code unit becomes U+FFFD
+/// (no pattern matches it, as in the TS engine). Anything that is not a valid escape stays as written.
+fn decode_json_ascii(value: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        if value[i] == b'\\' && i + 1 < value.len() {
+            let simple = match value[i + 1] {
+                b'"' => Some(b'"'),
+                b'\\' => Some(b'\\'),
+                b'/' => Some(b'/'),
+                b'b' => Some(0x08),
+                b'f' => Some(0x0c),
+                b'n' => Some(b'\n'),
+                b'r' => Some(b'\r'),
+                b't' => Some(b'\t'),
+                _ => None,
+            };
+            if let Some(byte) = simple {
+                out.push(byte);
+                i += 2;
+                continue;
+            }
+            if value[i + 1] == b'u'
+                && i + 5 < value.len()
+                && let Some(code) = value[i + 2..i + 6]
+                    .iter()
+                    .try_fold(0u32, |acc, &b| hex(b).map(|d| acc * 16 + d))
+            {
+                if code < 0x80 {
+                    out.push(code as u8);
+                } else {
+                    out.extend_from_slice("\u{fffd}".as_bytes());
+                }
+                i += 6;
+                continue;
+            }
+        }
+        out.push(value[i]);
+        i += 1;
+    }
+    out
+}
+
 fn luhn(digits: &[u8]) -> bool {
     let sum: u32 = digits
         .iter()
@@ -277,6 +330,7 @@ fn apply_rule(
                     let raw = caps.get(*name_group).map_or(&b""[..], |m| m.as_bytes());
                     let name = match decode_name.as_deref() {
                         Some("percent-ascii") => decode_percent_ascii(raw),
+                        Some("json-ascii") => decode_json_ascii(raw),
                         _ => raw.to_vec(),
                     };
                     if secret_name.is_match(&name) {
@@ -290,7 +344,6 @@ fn apply_rule(
                 }
                 TextRule::Luhn {
                     keep,
-                    after,
                     digits_group,
                     min_digits,
                     max_digits,
@@ -303,7 +356,11 @@ fn apply_rule(
                         .copied()
                         .filter(u8::is_ascii_digit)
                         .collect();
-                    let valid = (*min_digits..=*max_digits).contains(&digits.len())
+                    // No lookaround in the dialect: a candidate followed by a digit is part of a
+                    // longer run.
+                    let end = caps.get(0).map_or(0, |m| m.end());
+                    let valid = !text.get(end).is_some_and(u8::is_ascii_digit)
+                        && (*min_digits..=*max_digits).contains(&digits.len())
                         && compiled
                             .issuer
                             .as_ref()
@@ -312,7 +369,6 @@ fn apply_rule(
                     if valid {
                         kept(caps, keep, &mut out);
                         out.extend_from_slice(replacement);
-                        kept(caps, after, &mut out);
                     } else {
                         out.extend_from_slice(&caps[0]);
                     }
@@ -329,17 +385,7 @@ pub fn redact_text(text: &str) -> String {
     let replacement = rules.replacement.as_bytes();
     let mut out = text.as_bytes().to_vec();
     for compiled in &rules.text {
-        let runs = match compiled.rule {
-            TextRule::Luhn { repeat: true, .. } => MAX_REPEATS,
-            _ => 1,
-        };
-        for _ in 0..runs {
-            let next = apply_rule(&out, compiled, replacement, &rules.secret_name);
-            if next == out {
-                break;
-            }
-            out = next;
-        }
+        out = apply_rule(&out, compiled, replacement, &rules.secret_name);
     }
     // Only ASCII spans are replaced and kept spans are copied whole, so the text stays UTF-8.
     String::from_utf8(out)

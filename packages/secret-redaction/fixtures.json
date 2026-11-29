@@ -231,6 +231,42 @@
     {
       "input": "{\"paſſword\": \"x\"}",
       "output": "{\"paſſword\": \"x\"}"
+    },
+    {
+      "input": "cards 1111 1111 1111 1111 4111 1111 1111 1111 end",
+      "output": "cards 1111 1111 1111 1111 [REDACTED] end"
+    },
+    {
+      "input": "1111111111111111 4111111111111111",
+      "output": "1111111111111111 [REDACTED]"
+    },
+    {
+      "input": "4111111111111111 4111111111111111",
+      "output": "[REDACTED] [REDACTED]"
+    },
+    {
+      "input": "41111111111111111111 is too long",
+      "output": "41111111111111111111 is too long"
+    },
+    {
+      "input": "{\"pass\\u0077ord\":\"swordfish\"}",
+      "output": "{\"pass\\u0077ord\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "{\"\\u0061pi_key\": \"k-1\", \"n\\u00e4me\": \"x\"}",
+      "output": "{\"\\u0061pi_key\": \"[REDACTED]\", \"n\\u00e4me\": \"x\"}"
+    },
+    {
+      "input": "{\"to\\\"ken\":\"v\"}",
+      "output": "{\"to\\\"ken\":\"v\"}"
+    },
+    {
+      "input": "{\"otp\":123456}",
+      "output": "{\"otp\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "{\"pin\": 1, \"cvv\": -0.5e3, \"count\": 7}",
+      "output": "{\"pin\": 1, \"cvv\": \"[REDACTED]\", \"count\": 7}"
     }
   ]
 }
