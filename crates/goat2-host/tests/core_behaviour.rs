@@ -7995,3 +7995,106 @@ async fn provider_usage_is_kept_per_instance_with_or_without_a_run() {
     .await;
     assert!(t.host.provider_usage("someone-else").is_none());
 }
+
+fn run_finishes(t: &T, id: &ThreadId) -> Vec<goat2_contracts::RunFinished> {
+    events(t, id)
+        .into_iter()
+        .filter_map(|e| match e {
+            LogEvent::RunFinished(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A person's Stop marks the interrupted run stoppedBy person (P5-N keeps it quiet, as v1 does),
+/// and the card folds it as stopped_by_person; a parent's thread.stop of its child is not marked.
+#[tokio::test]
+async fn a_person_stop_marks_the_run_and_a_parent_stop_does_not() {
+    let t = setup(manual()).await;
+    let bot = main_bot(&t);
+    send(&t, &bot, "sb-1", "work", InputMode::Followup).await;
+    eventually("bot running", || running(&t, &bot)).await;
+    let me = caller(&t, &bot).await;
+    let started = t
+        .host
+        .thread_start(
+            &me,
+            ThreadStartArgs {
+                task: "child work".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(started, SurfaceResult::Ok { .. }), "{started:?}");
+    let child = t
+        .host
+        .store()
+        .cards()
+        .into_iter()
+        .find(|c| c.kind == ThreadKind::Worker)
+        .unwrap()
+        .id;
+    eventually("child running", || running(&t, &child)).await;
+
+    // The parent stops its child through MCP: interrupted, no stoppedBy.
+    let stopped = t
+        .host
+        .thread_stop(
+            &me,
+            goat2_host::api::ThreadStopArgs {
+                thread_id: child.clone(),
+            },
+        )
+        .await;
+    assert!(matches!(stopped, SurfaceResult::Ok { .. }), "{stopped:?}");
+    // Wait on the log: the fake clears its turn before the actor writes run.finished.
+    eventually("child run finished", || run_finishes(&t, &child).len() == 1).await;
+    let finished = run_finishes(&t, &child);
+    assert_eq!(finished[0].outcome, RunOutcome::Interrupted);
+    assert_eq!(
+        finished[0].stopped_by, None,
+        "a parent's stop is not a person's"
+    );
+    assert_eq!(
+        t.host.store().card(&child).unwrap().latest_run_outcome,
+        Some(goat2_contracts::LatestRunOutcome::Interrupted)
+    );
+
+    // The person presses Stop on the bot: interrupted, stoppedBy person.
+    t.host
+        .command(ClientFrame::StopThread {
+            req_id: "r".into(),
+            client_request_id: "sb-stop".into(),
+            thread_id: bot.clone(),
+        })
+        .await
+        .unwrap();
+    eventually("bot run finished", || run_finishes(&t, &bot).len() == 1).await;
+    let finished = run_finishes(&t, &bot);
+    assert_eq!(finished[0].outcome, RunOutcome::Interrupted);
+    assert_eq!(
+        finished[0].stopped_by,
+        Some(goat2_contracts::StoppedBy::Person)
+    );
+    assert_eq!(
+        t.host.store().card(&bot).unwrap().latest_run_outcome,
+        Some(goat2_contracts::LatestRunOutcome::StoppedByPerson)
+    );
+
+    // The next run (after Resume) that completes is not marked, and the card follows it.
+    t.host
+        .command(ClientFrame::ResumeQueue {
+            req_id: "r".into(),
+            client_request_id: "sb-resume".into(),
+            thread_id: bot.clone(),
+        })
+        .await
+        .unwrap();
+    send(&t, &bot, "sb-2", "more", InputMode::Followup).await;
+    eventually("second run", || running(&t, &bot)).await;
+    assert!(t.fake.finish_turn(&bot, "done"));
+    eventually("second run finished", || run_finishes(&t, &bot).len() == 2).await;
+    let finished = run_finishes(&t, &bot);
+    assert_eq!(finished[1].outcome, RunOutcome::Completed);
+    assert_eq!(finished[1].stopped_by, None);
+}
