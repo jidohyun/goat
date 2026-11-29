@@ -565,6 +565,26 @@
           ],
           "description": "Outcome of the last finished run, for the `failed` status after later events."
         },
+        "nativeAgents": {
+          "description": "Store contract (implemented by the thread-store fold; until then these fields stay absent):\nnative history, keyed by (driver, subagentId). Each item.completed, including late\nitems after run.finished, updates runId, status, title, task, model, childThreadId and last seq/at;\nfirst seq/at stay fixed. On run.finished the run's non-terminal entries become interrupted.\nKeep the newest 256 by lastSeq; count evictions saturating in nativeAgentsTruncated.\nThis fold is carried in card.json and checkpoints, not the startup card index; the store\nrestores it on first touch. Old data reads empty with nativeAgentsFrom absent. Tracking\nstarts at the applied seq when first folded by the implementing store, or 1 for new threads. UI history\nis partial if nativeAgentsFrom is absent or > 1, or nativeAgentsTruncated > 0.",
+          "items": {
+            "$ref": "#/$defs/NativeAgentSummary"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "nativeAgentsFrom": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nativeAgentsTruncated": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
         "openRequests": {
           "description": "Requests still open (including `resend`), so the inbox renders without earlier lines.",
           "items": {
@@ -875,6 +895,30 @@
       "description": "A finished item inside a run (TurnItem id).",
       "type": "string"
     },
+    "LastTitleRegeneration": {
+      "properties": {
+        "completedAt": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+          "type": "string"
+        },
+        "message": {
+          "maxLength": 200,
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/TitleRegenerationOutcome"
+        },
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "requestId",
+        "outcome",
+        "completedAt"
+      ],
+      "type": "object"
+    },
     "LatestRunOutcome": {
       "anyOf": [
         {
@@ -893,7 +937,6 @@
       ]
     },
     "MachineRef": {
-      "additionalProperties": false,
       "properties": {
         "name": {
           "maxLength": 256,
@@ -940,6 +983,71 @@
       "required": [
         "instanceId",
         "model"
+      ],
+      "type": "object"
+    },
+    "NativeAgentSummary": {
+      "description": "A bounded projection of a provider-native subagent. Status is the enclosing\n`TurnItem.status` (`turn_item.rs`, `TurnItemBody::Subagent`). Store contract: the thread-store\nfold clamps title and task to 200 characters and model to 64 before serialization; readers\nreject overlong values.",
+      "properties": {
+        "childThreadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "driver": {
+          "$ref": "#/$defs/EngineDriver"
+        },
+        "firstAt": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+          "type": "string"
+        },
+        "firstSeq": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lastAt": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+          "type": "string"
+        },
+        "lastSeq": {
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "runId": {
+          "$ref": "#/$defs/RunId"
+        },
+        "status": {
+          "$ref": "#/$defs/TurnItemStatus"
+        },
+        "subagentId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "task": {
+          "maxLength": 200,
+          "type": "string"
+        },
+        "title": {
+          "maxLength": 200,
+          "type": "string"
+        }
+      },
+      "required": [
+        "driver",
+        "subagentId",
+        "runId",
+        "status",
+        "firstSeq",
+        "lastSeq",
+        "firstAt",
+        "lastAt"
       ],
       "type": "object"
     },
@@ -1626,6 +1734,10 @@
     "ThreadCard": {
       "description": "One row per thread. Every text field is bounded.",
       "properties": {
+        "activeRunId": {
+          "$ref": "#/$defs/RunId",
+          "description": "Active run for per-row lifecycle, absent-only. A child with status `needs_you` and an\nactive run is still running; `latestRunOutcome` describes only the last finished run.\n\nNot populated yet: at this contract version every host sends it absent. Lane A's store\nfollow-up sets it from Fold.activeRunId in refresh_counts, which also runs when a card\nis loaded, so from that host build on, absence on a local card means no active run,\nold cards included. The card alone does not say which build sent it, so until then a\nclient must read absence as unknown, never as \"no active run\". For a relayed card\n(`machine` is set), absence is also unknown when the originating machine's MeshHello\nversion predates this field.\n\nPersisted in card.json and checkpoints (not wire-only). Once populated, the store\nrecomputes it on every load, so a stale stored value does not survive, and run start\nand end republish the card, so the cards stream carries it."
+        },
         "appliedSeq": {
           "description": "Last `goat.jsonl` seq folded into this card, at most [crate::limits::MAX_SAFE_WIRE_INTEGER].",
           "format": "uint64",
@@ -1731,6 +1843,9 @@
             "null"
           ]
         },
+        "lastTitleRegeneration": {
+          "$ref": "#/$defs/LastTitleRegeneration"
+        },
         "latestAnswerExcerpt": {
           "description": "Start of the last answer, at most [CARD_EXCERPT_MAX_CHARS] characters (v1\n`latestAnswerExcerpt`).",
           "type": "string"
@@ -1751,7 +1866,7 @@
               "type": "null"
             }
           ],
-          "description": "Absent on old cached cards or before a run finishes; absent means unknown."
+          "description": "Outcome of the last finished run. Absent on old cached cards or before a run finishes;\nabsent means unknown."
         },
         "machine": {
           "$ref": "#/$defs/MachineRef",
@@ -1871,6 +1986,9 @@
         "title": {
           "description": "At most [CARD_TITLE_MAX_CHARS] characters.",
           "type": "string"
+        },
+        "titleRegeneration": {
+          "$ref": "#/$defs/TitleRegeneration"
         },
         "titleSource": {
           "anyOf": [
@@ -2206,6 +2324,37 @@
         "preparation"
       ],
       "type": "object"
+    },
+    "TitleRegeneration": {
+      "properties": {
+        "requestId": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "startedAt": {
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "requestId",
+        "startedAt"
+      ],
+      "type": "object"
+    },
+    "TitleRegenerationOutcome": {
+      "anyOf": [
+        {
+          "enum": [
+            "renamed",
+            "unchanged",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
     },
     "TitleSource": {
       "anyOf": [

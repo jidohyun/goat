@@ -282,6 +282,10 @@ struct Slot {
     last_checkpoint: Option<(u64, u64)>,
     /// A compaction of this thread is running (its compression happens without the thread lock).
     compacting: bool,
+    /// The fold's native agent history (C5-8) is in memory. The index doc leaves it out to keep
+    /// startup small, so a slot loaded from an index row restores it from card.json (or a replay)
+    /// before it folds a line or writes its cache.
+    native_loaded: bool,
     subs: Vec<SyncSender<ThreadUpdate>>,
 }
 
@@ -526,6 +530,16 @@ fn card_doc(card: &ThreadCard, fold: &Fold) -> Result<String> {
     Ok(serde_json::to_string(&CardFile::new(card, fold.clone()))?)
 }
 
+/// The index row's doc: card.json without the fold's native agent history (C5-8: carried in
+/// card.json and checkpoints, not the startup index; restored on first touch).
+fn index_doc(card: &ThreadCard, fold: &Fold) -> Result<String> {
+    let mut fold = fold.clone();
+    fold.native_agents = Vec::new();
+    fold.native_agents_truncated = 0;
+    fold.native_agents_from = None;
+    card_doc(card, &fold)
+}
+
 #[cfg(test)]
 mod rc2_machine_tests {
     use super::*;
@@ -722,7 +736,7 @@ impl Store {
             // Inputs admitted to start (startsRun) whose run never started: the start died with
             // the host. They stay queued; a store-written input.changed withdraws each admission
             // so live, replay and restart agree.
-            let withdrawn: Vec<LogEvent> = slot
+            let mut withdrawn: Vec<LogEvent> = slot
                 .fold
                 .starting_input_ids
                 .iter()
@@ -737,6 +751,17 @@ impl Store {
                     })
                 })
                 .collect();
+            if let Some(pending) = &slot.card.title_regeneration {
+                withdrawn.push(LogEvent::ThreadChanged(Box::new(ThreadChanged {
+                    last_title_regeneration: Some(LastTitleRegeneration {
+                        request_id: pending.request_id.clone(),
+                        outcome: TitleRegenerationOutcome::Failed,
+                        message: Some("The host restarted before the title was generated.".into()),
+                        completed_at: now_rfc3339(),
+                    }),
+                    ..Default::default()
+                })));
+            }
             let Some(run_id) = slot.fold.active_run_id.clone() else {
                 if !withdrawn.is_empty() {
                     store.append_locked(&mut slot, withdrawn)?;
@@ -843,6 +868,7 @@ impl Store {
             hints: BTreeMap::new(),
             last_checkpoint: None,
             compacting: false,
+            native_loaded: true,
             subs: Vec::new(),
         }
     }
@@ -888,11 +914,14 @@ impl Store {
         };
         match doc {
             Some(file) if !needs_check => {
-                self.insert_slot(self.new_slot(id, file.card, file.fold, Health::Unverified));
+                let mut slot = self.new_slot(id, file.card, file.fold, Health::Unverified);
+                slot.native_loaded = false;
+                self.insert_slot(slot);
             }
             Some(file) => {
                 let mut slot = self.new_slot(id.clone(), file.card, file.fold, Health::Unverified);
                 slot.durable_dirty = row.dirty;
+                slot.native_loaded = false;
                 self.insert_slot(slot);
                 to_recover.push(id);
             }
@@ -1350,8 +1379,12 @@ impl Store {
             for slot in &entries {
                 {
                     let slot = lock(slot);
-                    let active = needs_startup_check(&slot.fold);
-                    writes.push((slot.card.clone(), active, card_doc(&slot.card, &slot.fold)?));
+                    let active = needs_startup_check(&slot.fold, &slot.card);
+                    writes.push((
+                        slot.card.clone(),
+                        active,
+                        index_doc(&slot.card, &slot.fold)?,
+                    ));
                 }
             }
         }
@@ -1398,6 +1431,7 @@ impl Store {
             strip_wire_only(&mut slot.card);
             slot.card.card_seq = card_seq;
             slot.fold = file.fold;
+            slot.native_loaded = true;
             fold::refresh_counts(&mut slot.card, &slot.fold);
         }
         let before = slot.card.applied_seq;
@@ -1412,7 +1446,9 @@ impl Store {
                         detail: format!("line {seq}: type {kind:?} v {v}"),
                     });
                 }
-                if needs_startup_check(&slot.fold) && matches!(slot.health, Health::Ready) {
+                if needs_startup_check(&slot.fold, &slot.card)
+                    && matches!(slot.health, Health::Ready)
+                {
                     // Settlement appends and persists this thread right after recovery.
                     slot.stale = true;
                 } else {
@@ -1440,6 +1476,7 @@ impl Store {
         }
         let dir = slot.dir.clone();
         self.recover_segments(&dir, &slot.id)?;
+        self.restore_native(slot)?;
         let tail = match log::verify_tail(&slot.log_path(), self.opts.fsync) {
             Ok(tail) => tail,
             Err(e) => {
@@ -1459,14 +1496,36 @@ impl Store {
         self.apply_tail(slot, &tail)
     }
 
+    /// Put back the native agent history the index doc leaves out, from card.json when it holds
+    /// exactly the row's state. Otherwise `apply_tail` replays the log (rare: card.json is written
+    /// before the row, so it only lags after outside damage).
+    fn restore_native(&self, slot: &mut Slot) -> Result<()> {
+        if slot.native_loaded {
+            return Ok(());
+        }
+        if let Some(file) = read_card_file(&slot.dir)?
+            && file.card.id == slot.id
+            && file.card.epoch == slot.card.epoch
+            && file.card.applied_seq == slot.card.applied_seq
+        {
+            slot.fold.native_agents = file.fold.native_agents;
+            slot.fold.native_agents_truncated = file.fold.native_agents_truncated;
+            slot.fold.native_agents_from = file.fold.native_agents_from;
+            slot.native_loaded = true;
+        }
+        Ok(())
+    }
+
     fn apply_tail(&self, slot: &mut Slot, tail: &Tail) -> Result<()> {
         slot.header_end = tail.header_end;
         slot.len = tail.len;
         // What was read may not be durable yet (written by a process that crashed before syncing).
         slot.synced_len = if self.opts.fsync { 0 } else { tail.len };
         let last_seq = tail.last_seq();
-        if tail.epoch != slot.card.epoch || last_seq < slot.card.applied_seq {
-            // The cache does not belong to this log: replay the whole log.
+        if tail.epoch != slot.card.epoch || last_seq < slot.card.applied_seq || !slot.native_loaded
+        {
+            // The cache does not belong to this log, or its native agent history is not at hand:
+            // replay the whole log.
             match self.replay_folder(&slot.id)? {
                 Some((card, fold, health)) => {
                     let card_seq = slot.card.card_seq;
@@ -1474,6 +1533,7 @@ impl Store {
                     slot.card.card_seq = card_seq;
                     slot.fold = fold;
                     slot.health = health;
+                    slot.native_loaded = true;
                     return Ok(());
                 }
                 None => {
@@ -1644,12 +1704,17 @@ impl Store {
         if self.faults().fail_cache_writes {
             return Err(StoreError::Io(injected("card.json write")));
         }
+        debug_assert!(
+            slot.native_loaded,
+            "cache write before native agents were restored"
+        );
         let doc = card_doc(&slot.card, &slot.fold)?;
         atomic_write(&slot.dir.join(CARD_FILE), doc.as_bytes(), false)?;
-        let active = needs_startup_check(&slot.fold);
+        let active = needs_startup_check(&slot.fold, &slot.card);
         {
             let mut shared = lock(&self.shared);
-            shared.index.upsert(&[(&slot.card, active, active, doc)])?;
+            let row = index_doc(&slot.card, &slot.fold)?;
+            shared.index.upsert(&[(&slot.card, active, active, row)])?;
             if let Some(card) = shared.cards.get_mut(&slot.id) {
                 *card = slot.card.clone();
             }
@@ -1957,6 +2022,72 @@ impl Store {
                 }
             }
             LogEvent::ThreadChanged(e) => {
+                if let Some(result) = &e.last_title_regeneration {
+                    let matching = e
+                        .title_regeneration
+                        .as_ref()
+                        .or(card.title_regeneration.as_ref())
+                        .is_some_and(|pending| pending.request_id == result.request_id);
+                    if !matching {
+                        let mut other = (**e).clone();
+                        other.last_title_regeneration = None;
+                        if other != ThreadChanged::default() {
+                            return invalid(
+                                "stale title regeneration completion cannot change other fields"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                if let Some(pending) = &e.title_regeneration {
+                    if card.title_regeneration.is_some() {
+                        return invalid("title regeneration is already pending".into());
+                    }
+                    if !goat2_contracts::serde_util::is_rfc3339(&pending.started_at) {
+                        return invalid(
+                            "title regeneration startedAt is not an RFC 3339 timestamp".into(),
+                        );
+                    }
+                }
+                if let Some(result) = &mut e.last_title_regeneration {
+                    if !goat2_contracts::serde_util::is_rfc3339(&result.completed_at) {
+                        return invalid(
+                            "title regeneration completedAt is not an RFC 3339 timestamp".into(),
+                        );
+                    }
+                    match result.outcome {
+                        TitleRegenerationOutcome::Renamed => {
+                            if e.title.is_none() || e.title_source != Some(Some(TitleSource::Auto))
+                            {
+                                return invalid("renamed title regeneration requires title and titleSource auto".into());
+                            }
+                            let pending = e
+                                .title_regeneration
+                                .as_ref()
+                                .or(card.title_regeneration.as_ref());
+                            if pending.is_none_or(|p| p.request_id != result.request_id) {
+                                return invalid(
+                                    "renamed title regeneration does not match pending request"
+                                        .into(),
+                                );
+                            }
+                        }
+                        TitleRegenerationOutcome::Unchanged | TitleRegenerationOutcome::Failed => {
+                            if e.title.is_some() {
+                                return invalid(
+                                    "unchanged or failed title regeneration cannot include title"
+                                        .into(),
+                                );
+                            }
+                        }
+                        TitleRegenerationOutcome::Unknown(_) => {
+                            return invalid("unknown title regeneration outcome".into());
+                        }
+                    }
+                    if let Some(message) = &mut result.message {
+                        *message = clamp_chars(message, NEEDS_YOU_SUMMARY_MAX_CHARS);
+                    }
+                }
                 if e.provider_instance_id.is_some() {
                     if fold.counters.inputs != 0
                         || fold.counters.runs != 0
@@ -3139,6 +3270,8 @@ pub mod testing {
 
 /// A row startup must reopen: a run is active, or an input was admitted to start a run that may
 /// never have started (settlement withdraws it).
-fn needs_startup_check(fold: &Fold) -> bool {
-    fold.active_run_id.is_some() || !fold.starting_input_ids.is_empty()
+fn needs_startup_check(fold: &Fold, card: &ThreadCard) -> bool {
+    fold.active_run_id.is_some()
+        || !fold.starting_input_ids.is_empty()
+        || card.title_regeneration.is_some()
 }

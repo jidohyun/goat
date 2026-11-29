@@ -10,6 +10,94 @@ use crate::log::Fold;
 use crate::model::{ModelSelection, RuntimeMode};
 
 crate::open_enum! {
+    pub enum TitleRegenerationOutcome {
+        Renamed => "renamed",
+        Unchanged => "unchanged",
+        Failed => "failed",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TitleRegeneration {
+    pub request_id: crate::RequestId,
+    #[serde(
+        deserialize_with = "regeneration_timestamp",
+        serialize_with = "serialize_regeneration_timestamp"
+    )]
+    #[schemars(regex(pattern = crate::serde_util::RFC3339_PATTERN))]
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LastTitleRegeneration {
+    pub request_id: crate::RequestId,
+    pub outcome: TitleRegenerationOutcome,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "regeneration_message",
+        serialize_with = "serialize_regeneration_message"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "String", length(max = 200))]
+    pub message: Option<String>,
+    #[serde(
+        deserialize_with = "regeneration_timestamp",
+        serialize_with = "serialize_regeneration_timestamp"
+    )]
+    #[schemars(regex(pattern = crate::serde_util::RFC3339_PATTERN))]
+    pub completed_at: String,
+}
+
+fn regeneration_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = String::deserialize(d)?;
+    if crate::serde_util::is_rfc3339(&value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("invalid timestamp"))
+    }
+}
+
+fn serialize_regeneration_timestamp<S: serde::Serializer>(
+    value: &str,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    if !crate::serde_util::is_rfc3339(value) {
+        return Err(serde::ser::Error::custom("invalid timestamp"));
+    }
+    s.serialize_str(value)
+}
+
+fn regeneration_message<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(d)?;
+    if value.chars().count() > crate::limits::NEEDS_YOU_SUMMARY_MAX_CHARS {
+        return Err(serde::de::Error::custom(
+            "title regeneration message too long",
+        ));
+    }
+    Ok(Some(value))
+}
+
+fn serialize_regeneration_message<S: serde::Serializer>(
+    value: &Option<String>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    if value
+        .as_ref()
+        .is_some_and(|v| v.chars().count() > crate::limits::NEEDS_YOU_SUMMARY_MAX_CHARS)
+    {
+        return Err(serde::ser::Error::custom(
+            "title regeneration message too long",
+        ));
+    }
+    value.serialize(s)
+}
+
+crate::open_enum! {
     /// Who created the thread.
     pub enum ThreadKind => ThreadKindKnown {
     /// One per bot, forever.
@@ -276,6 +364,22 @@ pub struct ThreadFence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadCard {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::present_nonnull"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "TitleRegeneration")]
+    pub title_regeneration: Option<TitleRegeneration>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::present_nonnull"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "LastTitleRegeneration")]
+    pub last_title_regeneration: Option<LastTitleRegeneration>,
     /// Wire-only origin set by a forwarding host; absent means this host. Never stored.
     #[serde(
         default,
@@ -324,6 +428,28 @@ pub struct ThreadCard {
     pub engine_ref: Option<EngineRef>,
     pub status: ThreadStatus,
     pub needs_you: Option<NeedsYou>,
+    /// Active run for per-row lifecycle, absent-only. A child with status `needs_you` and an
+    /// active run is still running; `latestRunOutcome` describes only the last finished run.
+    ///
+    /// Not populated yet: at this contract version every host sends it absent. Lane A's store
+    /// follow-up sets it from Fold.activeRunId in refresh_counts, which also runs when a card
+    /// is loaded, so from that host build on, absence on a local card means no active run,
+    /// old cards included. The card alone does not say which build sent it, so until then a
+    /// client must read absence as unknown, never as "no active run". For a relayed card
+    /// (`machine` is set), absence is also unknown when the originating machine's MeshHello
+    /// version predates this field.
+    ///
+    /// Persisted in card.json and checkpoints (not wire-only). Once populated, the store
+    /// recomputes it on every load, so a stale stored value does not survive, and run start
+    /// and end republish the card, so the cards stream carries it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::serde_util::present_nonnull"
+    )]
+    #[ts(optional)]
+    #[schemars(with = "RunId")]
+    pub active_run_id: Option<RunId>,
     /// Start of the last answer, at most [CARD_EXCERPT_MAX_CHARS] characters (v1
     /// `latestAnswerExcerpt`).
     pub latest_answer_excerpt: String,
@@ -400,7 +526,8 @@ pub struct ThreadCard {
     #[ts(optional = nullable, as = "Option<String>")]
     #[schemars(with = "Option<String>")]
     pub latest_run_completed_at: Option<String>,
-    /// Absent on old cached cards or before a run finishes; absent means unknown.
+    /// Outcome of the last finished run. Absent on old cached cards or before a run finishes;
+    /// absent means unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub latest_run_outcome: Option<LatestRunOutcome>,

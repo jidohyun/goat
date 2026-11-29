@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -372,14 +373,17 @@ func serveOn(ctx context.Context, c serveConfig, ln net.Listener, ready func(add
 	if srv.TLSConfig != nil {
 		ln = tls.NewListener(ln, srv.TLSConfig)
 	}
+	// Serve failing for any reason also ends ctx, so the shutdown below always runs.
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	saved := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		rs.Close()
-		// After Close the counts no longer change; Serve returns only once Shutdown starts, so
-		// serve never returns before this last save.
-		saveMeter(true)
+		// After Close the counts no longer change; serve waits for this last save.
+		saved <- saveMeter(true)
 		srv.Shutdown(sctx)
 	}()
 	if c.meterState != "" {
@@ -391,7 +395,9 @@ func serveOn(ctx context.Context, c serveConfig, ln net.Listener, ready func(add
 				case <-ctx.Done():
 					return
 				case <-t.C:
-					saveMeter(false)
+					if err := saveMeter(false); err != nil && c.trafficLog != nil {
+						fmt.Fprintf(c.trafficLog, "goat2-pen relay: meter state not saved (kept in memory, tried again in %s): %v\n", c.meterSaveEvery, err)
+					}
 				}
 			}
 		}()
@@ -399,20 +405,32 @@ func serveOn(ctx context.Context, c serveConfig, ln net.Listener, ready func(add
 	if ready != nil {
 		ready(ln.Addr().String())
 	}
-	if err := srv.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
-		return err
+	err = srv.Serve(ln)
+	stop()
+	serr := <-saved
+	if serr != nil {
+		serr = fmt.Errorf("meter state not saved at shutdown: %w", serr)
 	}
-	return nil
+	if !errors.Is(err, http.ErrServerClosed) {
+		return errors.Join(err, serr)
+	}
+	return serr
 }
 
-// meterKeeper loads --meter-state into rs and returns the function that saves it: when the counts
-// changed, after a failed save, or always when final. A missing file starts from zero; a file it
-// cannot read whole stops the relay, so counts never silently restart at zero. Without
-// --meter-state the returned function does nothing.
-func meterKeeper(c serveConfig, rs *relayserver.Server) (func(final bool), error) {
+// meterKeeper loads --meter-state into rs and saves it once right away, so a state file the relay
+// cannot write stops it now rather than letting a later restart start from zero. It returns the
+// function that saves it again: when the counts changed, after a failed save, or always when
+// final. A missing file starts from zero; a file it cannot read whole stops the relay. Without
+// --meter-state, a metering relay says on its log that a restart zeroes the counts, and the
+// returned function does nothing.
+func meterKeeper(c serveConfig, rs *relayserver.Server) (func(final bool) error, error) {
 	if c.meterState == "" {
-		return func(bool) {}, nil
+		if c.meter.Cap > 0 && c.trafficLog != nil {
+			fmt.Fprintln(c.trafficLog, "goat2-pen relay: metering without --meter-state: a restart starts every count at zero")
+		}
+		return func(bool) error { return nil }, nil
 	}
+	removeStaleTemps(c.meterState)
 	b, err := os.ReadFile(c.meterState)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -423,25 +441,84 @@ func meterKeeper(c serveConfig, rs *relayserver.Server) (func(final bool), error
 			return nil, fmt.Errorf("--meter-state %s: %w", c.meterState, err)
 		}
 	}
-	st := &state.Store{Dir: filepath.Dir(c.meterState)}
-	name := filepath.Base(c.meterState)
 	var mu sync.Mutex
-	retry := false
-	return func(final bool) {
+	save := func(final bool) error {
 		mu.Lock()
 		defer mu.Unlock()
-		b, changed, err := rs.MeterSnapshot()
-		if err == nil && !changed && !retry && !final {
-			return
+		// Nothing to write unless an account was charged since the last save; a failed save marks
+		// the meter changed again, so it is retried.
+		if !rs.TakeMeterChange() && !final {
+			return nil
 		}
-		if err == nil {
-			err = st.WriteAtomic(name, b, 0o600)
+		if err := writeFileAtomic(c.meterState, 0o600, rs.WriteMeter); err != nil {
+			rs.MarkMeterChanged()
+			return err
 		}
-		retry = err != nil
-		if err != nil && c.trafficLog != nil {
-			fmt.Fprintf(c.trafficLog, "goat2-pen relay: meter state not saved (kept in memory, tried again in %s): %v\n", c.meterSaveEvery, err)
+		return nil
+	}
+	if err := save(true); err != nil {
+		return nil, fmt.Errorf("--meter-state %s cannot be written: %w", c.meterState, err)
+	}
+	return save, nil
+}
+
+// writeFileAtomic streams write into a temporary file beside path, syncs it and renames it over
+// removeStaleTemps removes the temporary files that saves of path the process did not live to
+// finish left beside it: exactly writeFileAtomic's names, "."+base+".tmp" and the digits
+// os.CreateTemp adds, matched by name (never a pattern built from the path), so no other file goes.
+func removeStaleTemps(path string) {
+	dir, prefix := filepath.Dir(path), "."+filepath.Base(path)+".tmp"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		rest, ok := strings.CutPrefix(e.Name(), prefix)
+		if !ok || rest == "" || strings.Trim(rest, "0123456789") != "" || !e.Type().IsRegular() {
+			continue
 		}
-	}, nil
+		os.Remove(filepath.Join(dir, e.Name()))
+	}
+}
+
+// writeFileAtomic streams write into a temporary file beside path, syncs it and renames it over
+// path, so a reader sees the old file or the whole new one.
+func writeFileAtomic(path string, perm os.FileMode, write func(io.Writer) error) (err error) {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	if err = f.Chmod(perm); err != nil {
+		return err
+	}
+	if err = write(f); err != nil {
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = state.Replace(tmp, path); err != nil {
+		return err
+	}
+	// Sync the folder so a power cut cannot bring the old file back. Windows cannot open a folder
+	// for syncing, so only unix systems try.
+	if runtime.GOOS != "windows" {
+		if d, derr := os.Open(filepath.Dir(path)); derr == nil {
+			d.Sync()
+			d.Close()
+		}
+	}
+	return nil
 }
 
 func runRelayServe(args []string, stdout, stderr io.Writer) int {
@@ -455,9 +532,6 @@ func runRelayServe(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	c.trafficLog = stderr
-	if c.meter.Cap > 0 && c.meterState == "" {
-		fmt.Fprintln(stderr, "goat2-pen relay: metering without --meter-state: a restart starts every count at zero")
-	}
 	mode := "tls"
 	if c.plain {
 		mode = "plain"

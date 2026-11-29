@@ -179,6 +179,7 @@ impl World {
                     },
                     engine_ref: None,
                     status,
+                    active_run_id: None,
                     needs_you: needs_you.then(|| NeedsYou {
                         kind: RequestKind::Question,
                         summary: format!("Machine {:02} asks a question", m + 1),
@@ -205,6 +206,8 @@ impl World {
                         name: format!("Machine {:02}", m + 1),
                     }),
                     fenced: None,
+                    title_regeneration: None,
+                    last_title_regeneration: None,
                     needs_you_at: needs_you.then(|| now.to_owned()),
                     last_activity_at: Some(now.to_owned()),
                     latest_run_completed_at: None,
