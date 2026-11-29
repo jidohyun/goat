@@ -87,7 +87,9 @@ pub const MAX_CURSOR_REMOTES: usize = 256;
 /// Where the client stands in one remote machine's cards (R-D). Opaque to the client: the host numbers each
 /// machine's cards in its own projection, so `cardSeq` keeps rising when that machine's store changes epoch
 /// (the host sends that as card_changed / card_removed), and `epoch` changes only when the host's
-/// projection of the machine starts over (a host restart), which makes an older cursor unservable.
+/// projection of the machine starts over (a host restart), which makes an older cursor unservable. So
+/// after a host restart every `includeRemote` subscription gets one machine-scoped `cards_reset` per machine
+/// on its next resubscribe (unless the host keeps its projection on disk): expected, not an error.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(extend("additionalProperties" = false))]
