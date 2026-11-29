@@ -291,13 +291,16 @@ async fn wake_loop(host: Weak<Inner>) {
                 Ok(crate::api::CardUpdate::Removed { thread_id, card_seq }) => {
                     wakes.remove(&thread_id, card_seq)
                 }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                // Cards were missed (this receiver or the host's card relay fell behind): seed
+                // again from the store.
+                Ok(crate::api::CardUpdate::Reset(_))
+                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let Some(inner) = host.upgrade() else { return };
                     for card in inner.store.cards() {
                         wakes.update(Arc::new(card));
                     }
                 }
+                Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             },
             () = async { sleep.expect("guarded").await }, if sleep.is_some() => {

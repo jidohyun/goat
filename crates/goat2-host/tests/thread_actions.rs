@@ -165,6 +165,15 @@ impl ThreadStore for CountingStore {
     fn cards_after(&self, after: Option<&CardCursor>) -> CardsAfter {
         self.inner.cards_after(after)
     }
+    fn subscribe_cards(
+        &self,
+        after: Option<&CardCursor>,
+    ) -> (
+        CardsAfter,
+        std::sync::mpsc::Receiver<goat2_host::store::StoreCardUpdate>,
+    ) {
+        self.inner.subscribe_cards(after)
+    }
     fn delete(&self, id: &ThreadId) -> StoreResult<()> {
         self.inner.delete(id)
     }
@@ -505,17 +514,20 @@ async fn an_approval_wakes_a_snoozed_running_thread() {
     assert!(!effective_snoozed(&woke, now_ms()));
     // The snooze stays stored: after the answer the thread sleeps until its time.
     assert!(woke.snoozed_until.is_some());
-    // The card change reached subscribers.
-    let mut saw = false;
-    while let Ok(update) = cards.try_recv() {
-        if let goat2_host::api::CardUpdate::Changed(c) = update
-            && c.id == id
-            && c.needs_you.is_some()
-        {
-            saw = true;
+    // The card change reached subscribers (relayed from the store's card channel, so it can
+    // arrive a moment after the store has it).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(goat2_host::api::CardUpdate::Changed(c)) = cards.recv().await
+                && c.id == id
+                && c.needs_you.is_some()
+            {
+                return;
+            }
         }
-    }
-    assert!(saw);
+    })
+    .await
+    .expect("the card change reached subscribers");
     // With the approval open, snoozing again is refused (v1 Orchestrator.ts:3000-3010).
     let refused = t
         .host
