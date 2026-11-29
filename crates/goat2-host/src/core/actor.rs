@@ -3156,9 +3156,12 @@ impl Actor {
         if hold {
             self.held = true;
         }
-        if let Phase::Running(run) = &mut self.phase {
-            run.stopping = true;
-        }
+        // Whether an earlier stop (a parent's thread.stop, the cascade to wait children, an
+        // interrupt) already reached this run: the person's Stop then marks nothing.
+        let already_stopping = match &mut self.phase {
+            Phase::Running(run) => std::mem::replace(&mut run.stopping, true),
+            _ => false,
+        };
         match &mut self.phase {
             Phase::Idle => None,
             // Not running yet: do not start (v1 ChildNeedsStop.ts:10 counts queued, preparing and
@@ -3182,9 +3185,10 @@ impl Actor {
             }
             Phase::Running(run) => {
                 // `hold` is the person's Stop button (stop_thread); a parent's thread.stop and
-                // the cascade to wait children stop without it and are not marked.
-                // The first interrupt's reason and stopper win, as in [Self::interrupt].
-                if hold && run.interrupted_by.is_none() {
+                // the cascade to wait children stop without it and are not marked. The first
+                // stopper wins: a Stop pressed while an earlier, unmarked stop is still ending
+                // the turn does not mark it, nor does it replace an interrupt's InterruptedBy.
+                if hold && !already_stopping && run.interrupted_by.is_none() {
                     run.interrupted_by = Some(Box::new(InterruptedBy {
                         reason: None,
                         stopped_by: Some(goat2_contracts::StoppedBy::Person),
