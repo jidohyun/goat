@@ -16,7 +16,17 @@ import type {
 
 type Ev = LogLine extends infer L ? (L extends LogLine ? Omit<L, "v" | "seq" | "at"> : never) : never;
 
-export interface FakeThread { card: ThreadCard; lines: LogLine[] }
+export interface FakeThread {
+  card: ThreadCard;
+  lines: LogLine[];
+  /** What the engine would read back for an item whose log line omits its output (get_turn_item, P3-R 2b). */
+  details?: Record<string, TurnItem>;
+  /** Running tool items sent after the replay, as goat2-host resends them (item_started), each with its live output so
+   * far and a later chunk (text_append command_output, P3-R live output scene). */
+  running?: { item: TurnItem; output: string; later?: string }[];
+  /** Files the thread keeps for its frames (the host's asset service), served by create_asset_url as data: URLs. */
+  assets?: Record<string, { mime: string; body: string }>;
+}
 export interface FakeWorld {
   epoch: string;
   bots: BotProfile[];
@@ -107,7 +117,13 @@ export class FakeHost implements Transport {
   private projectSubs = new Set<string>();
   private hostStatusSubs = new Set<string>();
   private fleetSubs = new Set<string>();
-  private settings: HostSettings = { goatBotAlerts: "needs_you" };
+  private settings: HostSettings = {
+    goatBotAlerts: "needs_you",
+    newWorktreesStartFromOrigin: true,
+    // v1's default background model (HostSettings.textGenerationModelSelection).
+    textGenerationModelSelection: { instanceId: "codex", model: "gpt-6-luna", options: [{ id: "reasoningEffort", value: "low" }] },
+    threadTitleInstructions: "",
+  };
   readonly terminals = new FakeTerminals({
     schedule: (run) => this.schedule(run),
     deliver: (frame) => this.deliver(frame),
@@ -191,6 +207,13 @@ export class FakeHost implements Transport {
         for (const l of t.lines) if (l.seq > after) this.emit({ type: "thread_event", subId: frame.subId, threadId: frame.threadId, line: l });
         const last = t.lines.at(-1)?.seq ?? 0;
         this.emit({ type: "thread_caught_up", subId: frame.subId, threadId: frame.threadId, cursor: { epoch: this.world.epoch, seq: last } });
+        for (const r of t.running ?? []) {
+          const subId = frame.subId;
+          this.emit({ type: "item_started", subId, threadId: frame.threadId, item: r.item });
+          if (r.output) this.emit({ type: "text_append", subId, threadId: frame.threadId, itemId: r.item.id, offset: 0, text: r.output, streamKind: "command_output" });
+          const later = r.later;
+          if (later) setTimeout(() => this.emit({ type: "text_append", subId, threadId: frame.threadId, itemId: r.item.id, offset: r.output.length, text: later, streamKind: "command_output" }), 1500);
+        }
         return;
       }
       case "unsubscribe":
@@ -345,7 +368,11 @@ export class FakeHost implements Transport {
       return;
     }
     const result = this.run(frame);
-    this.results.set(clientRequestId, { args: key, result });
+    // Like goat2-host (core/commands.rs dedupe, e2a1add82a9): a refusal for a passing condition that applied
+    // nothing (the session's terminal UI holding the thread) keeps the request id reserved for these arguments
+    // but reruns on a retry with the same id, so Resend works once the terminal UI closes.
+    const passing = !result.ok && result.error?.message === TUI_HOLDS;
+    this.results.set(clientRequestId, { args: key, result, ...(passing ? { rerun: true } : {}) });
     this.emit({ ...result, reqId } as CommandResult);
   }
 
@@ -711,7 +738,7 @@ export class FakeHost implements Transport {
         if (!t) return this.fail("thread_not_found", "No such thread.");
         const item = t.lines.flatMap((l) => (l.type === "item.completed" && l.item.id === frame.itemId ? [l.item] : []))[0];
         if (!item) return this.unavailable("item_not_found", "not_found", "No such item.");
-        return this.ok({ threadId: t.card.id, turnItem: item });
+        return this.ok({ threadId: t.card.id, turnItem: t.details?.[item.id] ?? item });
       }
       // The demo host keeps no read state (the real host stores lastReadSeq in ui-state.json),
       // so mark_read is refused like the other commands it does not serve.
@@ -733,6 +760,10 @@ export class FakeHost implements Transport {
       }
       case "update_settings": {
         if (frame.goatBotAlerts) this.settings = { ...this.settings, goatBotAlerts: frame.goatBotAlerts };
+        if (frame.newWorktreesStartFromOrigin !== undefined) this.settings = { ...this.settings, newWorktreesStartFromOrigin: frame.newWorktreesStartFromOrigin };
+        if (frame.textGenerationModelSelection !== undefined) this.settings = { ...this.settings, textGenerationModelSelection: frame.textGenerationModelSelection };
+        // The real host trims (v1 TrimmedString); the demo host does the same.
+        if (frame.threadTitleInstructions !== undefined) this.settings = { ...this.settings, threadTitleInstructions: frame.threadTitleInstructions.trim() };
         for (const subId of this.settingsSubs) this.emit({ type: "settings", subId, settings: this.settings });
         return this.ok({});
       }
@@ -744,8 +775,15 @@ export class FakeHost implements Transport {
       case "change_thread_workspace":
       case "handoff_worktree":
         return this.unavailable("not_available", "unavailable", `${frame.type} is not available in the demo host.`);
-      // P3-R serves these in the real host (html-render and McpApp rows); the demo host does not.
-      case "create_asset_url":
+      // Like the real host's asset service (crates/goat2-host/src/assets), with data: URLs for the demo.
+      case "create_asset_url": {
+        const t = this.world.threads[frame.threadId];
+        if (!t) return this.fail("thread_not_found", "No such thread.");
+        const asset = t.assets?.[frame.attachmentId];
+        if (!asset) return this.unavailable("attachment_not_found", "not_found", "This attachment is no longer available.");
+        return this.ok({ assetUrl: { relativeUrl: `data:${asset.mime};charset=utf-8,${encodeURIComponent(asset.body)}`, expiresAt: Date.parse(this.opts.now()) + 3_600_000 } });
+      }
+      // P3-R serves this in the real host (McpApp rows); the demo host does not.
       case "mcp_app_request":
         return this.unavailable("not_available", "unavailable", `${frame.type} is not available in the demo host.`);
       case "handoff_take_over":

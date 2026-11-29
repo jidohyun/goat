@@ -1330,11 +1330,16 @@ test("the row menu is v1's thread menu: settle flips to un-settle, archive leave
   await page.getByRole("menuitem", { name: "Settle thread", exact: true }).click();
   await expect.poll(() => received(page, "settle_thread")).toEqual([expect.objectContaining({ threadId: "t-copy" })]);
   await row.click({ button: "right" });
-  await expect(page.getByRole("menuitem", { name: "Un-settle thread", exact: true })).toBeVisible();
+  await page.getByRole("menuitem", { name: "Un-settle thread", exact: true }).click();
+  await expect.poll(() => received(page, "unsettle_thread")).toEqual([expect.objectContaining({ threadId: "t-copy" })]);
+  // The card is active again: the menu offers Settle.
+  await row.click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "Settle thread", exact: true })).toBeVisible();
   await page.getByRole("menuitem", { name: /^Archive/ }).click();
   await expect.poll(() => received(page, "archive_thread")).toEqual([expect.objectContaining({ threadId: "t-copy", archived: true })]);
   await expect(page.locator('[data-sidebar-row="goat2-local:t-copy"]')).toHaveCount(0);
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("button", { name: "Account and settings" }).click();
+  await page.getByRole("menuitem", { name: "General", exact: true }).click();
   await page.locator("[data-settings-nav]").getByRole("button", { name: "Archived threads" }).click();
   const archived = page.locator('[data-archived-thread="t-copy"]');
   await expect(archived).toContainText("Update onboarding copy");
@@ -1426,6 +1431,47 @@ test("New worktree takes its base from the host's refs (list_refs, lane R-REF): 
   expect((await received(page, "start_thread"))[0]).toMatchObject({ workspaceStrategy: { type: "worktree", baseRef: "feature/billing", startFromOrigin: true } });
 });
 
+test("New worktree follows the host's newWorktreesStartFromOrigin setting (lane C b48ce06): off sends startFromOrigin false", async ({ page }) => {
+  await open(page, "1NEM-1");
+  await page.evaluate(() => {
+    const fake = (window as unknown as { __goat2Fake: { projectSubs: Set<string>; emit: (f: unknown) => void } }).__goat2Fake;
+    const at = "2026-11-29T00:00:00Z";
+    for (const subId of fake.projectSubs) fake.emit({ type: "projects", subId, projects: [{ id: "api-server", title: "api-server", workspaceRoot: "/Users/you/api-server", defaultModelSelection: null, scripts: [], createdAt: at, updatedAt: at, deletedAt: null }] });
+  });
+  await page.locator("[data-thread-sidebar-header]").getByRole("button", { name: "New thread" }).click();
+  const toolbar = page.locator("[data-new-thread-toolbar]");
+  await expect(toolbar).toContainText("Local");
+  const settings = (value: boolean | undefined) => page.evaluate((v) => {
+    const fake = (window as unknown as { __goat2Fake: { settingsSubs: Set<string>; emit: (f: unknown) => void } }).__goat2Fake;
+    // An older host omits the field (v === undefined).
+    for (const subId of fake.settingsSubs) fake.emit({ type: "settings", subId, settings: { goatBotAlerts: "needs_you", ...(v === undefined ? {} : { newWorktreesStartFromOrigin: v }) } });
+  }, value);
+  // The person turned the setting off: the host's settings feed now says false.
+  await settings(false);
+  await toolbar.locator("[data-composer-context-control]").filter({ hasText: "Local" }).first().click();
+  await page.getByRole("menuitemradio", { name: "New worktree" }).click();
+  await expect(toolbar).toContainText("New worktree");
+  // Like v1, the value is read when New worktree is picked: turning the setting on now leaves this draft as it is.
+  await settings(true);
+  await page.getByLabel("Message", { exact: true }).fill("from local HEAD");
+  await page.getByLabel("Message", { exact: true }).press("Enter");
+  await expect.poll(() => received(page, "start_thread")).toHaveLength(1);
+  expect((await received(page, "start_thread"))[0]).toMatchObject({ workspaceStrategy: { type: "worktree", baseRef: "HEAD", startFromOrigin: false } });
+  // A host that omits the field (older than C5-11) means v1's default, on, even after an earlier false. The demo host
+  // refuses worktree starts, so the draft is still in New worktree: pick Local, then New worktree again.
+  await settings(false);
+  await settings(undefined);
+  await toolbar.locator("[data-composer-context-control]").filter({ hasText: "New worktree" }).first().click();
+  await page.getByRole("menuitemradio", { name: "Local" }).click();
+  await expect(toolbar).toContainText("Local");
+  await toolbar.locator("[data-composer-context-control]").filter({ hasText: "Local" }).first().click();
+  await page.getByRole("menuitemradio", { name: "New worktree" }).click();
+  await page.getByLabel("Message", { exact: true }).fill("older host");
+  await page.getByLabel("Message", { exact: true }).press("Enter");
+  await expect.poll(() => received(page, "start_thread")).toHaveLength(2);
+  expect((await received(page, "start_thread"))[1]).toMatchObject({ workspaceStrategy: { type: "worktree", startFromOrigin: true } });
+});
+
 test("a refused message's row stays on one line in a narrow chat column: Resend and Delete never wrap (P3-T S13 report)", async ({ page }) => {
   await open(page, "1NEM-1");
   const reason = "This session is open in the terminal. Close it or send from there.";
@@ -1476,4 +1522,39 @@ test("an answer's single newlines render as line breaks, in the thread view and 
   await fakeAppend(page, "t-reviewer", { type: "item.completed", runId: "run-r9", engineLocator: null,
     item: item("t-reviewer", "run-r9", "it-bot-lines", T0, { type: "assistant_message", messageId: "m-bot-lines", text: "one\ntwo\nthree", streaming: false }) });
   await expect(page.locator("[data-bot-markdown] p", { hasText: "three" }).last().locator("br")).toHaveCount(2);
+});
+
+test("the rail's account avatar replaces the settings gear: its menu opens each live Settings section and shows the build (owner 2026-11-30)", async ({ page }) => {
+  await open(page, "2R-1");
+  const avatar = page.getByRole("button", { name: "Account and settings" });
+  await expect(avatar).toBeVisible();
+  await expect(page.getByRole("button", { name: "Settings", exact: true })).toHaveCount(0);
+  await avatar.click();
+  await expect(page.getByRole("menuitem", { name: "General", exact: true })).toBeVisible();
+  const items = await page.getByRole("menuitem").allTextContents();
+  expect(items).toEqual(["General", "Notifications", "Providers", "Bots", "Machines", "Archived threads", "Demo"]);
+  await expect(page.getByRole("menuitem", { name: "Demo" })).toHaveAttribute("aria-disabled", "true");
+  await page.getByRole("menuitem", { name: "Notifications", exact: true }).click();
+  await expect(page.locator('[data-settings-page="notifications"]')).toBeVisible();
+  await expect(avatar).toHaveAttribute("aria-current", "page");
+  // Every section opens its own page: the Settings nav marks it current.
+  for (const label of ["General", "Notifications", "Providers", "Bots", "Machines", "Archived threads"]) {
+    await avatar.click();
+    await page.getByRole("menuitem", { name: label, exact: true }).click();
+    await expect(page.locator("[data-settings-nav]").getByRole("button", { name: label, exact: true })).toHaveAttribute("aria-current", "page");
+  }
+  // Keyboard: Enter opens the menu, arrows move, Escape closes it and focus goes back to the avatar; Enter on an item opens it.
+  await avatar.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(avatar).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("menuitem", { name: "Notifications", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("[data-settings-nav]").getByRole("button", { name: "Notifications", exact: true })).toHaveAttribute("aria-current", "page");
 });

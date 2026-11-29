@@ -167,6 +167,7 @@ export const card_file__native_agents = {
         "firstItemId": "item-1",
         "firstSeq": 1,
         "itemId": "item-2",
+        "itemOrdinal": 2,
         "lastAt": "2026-11-30T00:01:00Z",
         "lastSeq": 2,
         "model": "model",
@@ -940,6 +941,28 @@ export const client_frame__subscribe_cards = {
   "type": "subscribe_cards"
 } satisfies ClientFrame;
 
+export const client_frame__subscribe_cards_remote = {
+  "after": {
+    "cardSeq": 1,
+    "epoch": "example",
+    "remotes": [
+      {
+        "cardSeq": 4,
+        "epoch": "epoch-a",
+        "nodeId": "machine-a"
+      },
+      {
+        "cardSeq": 2,
+        "epoch": "epoch-b",
+        "nodeId": "machine-b"
+      }
+    ]
+  },
+  "includeRemote": true,
+  "subId": "example",
+  "type": "subscribe_cards"
+} satisfies ClientFrame;
+
 export const client_frame__subscribe_fleet = {
   "subId": "fleet",
   "type": "subscribe_fleet"
@@ -1087,7 +1110,13 @@ export const client_frame__update_bot = {
 export const client_frame__update_settings = {
   "clientRequestId": "c",
   "goatBotAlerts": "needs_you_and_results",
+  "newWorktreesStartFromOrigin": false,
   "reqId": "r",
+  "textGenerationModelSelection": {
+    "instanceId": "codex",
+    "model": "gpt-6-luna"
+  },
+  "threadTitleInstructions": "Be brief",
   "type": "update_settings"
 } satisfies ClientFrame;
 
@@ -1705,8 +1734,46 @@ export const host_frame__cards_caught_up = {
   "type": "cards_caught_up"
 } satisfies HostFrame;
 
+export const host_frame__cards_caught_up_remote = {
+  "cursor": {
+    "cardSeq": 1,
+    "epoch": "example",
+    "remotes": [
+      {
+        "cardSeq": 4,
+        "epoch": "epoch-a",
+        "nodeId": "machine-a"
+      },
+      {
+        "cardSeq": 2,
+        "epoch": "epoch-b",
+        "nodeId": "machine-b"
+      }
+    ]
+  },
+  "remotesTruncated": [
+    {
+      "nodeId": "machine-b",
+      "omittedCards": 12
+    }
+  ],
+  "subId": "example",
+  "type": "cards_caught_up"
+} satisfies HostFrame;
+
 export const host_frame__cards_reset = {
   "epoch": "example",
+  "reason": "epoch_changed",
+  "subId": "example",
+  "type": "cards_reset"
+} satisfies HostFrame;
+
+export const host_frame__cards_reset_machine = {
+  "epoch": "epoch-c",
+  "machine": {
+    "name": "Machine A",
+    "nodeId": "machine-a"
+  },
   "reason": "epoch_changed",
   "subId": "example",
   "type": "cards_reset"
@@ -2190,6 +2257,7 @@ export const host_frame__native_agents = {
       "firstItemId": "item-1",
       "firstSeq": 1,
       "itemId": "item-2",
+      "itemOrdinal": 2,
       "lastAt": "2026-11-30T00:01:00Z",
       "lastSeq": 2,
       "model": "model",
@@ -2412,7 +2480,19 @@ export const host_frame__providers = {
 
 export const host_frame__settings = {
   "settings": {
-    "goatBotAlerts": "needs_you"
+    "goatBotAlerts": "needs_you",
+    "newWorktreesStartFromOrigin": true,
+    "textGenerationModelSelection": {
+      "instanceId": "codex",
+      "model": "gpt-6-luna",
+      "options": [
+        {
+          "id": "reasoningEffort",
+          "value": "low"
+        }
+      ]
+    },
+    "threadTitleInstructions": ""
   },
   "subId": "s",
   "type": "settings"
@@ -2732,14 +2812,26 @@ export const host_sample__example = {
 
 export const host_settings_file__example = {
   "settings": {
-    "goatBotAlerts": "off"
+    "goatBotAlerts": "off",
+    "newWorktreesStartFromOrigin": false,
+    "textGenerationModelSelection": {
+      "instanceId": "claude",
+      "model": "example"
+    },
+    "threadTitleInstructions": "Keep titles short"
   },
   "version": 1
 } satisfies HostSettingsFile;
 
 export const host_settings_file__future_values = {
   "settings": {
-    "goatBotAlerts": "digest_only"
+    "goatBotAlerts": "digest_only",
+    "newWorktreesStartFromOrigin": false,
+    "textGenerationModelSelection": {
+      "instanceId": "claude",
+      "model": "example"
+    },
+    "threadTitleInstructions": "Keep titles short"
   },
   "version": 1
 } satisfies HostSettingsFile;

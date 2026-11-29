@@ -240,9 +240,18 @@ async fn inbox_frames_are_refused_until_implemented_and_never_echo_a_secret() {
     })
     .await;
     assert_eq!(first["settings"]["goatBotAlerts"], "needs_you", "{first}");
+    assert_eq!(
+        first["settings"]["newWorktreesStartFromOrigin"], true,
+        "{first}"
+    );
+    assert_eq!(
+        first["settings"]["textGenerationModelSelection"]["model"], "gpt-6-luna",
+        "{first}"
+    );
     ws.send(Message::text(
-        json!({"type":"update_settings","reqId":"u1","clientRequestId":"cu1","goatBotAlerts":"off"})
-            .to_string(),
+        json!({"type":"update_settings","reqId":"u1","clientRequestId":"cu1","goatBotAlerts":"off",
+            "newWorktreesStartFromOrigin":false, "threadTitleInstructions":"  Be brief "})
+        .to_string(),
     ))
     .await
     .unwrap();
@@ -256,8 +265,21 @@ async fn inbox_frames_are_refused_until_implemented_and_never_echo_a_secret() {
     })
     .await;
     assert_eq!(changed["settings"]["goatBotAlerts"], "off");
+    assert_eq!(
+        changed["settings"]["newWorktreesStartFromOrigin"], false,
+        "{changed}"
+    );
+    assert_eq!(
+        changed["settings"]["threadTitleInstructions"], "Be brief",
+        "{changed}"
+    );
     let saved = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
     assert!(saved.contains("\"off\""), "{saved}");
+    assert!(
+        saved.contains("\"newWorktreesStartFromOrigin\": false")
+            || saved.contains("\"newWorktreesStartFromOrigin\":false"),
+        "{saved}"
+    );
 
     // A real answer, twice with the same clientRequestId: refused both times, so nothing was
     // cached under that id (a cached reply would come back deduped).

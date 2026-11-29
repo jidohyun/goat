@@ -27,7 +27,7 @@ use crate::approvals::{self, SessionAllowance, WaitingCtx};
 use crate::attachments::{self, AttachmentResolver};
 use crate::contract::{
     EngineDriver, EngineItemLocator, EngineRef, EngineTurnRef, ItemId, ProviderRequestKind,
-    RequestId, RequestKind, RequestOutcome, RuntimeMode, ThreadId,
+    RequestId, RequestKind, RequestOutcome, RuntimeMode, ThreadId, TurnItem,
 };
 use crate::home_layout::{self, HomeLayout, Redactor};
 use crate::items::{self, ItemContext};
@@ -58,6 +58,8 @@ const CREDENTIALS_REJECTED_REASON: &str =
 pub struct CodexDiagnostic {
     /// Short id the reason names.
     pub id: String,
+    /// The thread the diagnostic belongs to. Text generation without a thread
+    /// (`TextGenerationRequest::thread_id` `None`) files under the provider instance id instead.
     pub thread_id: String,
     /// "start" or "exit".
     pub what: &'static str,
@@ -196,6 +198,15 @@ impl EngineFactory for CodexEngineFactory {
     /// v1 `CodexProviderCapabilitiesV2` (src/capabilities.rs, compared whole by a test).
     fn capabilities(&self) -> crate::contract::ProviderCapabilities {
         crate::capabilities::codex_capabilities()
+    }
+
+    /// v1 `CodexTextGeneration` (src/text_generation.rs): one `codex exec` per call.
+    async fn generate_text(
+        &self,
+        target: &ProviderTarget,
+        request: goat2_engine_api::TextGenerationRequest,
+    ) -> Result<serde_json::Value, EngineError> {
+        crate::text_generation::generate(&self.options, target, request).await
     }
 
     /// v1 `checkCodexProviderStatus` (src/probe.rs): install, version, sign-in and Codex's own
@@ -671,14 +682,13 @@ async fn start_launched(
         .as_ref()
         .map(|t| t.instance_id.as_str().to_string())
         .unwrap_or_else(|| spec.engine.provider_instance_id.as_str().to_string());
+    let output_redaction =
+        crate::output::OutputRedaction::new(&spec.mcp.bearer_token, redact.needles());
     let actor = Actor {
         rejected,
         instance,
         redact: redact.clone(),
-        output_redaction: crate::output::OutputRedaction::new(
-            &spec.mcp.bearer_token,
-            redact.needles(),
-        ),
+        output_redaction: output_redaction.clone(),
         options,
         spec_thread: spec.thread_id.clone(),
         cwd: spec.engine.cwd.clone(),
@@ -686,7 +696,7 @@ async fn start_launched(
         codex_thread: codex_thread_id.clone(),
         runtime_mode: spec.engine.runtime_mode,
         child: Some(child),
-        conn,
+        conn: conn.clone(),
         inbound,
         commands: command_rx,
         internal,
@@ -705,6 +715,7 @@ async fn start_launched(
         resume_busy: opened_active,
         status_gen: 0,
         stopped_turns: HashSet::new(),
+        usage: Default::default(),
         early: Vec::new(),
         pending: HashMap::new(),
         allowance: SessionAllowance::default(),
@@ -723,6 +734,11 @@ async fn start_launched(
             commands,
             pgid,
             redact,
+            output_redaction,
+            conn,
+            cwd: spec.engine.cwd.clone(),
+            thread_id: spec.thread_id.clone(),
+            codex_thread_id: codex_thread_id.clone(),
         }),
         events: event_rx,
         engine_ref: EngineRef {
@@ -807,7 +823,7 @@ const DIAGNOSTIC_BYTES: usize = 8000;
 
 /// Hand Codex's stderr (scrubbed) to the diagnostics sink; returns the "; details: diag <id>"
 /// suffix for the reason, or nothing when there is no sink or no stderr.
-fn diagnostic_ref(
+pub(crate) fn diagnostic_ref(
     options: &CodexEngineOptions,
     redact: &Redactor,
     thread_id: &str,
@@ -888,6 +904,13 @@ enum Command {
 pub struct CodexSession {
     commands: mpsc::UnboundedSender<Command>,
     pgid: u32,
+    conn: Connection,
+    thread_id: ThreadId,
+    codex_thread_id: String,
+    /// The thread workspace: re-read patches name files inside it repo-relative (v1).
+    cwd: String,
+    /// The GOAT MCP token and the private home never leave in a re-read output either.
+    output_redaction: crate::output::OutputRedaction,
     /// The instance's private home never leaves in a reason or error.
     redact: Redactor,
 }
@@ -997,6 +1020,60 @@ impl EngineSession for CodexSession {
     /// carries the new TurnSettings, and a mode change ends the session allowances there.
     async fn set_config(&self, _settings: &TurnSettings) -> Result<(), EngineError> {
         Ok(())
+    }
+
+    async fn read_item(&self, locator: &EngineItemLocator) -> Result<TurnItem, EngineError> {
+        // One item of one turn (app-server thread/items/read, schema codex-0.167.0
+        // v2/ThreadItemsReadParams.json), not the whole history (thread/read includeTurns,
+        // deprecated for paginated threads; lane B review). Deadline: transport::deadline_for.
+        let fail = |what: &str| EngineError::Transport(what.to_string());
+        let result: Value = self
+            .conn
+            .request(
+                "thread/items/read",
+                &json!({
+                    "threadId": self.codex_thread_id,
+                    "turnId": locator.turn_id,
+                    "itemIds": [locator.item_id],
+                }),
+            )
+            .await
+            .map_err(|e| EngineError::Transport(self.redact.diagnostic(&e.to_string())))?;
+        let entry = result
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| fail("thread/items/read response missing data"))?
+            .iter()
+            .find(|entry| {
+                entry.pointer("/item/id").and_then(Value::as_str) == Some(locator.item_id.as_str())
+            })
+            .ok_or_else(|| EngineError::Unavailable("Codex item not found".into()))?;
+        let raw = entry.get("item").expect("matched on /item/id");
+        let native: crate::protocol::server::ThreadItem = serde_json::from_value(raw.clone())
+            .map_err(|e| fail(&self.redact.diagnostic(&format!("invalid Codex item: {e}"))))?;
+        let ctx = ItemContext {
+            thread_id: &self.thread_id,
+            codex_thread_id: &self.codex_thread_id,
+            turn_id: &locator.turn_id,
+            // The host keeps the log's identity and position; only the body is taken from here.
+            ordinal: 0,
+            started_at_ms: entry.get("startedAtMs").and_then(Value::as_i64),
+            completed_at_ms: entry
+                .get("completedAtMs")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(now_ms),
+        };
+        let item = items::read_item(&native, raw, &ctx, Some(self.cwd.as_str()))
+            .ok_or_else(|| EngineError::Unsupported("Codex item cannot be projected".into()))?;
+        // The live stream's rule (crate::output) for the full record: no GOAT MCP token, no
+        // private home, anywhere in the item.
+        let mut json = serde_json::to_value(&item).map_err(|e| {
+            EngineError::Transport(self.redact.diagnostic(&format!("invalid Codex item: {e}")))
+        })?;
+        self.output_redaction.value_in_place(&mut json);
+        serde_json::from_value(json).map_err(|e| {
+            EngineError::Transport(self.redact.diagnostic(&format!("invalid Codex item: {e}")))
+        })
     }
 
     /// Codex reports its turn's start (turn/start answer or turn/started) before the agent's
@@ -1157,6 +1234,8 @@ struct Actor {
     /// Bumped on every thread status and turn start/completion notification.
     status_gen: u64,
     stopped_turns: HashSet<String>,
+    /// The account's rate limits as merged so far (src/usage.rs).
+    usage: crate::usage::AccountUsage,
     early: Vec<Inbound>,
     pending: HashMap<String, Pending>,
     allowance: SessionAllowance,
@@ -2030,6 +2109,18 @@ impl Actor {
                     .push(&self.output_redaction, &d.delta);
                 if let Some(text) = ready {
                     self.emit_output(d.turn_id, d.item_id, text);
+                }
+            }
+            // v1 CodexAdapterV2.ts account/rateLimits/updated: the account's limits, whatever
+            // turn runs; the host gets the whole snapshot when its windows change.
+            Notification::RateLimitsUpdated(update) => {
+                self.usage.on_update(update);
+                let instance = goat2_contracts::ProviderInstanceId::new(self.instance.clone());
+                if let Some(usage) = self
+                    .usage
+                    .changed(&instance, crate::items::rfc3339_ms(now_ms()))
+                {
+                    self.emit(EngineEvent::ProviderUsage { usage });
                 }
             }
             Notification::ServerRequestResolved { request_id, .. } => {

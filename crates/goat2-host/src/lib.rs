@@ -6,6 +6,7 @@
 //! `docs/lanes/PART1.md` and `structure/`.
 
 pub mod api;
+pub mod assets;
 pub mod checkpoint;
 pub mod config;
 pub mod core;
@@ -27,4 +28,5 @@ pub mod terminal;
 pub mod thread_actions;
 pub mod util;
 pub mod vcs_refs;
+pub mod worktree;
 pub mod ws;
