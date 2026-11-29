@@ -1164,7 +1164,9 @@ impl Actor {
                 // Closed first: a send after this fails at the session (Declined, nothing sent)
                 // instead of landing in a queue that is dropped unanswered (Unknown).
                 self.commands.close();
-                while let Ok(command) = self.commands.try_recv() {
+                // recv (not try_recv): after close it still waits for a send that has counted
+                // its message but not yet published it, and returns None only when none is left.
+                while let Some(command) = self.commands.recv().await {
                     self.refuse_after_exit(command);
                 }
                 break;
