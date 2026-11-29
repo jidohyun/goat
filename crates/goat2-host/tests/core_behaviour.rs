@@ -1685,6 +1685,8 @@ async fn a_keyed_wait_mode_retry_still_waits() {
     assert_eq!(value["wait"]["result"]["summary"], "done now");
 }
 
+// Unix: the log is made unreadable with a file mode.
+#[cfg(unix)]
 #[tokio::test]
 async fn an_unreadable_log_refuses_a_keyed_write() {
     let t = setup(manual()).await;
@@ -1703,8 +1705,12 @@ async fn an_unreadable_log_refuses_a_keyed_write() {
             )
             .await,
     );
+    eventually("child running", || running(&t, &child)).await;
     let before = count(&t, &child, "input.accepted");
-    // The child's log cannot be read: the host cannot tell whether the key was used.
+    // The child's log cannot be read: the host cannot tell whether the key was used. Made
+    // unreadable in place (mode 0): removing and rewriting it raced the store's open append fd
+    // (the child's run start could append to the removed file, leaving the restored log
+    // shorter than the store wrote, so a later read failed with UnexpectedEof under load).
     let log = t
         ._dir
         .as_ref()
@@ -1713,8 +1719,9 @@ async fn an_unreadable_log_refuses_a_keyed_write() {
         .join("threads")
         .join(child.as_str())
         .join("goat.jsonl");
-    let saved = std::fs::read(&log).unwrap();
-    std::fs::remove_file(&log).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
     let sent = t
         .host
         .thread_send(
@@ -1734,7 +1741,7 @@ async fn an_unreadable_log_refuses_a_keyed_write() {
         }
         other => panic!("expected log_unreadable, got {other:?}"),
     }
-    std::fs::write(&log, saved).unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(mode)).unwrap();
     assert_eq!(
         count(&t, &child, "input.accepted"),
         before,
@@ -3493,6 +3500,110 @@ async fn providers_are_probed_on_demand_and_once() {
         t.fake.probes(),
         1,
         "subscriptions after a full refresh probe nothing more"
+    );
+}
+
+/// refresh_providers as the web sends it (`refreshModels` only when set).
+fn refresh_models(key: &str, instance: Option<&str>, refresh_models: Option<bool>) -> ClientFrame {
+    let mut v = serde_json::json!({"type":"refresh_providers","reqId":"r","clientRequestId":key});
+    if let Some(instance) = instance {
+        v["instanceId"] = instance.into();
+    }
+    if let Some(refresh_models) = refresh_models {
+        v["refreshModels"] = refresh_models.into();
+    }
+    serde_json::from_value(v).unwrap()
+}
+
+/// The (instance id, refresh_models) of each probe the host ran, in order.
+fn probe_options(t: &T) -> Vec<(String, bool)> {
+    t.fake
+        .probe_options()
+        .into_iter()
+        .map(|(id, options)| (id, options.refresh_models))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_named_refresh_with_refresh_models_asks_only_that_instance_to_reload_its_catalog() {
+    let t = setup(manual()).await;
+    t.fake.set_probe(Ok(ready_probe("0.167.0")));
+    t.host
+        .command(set_instance("models-1", "codex-2", "codex", true))
+        .await
+        .unwrap();
+    t.host.command(refresh("models-full", None)).await.unwrap();
+    eventually("both instances probed", || {
+        let seen = probe_options(&t);
+        seen.iter().any(|(id, _)| id == "codex") && seen.iter().any(|(id, _)| id == "codex-2")
+    })
+    .await;
+    t.host
+        .command(refresh_models("models-named", Some("codex-2"), Some(true)))
+        .await
+        .unwrap();
+    eventually("codex-2 asked to reload", || {
+        probe_options(&t)
+            .iter()
+            .any(|(id, reload)| id == "codex-2" && *reload)
+    })
+    .await;
+    let seen = probe_options(&t);
+    assert_eq!(
+        seen.iter().filter(|(_, reload)| *reload).count(),
+        1,
+        "only the named refresh reloads: {seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .filter(|(id, _)| id == "codex")
+            .all(|(_, reload)| !reload),
+        "the other instance is never asked to reload: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_full_refresh_with_refresh_models_reaches_every_instance_and_no_other_probe_reloads() {
+    let t = setup(manual()).await;
+    t.fake.set_probe(Ok(ready_probe("0.167.0")));
+    t.host
+        .command(set_instance("reload-1", "codex-2", "codex", true))
+        .await
+        .unwrap();
+    // The initial probe (first subscription) and the probe after the setting are background.
+    let _rx = t.host.watch_providers();
+    eventually("initial and setting probes", || {
+        let seen = probe_options(&t);
+        seen.iter().filter(|(id, _)| id == "codex").count() >= 1
+            && seen.iter().filter(|(id, _)| id == "codex-2").count() >= 2
+    })
+    .await;
+    let seen = probe_options(&t);
+    assert!(seen.iter().all(|(_, reload)| !reload), "{seen:?}");
+    // A refresh without refreshModels, or with it false, never asks for a reload.
+    for (key, flag) in [("reload-none", None), ("reload-false", Some(false))] {
+        let before = probe_options(&t).len();
+        t.host
+            .command(refresh_models(key, None, flag))
+            .await
+            .unwrap();
+        eventually("both probed", || probe_options(&t).len() >= before + 2).await;
+        let new = probe_options(&t).split_off(before);
+        assert_eq!(new.len(), 2, "{key}: {new:?}");
+        assert!(new.iter().all(|(_, reload)| !reload), "{key}: {new:?}");
+    }
+    // With refreshModels and no instance, every listed instance is asked to reload.
+    let before = probe_options(&t).len();
+    t.host
+        .command(refresh_models("reload-all", None, Some(true)))
+        .await
+        .unwrap();
+    eventually("both probed", || probe_options(&t).len() >= before + 2).await;
+    let mut new = probe_options(&t).split_off(before);
+    new.sort();
+    assert_eq!(
+        new,
+        vec![("codex".to_string(), true), ("codex-2".to_string(), true)]
     );
 }
 
