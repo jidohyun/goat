@@ -621,8 +621,17 @@ impl Host {
             }
         }
         self.engine_groups_changed();
-        for task in self.inner.tasks.lock().expect("tasks").drain(..) {
+        let tasks: Vec<_> = self.inner.tasks.lock().expect("tasks").drain(..).collect();
+        for task in &tasks {
             task.abort();
+        }
+        // An aborted task drops its Host clone (and, with the last one, the store lock) only
+        // when the runtime polls it again; the flush below may finish without yielding, so wait
+        // for them (bounded) and a caller can reopen the data folder right after (P3-T: 4 of 722
+        // reopens in the same runtime found the store still locked).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while tasks.iter().any(|task| !task.is_finished()) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         self.inner.actors.lock().expect("actors").clear();
         let store = self.inner.store.clone();
