@@ -390,6 +390,26 @@
       ],
       "type": "object"
     },
+    "AssetUrl": {
+      "description": "v1 `AssetCreateUrlResult` (`relativeUrl`, `expiresAt`): a same-origin path on the host's\n127.0.0.1 port with a signed token. Re-mint before `expiresAt` (v1 `makeLongLivedAssetUrlFamily`).",
+      "properties": {
+        "expiresAt": {
+          "description": "Unix time in milliseconds.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relativeUrl": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "relativeUrl",
+        "expiresAt"
+      ],
+      "type": "object"
+    },
     "AssistantDelivery": {
       "anyOf": [
         {
@@ -1088,6 +1108,17 @@
             "null"
           ]
         },
+        "assetUrl": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AssetUrl"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`create_asset_url`: the minted URL."
+        },
         "authState": {
           "anyOf": [
             {
@@ -1144,6 +1175,50 @@
               "type": "null"
             }
           ]
+        },
+        "listRefs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VcsListRefsResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Result of list_refs."
+        },
+        "mcpCallTool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpAppCallToolResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`mcp_app_request` `call_tool`."
+        },
+        "mcpReadResource": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpAppReadResourceResult"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`mcp_app_request` `read_resource`."
+        },
+        "mcpToolInfo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpAppToolInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`mcp_app_request` `tool_info`."
         },
         "notes": {
           "anyOf": [
@@ -1235,6 +1310,17 @@
               "type": "null"
             }
           ]
+        },
+        "workspaceListing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceListing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`workspace_list_entries`: the folder's children."
         },
         "worktreeHandoff": {
           "anyOf": [
@@ -2891,6 +2977,63 @@
         "v",
         "seq",
         "at"
+      ],
+      "type": "object"
+    },
+    "McpAppCallToolResult": {
+      "description": "v1 `McpAppCallToolResult`.",
+      "properties": {
+        "_meta": true,
+        "content": {
+          "items": true,
+          "type": "array"
+        },
+        "isError": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "structuredContent": true
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "McpAppReadResourceResult": {
+      "description": "v1 `McpAppReadResourceResult`.",
+      "properties": {
+        "contents": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "contents"
+      ],
+      "type": "object"
+    },
+    "McpAppToolInfo": {
+      "description": "v1 `McpAppToolInfo`.",
+      "properties": {
+        "callable": {
+          "type": "boolean"
+        },
+        "readOnly": {
+          "type": "boolean"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool": true
+      },
+      "required": [
+        "callable",
+        "readOnly"
       ],
       "type": "object"
     },
@@ -7483,6 +7626,92 @@
       ],
       "type": "object"
     },
+    "VcsListRefsResult": {
+      "description": "v1 `VcsListRefsResult` (git.ts:295-303). A folder that is not in a Git repository (or does not\nexist) answers `isRepo: false` with no refs.",
+      "properties": {
+        "hasPrimaryRemote": {
+          "type": "boolean"
+        },
+        "isAtRepositoryRoot": {
+          "type": "boolean"
+        },
+        "isRepo": {
+          "type": "boolean"
+        },
+        "nextCursor": {
+          "description": "The `cursor` of the next page, `null` on the last page.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "refs": {
+          "items": {
+            "$ref": "#/$defs/VcsRef"
+          },
+          "type": "array"
+        },
+        "totalCount": {
+          "description": "Refs matching the kind and query, across all pages.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "refs",
+        "isRepo",
+        "hasPrimaryRemote",
+        "nextCursor",
+        "totalCount"
+      ],
+      "type": "object"
+    },
+    "VcsRef": {
+      "description": "v1 `VcsRef` (git.ts:84-94): one local branch or remote-tracking ref.",
+      "properties": {
+        "current": {
+          "type": "boolean"
+        },
+        "isDefault": {
+          "type": "boolean"
+        },
+        "isRemote": {
+          "type": "boolean"
+        },
+        "name": {
+          "$ref": "#/$defs/GitRefName",
+          "description": "`dev` for a local branch, `origin/dev` for a remote-tracking ref."
+        },
+        "remoteName": {
+          "$ref": "#/$defs/GitRefName"
+        },
+        "upstreamRef": {
+          "$ref": "#/$defs/GitRefName",
+          "description": "Full Git ref of a local branch's upstream, for example `refs/remotes/origin/feature`."
+        },
+        "worktreePath": {
+          "description": "The worktree this branch is checked out in (the asking checkout's root for the current\nbranch), `null` when none.",
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "current",
+        "isDefault",
+        "worktreePath"
+      ],
+      "type": "object"
+    },
     "WebSearchResult": {
       "description": "v1 `OrchestrationV2WebSearchResult`.",
       "properties": {
@@ -7505,6 +7734,58 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "WorkspaceEntry": {
+      "description": "v1 `ProjectEntry`: a child of the listed folder. A symbolic link is listed with the kind of\nits target, and only when that target is inside the workspace and outside `.git`.",
+      "properties": {
+        "ignored": {
+          "description": "True when git ignores this path (tracked paths never are); absent otherwise.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/WorkspaceEntryKind"
+        },
+        "path": {
+          "description": "Relative to the workspace root, `/`-separated (`src/main.rs`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "WorkspaceEntryKind": {
+      "description": "v1 `ProjectEntryKind`.",
+      "enum": [
+        "file",
+        "directory"
+      ],
+      "type": "string"
+    },
+    "WorkspaceListing": {
+      "description": "v1 `ProjectListEntriesResult` for one folder.",
+      "properties": {
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/WorkspaceEntry"
+          },
+          "type": "array"
+        },
+        "truncated": {
+          "description": "Always false for a folder listing (v1 lists a folder whole); kept for v1's shape.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "entries",
+        "truncated"
+      ],
       "type": "object"
     },
     "WorkspaceNote": {
@@ -8199,6 +8480,31 @@
       "type": "object"
     },
     {
+      "description": "A tool item that started and is still running (v1 turn item with status `running`), so its\nrow can show live output (`text_append` with `streamKind` `command_output`). Not stored.\nContract for the forwarding host (not sent yet: the forwarding lane is owner decision 901a1174):\nsend it when a tool item starts, resend it for every still-running item on subscribe and\nresync, like streaming text; `item.completed` with the same item id supersedes it (the UI\ndrops the live item).",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/TurnItem"
+        },
+        "subId": {
+          "type": "string"
+        },
+        "threadId": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "type": {
+          "const": "item_started",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "subId",
+        "threadId",
+        "item"
+      ],
+      "type": "object"
+    },
+    {
       "description": "Append-only streaming text for an unfinished item. Not stored. `offset` counts UTF-16\ncode units (JavaScript `string.length`) of text already sent for this item; on\nreconnect the host first sends the whole text so far with offset 0. One append never\nsplits a UTF-16 surrogate pair.",
       "properties": {
         "itemId": {
@@ -8486,6 +8792,69 @@
         "subId",
         "terminalId",
         "reason"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "`subscribe_workspace`: these folders are now watched (v1 `fileWatchResync` ready signal).\nA folder listed before this frame may have changed in between, so the client reads each\none again. `failed` names folders that could not be watched (gone, or not a folder).",
+      "properties": {
+        "directories": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "failed": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "subId": {
+          "type": "string"
+        },
+        "type": {
+          "const": "workspace_watching",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "subId",
+        "directories"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Watched folders whose listing may have changed (an entry added, removed or renamed, or a\n`.gitignore` beside them edited), coalesced. `overflow`: the OS dropped events, so every\nwatched folder should be read again.",
+      "properties": {
+        "directories": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "overflow": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "subId": {
+          "type": "string"
+        },
+        "type": {
+          "const": "workspace_changed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "subId",
+        "directories"
       ],
       "type": "object"
     }

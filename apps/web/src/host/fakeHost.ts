@@ -6,6 +6,8 @@ import type { ConnectionState, Transport } from "./transport.ts";
 import { isKnownTurnItem } from "@goat2/contracts-rs";
 import type { FakeProviders } from "./fakeProviders.ts";
 import { FakeTerminals } from "./fakeTerminals.ts";
+import { listFakeRefs, type FakeRepo } from "./fakeRefs.ts";
+import { demoFolderExists, demoListing } from "./fakeWorkspace.ts";
 import type { ServerProviderEntry } from "../providers/wire.ts";
 import type {
   BotProfile, ClientFrame, CommandResult, CommandValue, HostFrame, HostSettings, LogLine, ThreadCard, TurnItem,
@@ -20,6 +22,9 @@ export interface FakeWorld {
   threads: Record<string, FakeThread>;
   /** Provider scenes (fakeProviders.ts); without it the host serves an empty provider list and refuses provider commands. */
   providers?: FakeProviders;
+  /** list_refs: repository folder (absolute) -> its refs. Any other folder answers isRepo: false, as the real host does
+   * for a folder outside a repository. */
+  refs?: Record<string, FakeRepo>;
 }
 export interface FakeOptions {
   /** "never": the socket stays connecting (send-first scenes). */
@@ -68,9 +73,12 @@ export function item(threadId: string, runId: string, id: string, at: string, bo
   } as TurnItem;
 }
 
-/** A parent archive's cascade stamp: nanosecond precision, as goat2-host (`SecondsFormat::Nanos`). */
+/**
+ * A parent archive's cascade stamp: nanosecond precision, as goat2-host (`SecondsFormat::Nanos`). The clock's stamp is
+ * first written with milliseconds, so a stamp without them still differs from a direct archive's.
+ */
 function cascadeStamp(at: string): string {
-  return at.replace(/\.(\d{3})Z$/, ".$1000000Z");
+  return new Date(at).toISOString().replace(/\.(\d{3})Z$/, ".$1000000Z");
 }
 
 export class FakeHost implements Transport {
@@ -208,6 +216,13 @@ export class FakeHost implements Transport {
       case "subscribe_terminal":
         this.terminals.subscribe(frame);
         return;
+      case "subscribe_workspace": {
+        // The demo tree never changes, so a watch only confirms which folders exist.
+        const directories = frame.directories.filter(demoFolderExists);
+        const failed = frame.directories.filter((d) => !demoFolderExists(d));
+        this.emit({ type: "workspace_watching", subId: frame.subId, directories, ...(failed.length > 0 ? { failed } : {}) });
+        return;
+      }
       case "terminal_resize":
       case "terminal_input":
         this.terminals.input(frame);
@@ -226,8 +241,17 @@ export class FakeHost implements Transport {
       this.openTerminal(frame);
       return;
     }
-    if (frame.type === "terminal_list" || frame.type === "terminal_close") {
+    // list_refs is a read like the real host's: answered afresh, never kept in the dedupe cache.
+    if (frame.type === "terminal_list" || frame.type === "terminal_close" || frame.type === "list_refs") {
       this.emit({ ...this.run(frame), reqId: frame.reqId });
+      return;
+    }
+    if (frame.type === "workspace_list_entries") {
+      const listing = demoListing(frame.directoryPath);
+      this.emit({
+        ...(listing ? this.ok({ workspaceListing: listing }) : this.unavailable("directory_list_failed", "not_found", "No such folder in the demo workspace.")),
+        reqId: frame.reqId,
+      } as CommandResult);
       return;
     }
     // Commands that carry secrets or paths are refused before the dedupe cache, so the cache never
@@ -298,7 +322,7 @@ export class FakeHost implements Transport {
     return { type: "command_result", ok: false, error: { code, reason, message, retryable: false } };
   }
 
-  private run(frame: Exclude<Extract<ClientFrame, { reqId: string; clientRequestId: string }>, { type: "terminal_open" }>): Omit<CommandResult, "reqId"> {
+  private run(frame: Exclude<Extract<ClientFrame, { reqId: string; clientRequestId: string }>, { type: "terminal_open" | "workspace_list_entries" }>): Omit<CommandResult, "reqId"> {
     const now = this.opts.now();
     switch (frame.type) {
       case "terminal_open_tui":
@@ -308,12 +332,17 @@ export class FakeHost implements Transport {
       case "terminal_close":
         return this.terminals.close(frame.terminalId) ? this.ok({ accepted: true })
           : this.unavailable("terminal_not_found", "not_found", "No such terminal.");
+      case "list_refs": {
+        const { reqId: _reqId, clientRequestId: _clientRequestId, type: _type, ...input } = frame;
+        if (!frame.cwd.startsWith("/")) return this.fail("invalid_request", "cwd must be an absolute path");
+        return this.ok({ listRefs: listFakeRefs(this.world.refs?.[frame.cwd], input) });
+      }
       case "send_input": {
         if (frame.workspaceStrategy !== undefined) return this.fail("not_available", "Workspace strategy is not available.");
         const t = this.world.threads[frame.threadId];
         if (!t) return this.fail("thread_not_found", "No such thread.");
         const inputId = `in-${frame.clientRequestId}`;
-        this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: frame.mode, text: frame.text, clientRequestId: frame.clientRequestId, ...(frame.attachments ? { attachments: frame.attachments } : {}) });
+        this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: frame.mode, text: frame.text, clientRequestId: frame.clientRequestId, ...(frame.attachments ? { attachments: frame.attachments.map(({ blob, ...attachment }) => ({ ...attachment, ...(blob == null ? {} : { blob }) })) } : {}) });
         if (!this.activeRun(t)) this.startDemoRun(t, [inputId]);
         else this.touch(t, {});
         return this.ok({ threadId: t.card.id, inputId });
@@ -346,7 +375,7 @@ export class FakeHost implements Transport {
         const run = this.activeRun(t);
         if (run) this.append(t, { type: "run.finished", runId: run, outcome: "interrupted", reason: "Stopped" });
         // Every run.finished stamps latestRunCompletedAt, as the host's card fold does (goat2-thread-store fold.rs).
-        this.touch(t, { status: "idle", ...(run ? { latestRunCompletedAt: this.opts.now() } : {}) });
+        this.touch(t, { status: "idle", ...(run ? { latestRunCompletedAt: this.opts.now(), latestRunOutcome: "interrupted" } : {}) });
         return this.ok({ threadId: t.card.id });
       }
       case "resume_queue": {
@@ -404,7 +433,8 @@ export class FakeHost implements Transport {
             const sides = Object.values(this.world.threads).filter((x) => x.card.sideChatOf === t.card.id);
             const was = t.card.archivedAt;
             const cascade = cascadeStamp(now);
-            // Side chats first, as the host does, so a failure leaves the main thread open for a retry.
+            // Side chats first, in the host's order (where a failure part way leaves the main thread open for a retry;
+            // the demo host never fails part way).
             for (const side of sides) {
               if (frame.archived && side.card.archivedAt === null) setArchived(side, cascade);
               if (!frame.archived && was !== null && side.card.archivedAt === was) setArchived(side, null);
@@ -559,6 +589,10 @@ export class FakeHost implements Transport {
       case "change_thread_workspace":
       case "handoff_worktree":
         return this.unavailable("not_available", "unavailable", `${frame.type} is not available in the demo host.`);
+      // P3-R serves these in the real host (html-render and McpApp rows); the demo host does not.
+      case "create_asset_url":
+      case "mcp_app_request":
+        return this.unavailable("not_available", "unavailable", `${frame.type} is not available in the demo host.`);
       case "handoff_take_over":
       {
         // Checked like the real host (thread, open request, kind), then not available until a screen
@@ -639,7 +673,7 @@ export class FakeHost implements Transport {
       this.append(t, { type: "item.completed", runId, item: item(t.card.id, runId, `it-${runId}`, at, { type: "assistant_message", messageId: `m-${runId}`, text: "Demo host: no engine is connected here, so nothing ran.", streaming: false }), engineLocator: null });
       this.append(t, { type: "run.finished", runId, outcome: "completed" });
       const q = this.queued(t);
-      this.touch(t, { status: "idle", latestAnswerExcerpt: "Demo host: no engine is connected here, so nothing ran.", latestRunCompletedAt: at });
+      this.touch(t, { status: "idle", latestAnswerExcerpt: "Demo host: no engine is connected here, so nothing ran.", latestRunCompletedAt: at, latestRunOutcome: "completed" });
       if (q.length) this.startDemoRun(t, [q[0]!]);
     }, this.opts.runStepMs);
   }
