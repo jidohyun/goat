@@ -156,3 +156,109 @@ async fn a_bad_target_or_the_other_channels_folder_spawns_nothing() {
     ));
     assert!(!marker.exists());
 }
+
+/// Gone means no such process, or one that exited and waits to be reaped.
+fn gone(pid: &str) -> bool {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&out.stdout);
+    !out.status.success() || stat.trim().starts_with('Z')
+}
+
+async fn eventually_gone(pid: &str) -> bool {
+    for _ in 0..100 {
+        if gone(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_caller_that_gives_up_before_the_ready_line_leaves_no_pipe_running() {
+    let f = Fixture::new();
+    let pen = f.pen(&format!(
+        "echo $$ > '{}/pid'; exec sleep 30",
+        f.dir.display()
+    ));
+    let gave_up = tokio::time::timeout(
+        Duration::from_millis(500),
+        open_service(&f.node(), &pen, &target(), "goat2"),
+    )
+    .await;
+    assert!(gave_up.is_err());
+    let pid = std::fs::read_to_string(f.dir.join("pid")).unwrap();
+    assert!(
+        eventually_gone(&pid).await,
+        "the pipe outlived the cancelled dial"
+    );
+}
+
+#[tokio::test]
+async fn a_pipe_that_exits_while_a_descendant_holds_its_pipes_is_an_exit_at_once() {
+    let f = Fixture::new();
+    let pen = f.pen(&format!(
+        "sleep 30 & echo $! > '{}/kid'; exit 3",
+        f.dir.display()
+    ));
+    let start = std::time::Instant::now();
+    let e = open_with(&f.node(), &pen, &target(), "goat2", Duration::from_secs(10))
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(e, OpenError::Exit), "{e:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "waited for the deadline"
+    );
+    let kid = std::fs::read_to_string(f.dir.join("kid")).unwrap();
+    let _ = std::process::Command::new("kill").arg(kid.trim()).status();
+}
+
+#[tokio::test]
+async fn a_pipe_that_ignores_sigterm_is_still_stopped() {
+    let f = Fixture::new();
+    let pen = f.pen(&format!(
+        "echo $$ > '{}/pid'; trap '' TERM; sleep 30",
+        f.dir.display()
+    ));
+    let e = open_with(
+        &f.node(),
+        &pen,
+        &target(),
+        "goat2",
+        Duration::from_millis(500),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(e, OpenError::Deadline), "{e:?}");
+    let pid = std::fs::read_to_string(f.dir.join("pid")).unwrap();
+    assert!(gone(&pid), "killed and reaped before the error returned");
+}
+
+#[tokio::test]
+async fn stdout_written_just_before_the_ready_line_fails_but_a_closed_stdout_does_not() {
+    let f = Fixture::new();
+    let early = f.pen(r#"printf x; printf 'pen-ready v1 %s %s\n' "$3" "$5" >&2; exec sleep 30"#);
+    let e = open_service(&f.node(), &early, &target(), "goat2")
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(e, OpenError::Stdout), "{e:?}");
+    let closed = f.pen(&format!(
+        r#"echo $$ > '{}/pid'; exec 1>&-; printf 'pen-ready v1 %s %s\n' "$3" "$5" >&2; exec sleep 30"#,
+        f.dir.display()
+    ));
+    let mut s = open_service(&f.node(), &closed, &target(), "goat2")
+        .await
+        .unwrap();
+    let mut b = Vec::new();
+    assert_eq!(s.read_to_end(&mut b).await.unwrap(), 0);
+    let pid = std::fs::read_to_string(f.dir.join("pid")).unwrap();
+    let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+    s.wait().await.unwrap();
+}

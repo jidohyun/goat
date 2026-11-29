@@ -47,6 +47,8 @@ pub enum OpenError {
     Exit,
     #[error("no ready line within the deadline")]
     Deadline,
+    #[error("the pipe could not be stopped: {0}")]
+    Cleanup(std::io::Error),
 }
 
 /// An open service stream: read the service's bytes, write the caller's; shutdown half-closes. Dropping it
@@ -57,6 +59,7 @@ pub struct ServiceStream {
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     tail: Arc<Mutex<Vec<u8>>>,
+    drain: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ServiceStream {
@@ -65,10 +68,15 @@ impl ServiceStream {
         String::from_utf8_lossy(&self.tail.lock().expect("tail")).into_owned()
     }
 
-    /// The pipe's exit, once it has ended (exit 0: every forwarded byte answered as the contract says).
+    /// The pipe's exit, once it has ended (exit 0: every forwarded byte answered as the contract says), with
+    /// its stderr read to the end.
     pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.stdin.take();
-        self.child.wait().await
+        let status = self.child.wait().await?;
+        if let Some(drain) = self.drain.take() {
+            let _ = drain.await;
+        }
+        Ok(status)
     }
 }
 
@@ -142,7 +150,7 @@ pub(crate) async fn open_with(
         return Err(OpenError::Invalid("noise key"));
     }
     node.check_channel()?;
-    let mut child = Command::new(binary)
+    let child = Command::new(binary)
         .arg("pipe")
         .arg("--node")
         .arg(&target.node_id)
@@ -156,21 +164,27 @@ pub(crate) async fn open_with(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(OpenError::Spawn)?;
+    // Until the ready line is accepted the guard owns the child: a caller that gives up (drops this future)
+    // kills it, and tokio reaps it (review of 83db2ce5e7f, P1; v1 ready.ts aborted the same way).
+    let mut guard = Spawned(Some(child));
+    let child = guard.0.as_mut().expect("spawned");
     let (stdin, mut stdout, mut stderr) = (
         child.stdin.take().expect("piped"),
         child.stdout.take().expect("piped"),
         child.stderr.take().expect("piped"),
     );
     let want = format!("pen-ready v1 {} {}\n", target.node_id, target.noise_pub);
-    let ready = tokio::time::timeout(deadline, read_ready(&mut stdout, &mut stderr, &want)).await;
+    let ready =
+        tokio::time::timeout(deadline, read_ready(child, &mut stdout, &mut stderr, &want)).await;
     let rest = match ready {
         Ok(Ok(rest)) => rest,
-        Ok(Err(e)) => return Err(kill(child, e).await),
-        Err(_) => return Err(kill(child, OpenError::Deadline).await),
+        Ok(Err(e)) => return Err(kill(guard, e).await),
+        Err(_) => return Err(kill(guard, OpenError::Deadline).await),
     };
+    let child = guard.0.take().expect("spawned");
     let tail = Arc::new(Mutex::new(rest));
     let drain = tail.clone();
-    tokio::spawn(async move {
+    let drain = tokio::spawn(async move {
         let mut chunk = [0u8; 1024];
         while let Ok(n) = stderr.read(&mut chunk).await {
             if n == 0 {
@@ -187,18 +201,43 @@ pub(crate) async fn open_with(
         stdin: Some(stdin),
         stdout,
         tail,
+        drain: Some(drain),
     })
 }
 
-/// Kills the child and waits until it has exited before the failure is reported (ready.ts:84-95).
-async fn kill(mut child: Child, e: OpenError) -> OpenError {
-    let _ = child.kill().await;
-    e
+/// The child before its ready line: killed when dropped.
+struct Spawned(Option<Child>);
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
 }
 
-/// Reads stderr up to its first LF (128-byte cap) while watching stdout; returns the stderr bytes after the
+/// Kills the child and waits until it has exited before the failure is reported (ready.ts:84-95). When it
+/// cannot be signalled and has not exited either, that is the failure reported (review P2 2).
+async fn kill(mut guard: Spawned, e: OpenError) -> OpenError {
+    let child = guard.0.as_mut().expect("spawned");
+    let out = match child.kill().await {
+        Ok(()) => e,
+        Err(k) => match child.try_wait() {
+            Ok(Some(_)) => e,
+            _ => OpenError::Cleanup(k),
+        },
+    };
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        guard.0 = None; // reaped: nothing left to kill
+    }
+    out
+}
+
+/// Reads stderr up to its first LF (128-byte cap) while watching stdout and the child's exit (which a
+/// descendant holding the pipes would hide from EOF, review P2 3); returns the stderr bytes after the
 /// accepted line.
 async fn read_ready(
+    child: &mut Child,
     stdout: &mut ChildStdout,
     stderr: &mut tokio::process::ChildStderr,
     want: &str,
@@ -206,14 +245,17 @@ async fn read_ready(
     let mut head = Vec::with_capacity(READY_CAP);
     let mut chunk = [0u8; READY_CAP];
     let mut probe = [0u8; 1];
+    // v1 refuses stdout bytes, not a closed stdout (ready.ts:121-124); the exit is watched on its own
+    let mut stdout_open = true;
     loop {
         tokio::select! {
             biased;
-            n = stdout.read(&mut probe) => {
-                return Err(match n {
-                    Ok(1..) => OpenError::Stdout,
-                    _ => OpenError::Exit,
-                });
+            n = stdout.read(&mut probe), if stdout_open => {
+                match n {
+                    Ok(0) => stdout_open = false,
+                    Ok(_) => return Err(OpenError::Stdout),
+                    Err(_) => return Err(OpenError::Exit),
+                }
             }
             n = stderr.read(&mut chunk[..READY_CAP - head.len()]) => {
                 let n = n.map_err(|_| OpenError::Exit)?;
@@ -222,6 +264,7 @@ async fn read_ready(
                 }
                 head.extend_from_slice(&chunk[..n]);
             }
+            _ = child.wait() => return Err(OpenError::Exit),
         }
         if let Some(lf) = head.iter().position(|&c| c == b'\n') {
             if &head[..=lf] != want.as_bytes() {
@@ -239,13 +282,14 @@ async fn read_ready(
     }
 }
 
-/// True when stdout already holds a byte or has ended, without waiting for either.
+/// True when stdout already holds a byte (or fails), without waiting; an ended stdout holds none, as v1
+/// counts only readable bytes (ready.ts:116-120; review P2 4).
 async fn stdout_waiting(stdout: &mut ChildStdout) -> bool {
     let mut probe = [0u8; 1];
     std::future::poll_fn(|cx| {
         let mut buf = ReadBuf::new(&mut probe);
         match Pin::new(&mut *stdout).poll_read(cx, &mut buf) {
-            Poll::Ready(Ok(())) => Poll::Ready(true),
+            Poll::Ready(Ok(())) => Poll::Ready(!buf.filled().is_empty()),
             Poll::Ready(Err(_)) => Poll::Ready(true),
             Poll::Pending => Poll::Ready(false),
         }
