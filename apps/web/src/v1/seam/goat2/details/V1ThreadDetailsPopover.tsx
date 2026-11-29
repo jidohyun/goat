@@ -56,8 +56,10 @@ function Details({ card, threadId, agents }: { card: ThreadCard; threadId: strin
         activeThreadRef={{ environmentId: GOAT2_ENVIRONMENT_ID, threadId: id }} />
     </ThreadDetailsSection>}
     <ComputerUseHistorySection environmentId={GOAT2_ENVIRONMENT_ID} threadId={id} hideWithoutPermission />
-    <ThreadAutomationsPanel environmentId={GOAT2_ENVIRONMENT_ID} threadId={id} />
+    {/* PRD part3/sidebar.md: Workspace -> Version Control -> input history -> Agents (Lineage, P3-A's slot) -> Automations
+        at the very bottom ("≡ 맨 아래 Automations"); v1 ThreadDetailsPanel.tsx:262-274 drew Automations before Lineage. */}
     {agents}
+    <ThreadAutomationsPanel environmentId={GOAT2_ENVIRONMENT_ID} threadId={id} />
   </div>;
 }
 
