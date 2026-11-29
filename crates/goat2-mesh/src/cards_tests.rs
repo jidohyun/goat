@@ -137,3 +137,57 @@ fn ten_thousand_cards_with_five_percent_churn_catch_up_exactly_the_changed_ones(
             .all(|c| matches!(c, CardChange::Changed(card) if card.title == "changed"))
     );
 }
+
+#[test]
+fn a_replay_cut_short_is_dropped_and_the_next_link_replays_in_full() {
+    let mut p = MachineCards::new(machine(), 100);
+    live(&mut p, &[("a", 10), ("b", 11), ("c", 12)]);
+    let g = p.generation().clone();
+    // the machine starts a replay, sends one card, and the link drops
+    p.reset(Epoch::new("remote-2"));
+    p.changed(card("a", 1, "t", T));
+    p.disconnected();
+    assert_eq!(
+        p.resume_from(),
+        None,
+        "no cursor to resume from: replay in full"
+    );
+    assert_eq!(p.len(), 3, "nothing committed from the partial replay");
+    // the next link replays everything; only real differences go out
+    p.begin_replay();
+    for (id, seq) in [("a", 1), ("b", 2), ("c", 3)] {
+        p.changed(card(id, seq, "t", T));
+    }
+    assert!(p.caught_up(Epoch::new("remote-2"), 3).is_empty());
+    assert_eq!(p.len(), 3);
+    assert!(p.catch_up(&g, 3).unwrap().is_empty());
+}
+
+#[test]
+fn a_freed_place_with_cards_left_out_asks_for_a_replay_that_refills_it() {
+    let mut p = MachineCards::new(machine(), 2);
+    p.changed(card("a", 1, "t", "2026-11-20T00:00:00Z"));
+    p.changed(card("b", 2, "t", "2026-11-21T00:00:00Z"));
+    p.changed(card("c", 3, "t", "2026-11-01T00:00:00Z")); // older than both: left out
+    p.caught_up(Epoch::new("r"), 3);
+    assert_eq!(p.omitted(), 1);
+    p.removed(ThreadId::new("a"), 4);
+    assert_eq!(p.resume_from(), None, "a refill is wanted");
+    p.begin_replay();
+    p.changed(card("b", 2, "t", "2026-11-21T00:00:00Z"));
+    p.changed(card("c", 3, "t", "2026-11-01T00:00:00Z"));
+    let out = p.caught_up(Epoch::new("r"), 4);
+    assert_eq!(ids(&out).len(), 1);
+    assert!(ids(&out)[0].starts_with("+c@"));
+    assert_eq!((p.len(), p.omitted()), (2, 0));
+    assert_eq!(p.resume_from(), Some((Epoch::new("r"), 4)));
+}
+
+#[test]
+fn activity_is_compared_as_instants_not_text() {
+    let mut p = MachineCards::new(machine(), 1);
+    // 10:00+09:00 is 01:00Z: older than 02:00Z although it sorts after it as text
+    p.changed(card("tokyo", 1, "t", "2026-11-30T10:00:00+09:00"));
+    let out = p.changed(card("utc", 2, "t", "2026-11-30T02:00:00Z"));
+    assert_eq!(ids(&out), ["-tokyo@2", "+utc@3"]);
+}
