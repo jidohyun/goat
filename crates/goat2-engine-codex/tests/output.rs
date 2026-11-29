@@ -213,3 +213,24 @@ fn scrubbed_metadata_over_the_bound_is_dropped() {
     scrub_output_meta(&mut clean, &redaction);
     assert_eq!(clean.unwrap().thread_id.as_deref(), Some("thr-1"));
 }
+/// Credential-shaped keys pass the text rules as values do; two keys redacted alike stay apart
+/// (pen-cc-02 final review of b657833).
+#[test]
+fn a_credential_shaped_key_is_redacted_and_keys_never_merge() {
+    let marker = goat2_secret_redaction::replacement();
+    let a = "ghp_0123456789abcdefABCDEF0123456789abcd";
+    let b = "ghp_ABCDEFabcdef0123456789ABCDEFabcdef01";
+    let mut value = serde_json::json!({"outer": {a: 1, b: 2, "plain": 3}});
+    goat2_engine_codex::output::redact_credentials(&mut value);
+    let outer = value["outer"].as_object().unwrap();
+    assert_eq!(outer.len(), 3, "{value}");
+    assert_eq!(outer["plain"], 3);
+    assert!(!value.to_string().contains("ghp_"), "{value}");
+    let mut numbers: Vec<i64> = outer
+        .iter()
+        .filter(|(k, _)| k.starts_with(marker))
+        .map(|(_, v)| v.as_i64().unwrap())
+        .collect();
+    numbers.sort();
+    assert_eq!(numbers, [1, 2]);
+}

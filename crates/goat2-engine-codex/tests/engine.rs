@@ -235,7 +235,7 @@ async fn read_item_fetches_full_details_from_the_requested_turn() {
         json!({"type": "dynamicToolCall", "id": "tool", "tool": "example", "status": "completed", "arguments": {"query": "full"}, "contentItems": [{"type": "inputText", "text": "full output\nsecond line"}]}),
         json!({"type": "mcpToolCall", "id": "mcp", "server": "server", "tool": "call", "status": "completed", "arguments": {}, "result": {"content": [{"type": "text", "text": "result"}]}}),
         json!({"type": "mcpToolCall", "id": "call", "server": "goat", "tool": "goat_call", "status": "completed",
-            "arguments": {"path": "html.render", "args": {"apiKey": "sk-live-0123456789abcdef", "note": "Authorization: Bearer abcdefghijklmnop0123456789", "title": "Report"}},
+            "arguments": {"path": "html.render", "args": {"apiKey": "sk-live-0123456789abcdef", "note": "Authorization: Bearer abcdefghijklmnop0123456789", "title": "Report", "nested": {"ghp_0123456789abcdefABCDEF0123456789abcd": "present", "kept": 1}}},
             "result": {"content": [{"type": "text", "text": "password=hunter2-hunter2"}],
                 "structuredContent": {"htmlRender": {"attachmentId": "att-1", "title": "Report Authorization: Bearer abcdefghijklmnop0123456789", "height": 400}}}}),
     ];
@@ -314,9 +314,14 @@ async fn read_item_fetches_full_details_from_the_requested_turn() {
     assert_eq!(input["path"], "html.render");
     assert_eq!(input["args"]["apiKey"], replacement);
     assert_eq!(input["args"]["title"], "Report");
+    // A credential-shaped key is redacted too, its value kept (pen-cc-02).
+    assert_eq!(input["args"]["nested"]["kept"], 1);
+    assert_eq!(input["args"]["nested"][replacement], "present");
     let args = input.to_string();
     assert!(
-        !args.contains("sk-live-0123456789abcdef") && !args.contains("abcdefghijklmnop0123456789"),
+        !args.contains("sk-live-0123456789abcdef")
+            && !args.contains("abcdefghijklmnop0123456789")
+            && !args.contains("ghp_0123456789abcdefABCDEF0123456789abcd"),
         "{args}"
     );
     // The output keeps the live stream's rule; the credential ruleset is for args and metadata.

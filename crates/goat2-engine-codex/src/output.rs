@@ -157,12 +157,23 @@ pub fn redact_credentials(value: &mut serde_json::Value) {
         }
         Value::Array(items) => items.iter_mut().for_each(redact_credentials),
         Value::Object(map) => {
-            for (key, v) in map.iter_mut() {
-                if goat2_secret_redaction::is_secret_name(key) && !v.is_null() {
-                    *v = Value::from(goat2_secret_redaction::replacement());
+            for (key, mut v) in std::mem::take(map) {
+                if goat2_secret_redaction::is_secret_name(&key) && !v.is_null() {
+                    v = Value::from(goat2_secret_redaction::replacement());
                 } else {
-                    redact_credentials(v);
+                    redact_credentials(&mut v);
                 }
+                // A key can be a credential too (pen-cc-02): it passes the text rules, and two
+                // keys redacted alike stay apart (the later one is numbered), so no value is lost.
+                let mut key = goat2_secret_redaction::redact_text(&key);
+                if map.contains_key(&key) {
+                    let mut n = 2;
+                    while map.contains_key(&format!("{key} {n}")) {
+                        n += 1;
+                    }
+                    key = format!("{key} {n}");
+                }
+                map.insert(key, v);
             }
         }
         _ => {}

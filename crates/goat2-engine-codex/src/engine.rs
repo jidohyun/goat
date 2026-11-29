@@ -1063,8 +1063,16 @@ impl EngineSession for CodexSession {
                 .and_then(Value::as_i64)
                 .unwrap_or_else(now_ms),
         };
-        let item = items::read_item(&native, raw, &ctx, Some(self.cwd.as_str()))
+        let mut item = items::read_item(&native, raw, &ctx, Some(self.cwd.as_str()))
             .ok_or_else(|| EngineError::Unsupported("Codex item cannot be projected".into()))?;
+        // The metadata as the logged item has it (pen-cc-03 round 2), scrubbed on its own first:
+        // a replacement can make it longer than the contract's bound, and it is then dropped
+        // instead of failing the whole read (pen-cc-02).
+        let mut meta = match &mut item.body {
+            goat2_contracts::TurnItemBody::DynamicTool { output_meta, .. } => output_meta.take(),
+            _ => None,
+        };
+        crate::output::scrub_output_meta(&mut meta, &self.output_redaction);
         // The live stream's rule (crate::output) for the full record: no GOAT MCP token, no
         // private home, anywhere in the item.
         let mut json = serde_json::to_value(&item).map_err(|e| {
@@ -1082,8 +1090,7 @@ impl EngineSession for CodexSession {
         } = &mut item.body
         {
             crate::output::redact_credentials(input);
-            // The metadata as the logged item has it (pen-cc-03 round 2).
-            crate::output::scrub_output_meta(output_meta, &self.output_redaction);
+            *output_meta = meta;
         }
         Ok(item)
     }
