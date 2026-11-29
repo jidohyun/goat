@@ -136,3 +136,99 @@ async fn thirty_remotes_waking_together_dial_jittered_and_never_more_than_four_a
         "spread, not one instant"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn waiters_that_give_up_leave_the_queue() {
+    let gate = DialGate::new(1, DIAL_HOLD);
+    let _held = gate.admit(DialRank::Direct).await;
+    for _ in 0..100 {
+        assert!(
+            tokio::time::timeout(MS(1), gate.admit(DialRank::Relayed))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(gate.queued(), 0, "no stale entries");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slot_handed_to_a_waiter_that_then_gives_up_passes_on_once() {
+    let gate = DialGate::new(1, DIAL_HOLD);
+    let first = gate.admit(DialRank::Direct).await;
+    let quitter = {
+        let gate = gate.clone();
+        tokio::spawn(async move { gate.admit(DialRank::Direct).await })
+    };
+    tokio::task::yield_now().await;
+    let next = {
+        let gate = gate.clone();
+        tokio::spawn(async move { gate.admit(DialRank::Direct).await })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(gate.queued(), 2);
+    drop(first); // the slot goes into the quitter's channel
+    quitter.abort(); // which gives up before receiving it: dropping it frees the slot to the next waiter
+    let _ = quitter.await;
+    let held = tokio::time::timeout(MS(1), next)
+        .await
+        .expect("passed on at once")
+        .unwrap();
+    assert_eq!(gate.in_flight(), 1);
+    // the quitter's slot and the held one each have a hold timer: nothing is freed twice when they fire
+    tokio::time::advance(DIAL_HOLD * 2).await;
+    tokio::task::yield_now().await;
+    assert_eq!(gate.in_flight(), 0);
+    drop(held);
+    assert_eq!(gate.in_flight(), 0);
+    let _a = gate.admit(DialRank::Direct).await;
+    assert!(
+        tokio::time::timeout(MS(1), gate.admit(DialRank::Direct))
+            .await
+            .is_err(),
+        "still one slot"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_rank_is_first_come_first_served_and_a_freed_slot_needs_no_clock() {
+    let gate = DialGate::new(1, Duration::from_secs(3600));
+    let first = gate.admit(DialRank::Relayed).await;
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let mut tasks = Vec::new();
+    for name in ["a", "b", "c"] {
+        let (gate, order) = (gate.clone(), order.clone());
+        tasks.push(tokio::spawn(async move {
+            let slot = gate.admit(DialRank::Relayed).await;
+            order.lock().unwrap().push(name);
+            drop(slot);
+        }));
+        tokio::task::yield_now().await;
+    }
+    let start = tokio::time::Instant::now();
+    drop(first);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    assert_eq!(*order.lock().unwrap(), vec!["a", "b", "c"]);
+    assert_eq!(
+        start.elapsed(),
+        Duration::ZERO,
+        "handed on without waiting for any timer"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slot_freed_by_its_hold_timer_is_not_freed_again_when_dropped() {
+    let gate = DialGate::new(1, DIAL_HOLD);
+    let stuck = gate.admit(DialRank::Direct).await;
+    let next = gate.admit(DialRank::Direct).await; // after 5 s
+    assert_eq!(gate.in_flight(), 1);
+    drop(stuck);
+    assert_eq!(
+        gate.in_flight(),
+        1,
+        "the late drop of the expired slot frees nothing"
+    );
+    drop(next);
+    assert_eq!(gate.in_flight(), 0);
+}

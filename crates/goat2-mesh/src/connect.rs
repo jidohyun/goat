@@ -58,7 +58,9 @@ pub struct DialGate {
 
 struct GateState {
     available: usize,
-    waiters: VecDeque<(DialRank, oneshot::Sender<DialSlot>)>,
+    /// (rank, waiter id, where to hand the slot); a waiter that gives up removes its own entry.
+    waiters: VecDeque<(DialRank, u64, oneshot::Sender<DialSlot>)>,
+    next_waiter: u64,
     in_flight: usize,
     max_in_flight: usize,
 }
@@ -75,6 +77,7 @@ impl DialGate {
             state: Arc::new(Mutex::new(GateState {
                 available: slots,
                 waiters: VecDeque::new(),
+                next_waiter: 0,
                 in_flight: 0,
                 max_in_flight: 0,
             })),
@@ -82,10 +85,10 @@ impl DialGate {
         }
     }
 
-    /// Waits for a slot. Dropping this future while it waits gives up its place; a slot granted to a dropped
-    /// waiter passes on to the next one (establishmentGate.ts:51-59).
+    /// Waits for a slot. Dropping this future while it waits takes its entry out of the queue; a slot already
+    /// handed to it is dropped with it and passes on to the next waiter (establishmentGate.ts:51-59).
     pub async fn admit(&self, rank: DialRank) -> DialSlot {
-        let rx = {
+        let (id, rx) = {
             let mut s = self.state.lock().expect("dial gate");
             if s.available > 0 {
                 s.available -= 1;
@@ -93,15 +96,25 @@ impl DialGate {
                 return self.grant();
             }
             let (tx, rx) = oneshot::channel();
+            let id = s.next_waiter;
+            s.next_waiter += 1;
             let at = s
                 .waiters
                 .iter()
-                .position(|(r, _)| *r > rank)
+                .position(|(r, _, _)| *r > rank)
                 .unwrap_or(s.waiters.len());
-            s.waiters.insert(at, (rank, tx));
-            rx
+            s.waiters.insert(at, (rank, id, tx));
+            (id, rx)
         };
-        rx.await.expect("the gate outlives its waiters")
+        let queued = Queued { gate: self, id };
+        let slot = rx.await.expect("the gate outlives its waiters");
+        std::mem::forget(queued); // handed a slot: its entry is already out of the queue
+        slot
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.state.lock().expect("dial gate").waiters.len()
     }
 
     /// The most slots ever held at once (for /debug/mesh: "at most 4 dials in flight").
@@ -145,18 +158,36 @@ impl DialGate {
                         s.available += 1;
                         return;
                     }
-                    Some((_, tx)) => tx,
+                    Some((_, _, tx)) => tx,
                 }
             };
             match next.send(self.grant()) {
                 Ok(()) => return,
-                // That waiter gave up: take the slot back here (its drop and timer then do nothing) and try
-                // the next one.
+                // That waiter gave up between leaving the queue and receiving. Whoever sets the slot's freed
+                // flag first owns freeing it: here, take it back and try the next waiter; if its hold timer won,
+                // the timer already freed it (and handed it on), so stop (review of f530716a102, P1).
                 Err(slot) => {
-                    slot.freed.store(true, Ordering::Release);
+                    if slot.freed.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
                     self.state.lock().expect("dial gate").in_flight -= 1;
                 }
             }
+        }
+    }
+}
+
+/// A waiter's place while it waits; dropped (the caller gave up) it leaves the queue.
+struct Queued<'a> {
+    gate: &'a DialGate,
+    id: u64,
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        let mut s = self.gate.state.lock().expect("dial gate");
+        if let Some(at) = s.waiters.iter().position(|(_, id, _)| *id == self.id) {
+            s.waiters.remove(at);
         }
     }
 }
