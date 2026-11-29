@@ -166,12 +166,15 @@ fn tool_call(
     }
 }
 
-/// The keys that name the GOAT tool a goat_call to GOAT's own server ran (v1
-/// packages/contracts/src/agentSurface/callArguments.ts:11-13,58-99: `path`, `name`, `tool`, or
-/// `resource` with `verb`), each kept only as a one-line string of at most [SUMMARY_MAX_CHARS]
-/// characters. The client folds them as v1's goatCallTarget does to label the row and find an
-/// html-render page; the call's `args` are never kept (the expanded view reads them back from
-/// Codex through read_item).
+/// The GOAT tool a goat_call to GOAT's own server ran, as `path`: v1's fold of the call's
+/// spellings (packages/contracts/src/agentSurface/callArguments.ts:11-13,58-99: `path`, `name`,
+/// `tool`, or `resource` with `verb`). Every spelling present must name the same string target and
+/// the argument spellings (`args`, `arguments`, `input`) must agree, else the server refused the call
+/// and nothing is kept; v1 also counts two spellings that resolve to the same surface entry as
+/// agreeing, which needs the surface registry, so here they must be equal as written. Kept only as
+/// a one-line string of at most [SUMMARY_MAX_CHARS] characters; the client resolves it as v1's
+/// goatCallTarget does to label the row and find an html-render page. The call's args are never
+/// kept (the expanded view reads them back from Codex through read_item).
 fn goat_call_target(server: &str, tool: &str, arguments: &Value) -> Value {
     if server != crate::protocol::client::GOAT_MCP_SERVER || tool != "goat_call" {
         return Value::Null;
@@ -179,19 +182,30 @@ fn goat_call_target(server: &str, tool: &str, arguments: &Value) -> Value {
     let Some(arguments) = arguments.as_object() else {
         return Value::Null;
     };
-    let target: serde_json::Map<String, Value> = ["path", "name", "tool", "resource", "verb"]
+    let mut spellings: Vec<&Value> = ["path", "name", "tool"]
         .into_iter()
-        .filter_map(|key| {
-            let value = arguments.get(key)?.as_str()?;
-            (value.chars().count() <= SUMMARY_MAX_CHARS && !value.contains(['\n', '\r']))
-                .then(|| (key.to_owned(), Value::from(value)))
-        })
+        .filter_map(|key| arguments.get(key))
         .collect();
-    if target.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(target)
+    let joined = match (arguments.get("resource"), arguments.get("verb")) {
+        (Some(Value::String(resource)), Some(Value::String(verb))) => {
+            Some(Value::from(format!("{resource}.{verb}")))
+        }
+        _ => None,
+    };
+    spellings.extend(joined.as_ref());
+    let args: Vec<&Value> = ["args", "arguments", "input"]
+        .into_iter()
+        .filter_map(|key| arguments.get(key))
+        .collect();
+    let Some(Value::String(path)) = spellings.first().copied() else {
+        return Value::Null;
+    };
+    let agree = spellings.iter().all(|s| s.as_str() == Some(path.as_str()))
+        && args.windows(2).all(|pair| pair[0] == pair[1]);
+    if !agree || path.chars().count() > SUMMARY_MAX_CHARS || path.contains(['\n', '\r']) {
+        return Value::Null;
     }
+    json!({ "path": path })
 }
 
 /// The compact metadata of the output v1 stored for a finished MCP or dynamic tool call

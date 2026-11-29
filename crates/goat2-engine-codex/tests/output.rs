@@ -156,3 +156,24 @@ fn a_reread_value_hides_the_token_and_home_everywhere() {
     assert!(text.contains(REDACTED_CREDENTIAL), "{text}");
     assert_eq!(value["nested"][1], 3);
 }
+
+/// A credential-named key's whole value is replaced, an object or a list included, also below
+/// other keys (pen-cc-03 review of 11fdd7c: {"password": {"value": ...}} kept the password).
+#[test]
+fn a_credential_named_value_is_replaced_whole_at_any_depth() {
+    let marker = goat2_secret_redaction::replacement();
+    let mut value = serde_json::json!({
+        "password": {"value": "hunter2-hunter2"},
+        "nested": [{"token": ["abc", "def"]}, {"title": "kept"}],
+        "apiKey": null
+    });
+    goat2_engine_codex::output::redact_credentials(&mut value);
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "password": marker,
+            "nested": [{"token": marker}, {"title": "kept"}],
+            "apiKey": null
+        })
+    );
+}

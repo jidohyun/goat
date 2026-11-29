@@ -1365,7 +1365,12 @@ impl Actor {
     /// Every event reaching the host has the instance's private home replaced (never shown or
     /// logged): reasons and Codex's text, request summaries and the waiting and completed
     /// items with their commands, file paths and prompts.
-    fn emit(&self, event: EngineEvent) {
+    fn emit(&self, mut event: EngineEvent) {
+        if let EngineEvent::ItemStarted { item, .. } | EngineEvent::ItemCompleted { item, .. } =
+            &mut event
+        {
+            crate::output::scrub_tool_call(item, &self.output_redaction);
+        }
         // TurnStarted comes before anything of the turn GOAT started (engine API promise).
         if let Some(turn) = turn_scoped(&event)
             && self.owned.as_ref().is_some_and(|o| o.turn_id == turn)

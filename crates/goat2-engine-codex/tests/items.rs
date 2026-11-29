@@ -265,41 +265,40 @@ fn goat_call_keeps_its_target_and_the_page_it_rendered() {
 }
 
 #[test]
-fn only_a_goat_call_to_goat_keeps_target_keys_and_only_short_one_line_ones() {
+fn only_a_goat_call_to_goat_keeps_its_target_and_only_a_valid_one() {
     let input = |server: &str, tool: &str, arguments: Value| {
         project(json!({"type": "mcpToolCall", "id": "m", "server": server, "tool": tool, "status": "completed", "arguments": arguments}))["input"].clone()
     };
-    // v1 goatCallTarget's spellings are kept as written for the client to fold.
-    assert_eq!(
-        input(
-            "goat",
-            "goat_call",
-            json!({"name": "thread.send", "arguments": {"message": "hi"}})
-        ),
-        json!({"name": "thread.send"})
-    );
-    assert_eq!(
-        input(
-            "goat",
-            "goat_call",
-            json!({"resource": "thread", "verb": "send", "input": {}})
-        ),
-        json!({"resource": "thread", "verb": "send"})
-    );
-    // Not a short one-line string: not kept.
-    assert_eq!(
-        input(
-            "goat",
-            "goat_call",
-            json!({"path": "a\nb", "tool": "x".repeat(201)})
-        ),
-        Value::Null
-    );
-    assert_eq!(input("goat", "goat_call", json!({"path": 7})), Value::Null);
-    assert_eq!(
-        input("goat", "goat_call", json!("html.render")),
-        Value::Null
-    );
+    // v1 surfaceArguments' spellings fold into one path.
+    for arguments in [
+        json!({"name": "thread.send", "arguments": {"message": "hi"}}),
+        json!({"resource": "thread", "verb": "send", "input": {}}),
+        json!({"path": "thread.send", "tool": "thread.send", "args": {"a": 1}, "input": {"a": 1}}),
+    ] {
+        assert_eq!(
+            input("goat", "goat_call", arguments.clone()),
+            json!({"path": "thread.send"}),
+            "{arguments}"
+        );
+    }
+    // Spellings that disagree, a non-string one among them, or arguments that disagree: the
+    // server refused the call (v1 conflict), so no target (pen-cc-03 review of 11fdd7c).
+    for arguments in [
+        json!({"path": "html.render", "name": 7}),
+        json!({"path": "html.render", "tool": "thread.send"}),
+        json!({"path": "html.render", "args": {"a": 1}, "arguments": {"a": 2}}),
+        // Not a short one-line string.
+        json!({"path": "a\nb"}),
+        json!({"tool": "x".repeat(201)}),
+        json!({"path": 7}),
+        json!("html.render"),
+    ] {
+        assert_eq!(
+            input("goat", "goat_call", arguments.clone()),
+            Value::Null,
+            "{arguments}"
+        );
+    }
     // Another tool of GOAT's server, or goat_call on another server: no input.
     assert_eq!(
         input("goat", "goat_describe", json!({"path": "html.render"})),
