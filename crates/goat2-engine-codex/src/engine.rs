@@ -1071,9 +1071,16 @@ impl EngineSession for CodexSession {
             EngineError::Transport(self.redact.diagnostic(&format!("invalid Codex item: {e}")))
         })?;
         self.output_redaction.value_in_place(&mut json);
-        serde_json::from_value(json).map_err(|e| {
+        let mut item: TurnItem = serde_json::from_value(json).map_err(|e| {
             EngineError::Transport(self.redact.diagnostic(&format!("invalid Codex item: {e}")))
-        })
+        })?;
+        // A tool call's arguments also pass the credential ruleset (lane E): the log keeps only a
+        // goat_call's target, so this expanded view is the one place they show. The output keeps
+        // the live stream's rule, so an expanded output reads as it did live.
+        if let goat2_contracts::TurnItemBody::DynamicTool { input, .. } = &mut item.body {
+            crate::output::redact_credentials(input);
+        }
+        Ok(item)
     }
 
     /// Codex reports its turn's start (turn/start answer or turn/started) before the agent's

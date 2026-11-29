@@ -142,6 +142,37 @@ impl OutputRedaction {
     }
 }
 
+/// The shared credential ruleset (goat2-secret-redaction, packages/secret-redaction/rules.json)
+/// over a tool call's arguments re-read from Codex: every string through its text rules, and the
+/// value of every key that names a credential (`apiKey`, `password`, `Authorization`, ...)
+/// replaced whole.
+pub fn redact_credentials(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            let redacted = goat2_secret_redaction::redact_text(s);
+            if redacted != *s {
+                *s = redacted;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_credentials),
+        Value::Object(map) => {
+            for (key, v) in map.iter_mut() {
+                if goat2_secret_redaction::is_secret_name(key)
+                    && !v.is_null()
+                    && !v.is_object()
+                    && !v.is_array()
+                {
+                    *v = Value::from(goat2_secret_redaction::replacement());
+                } else {
+                    redact_credentials(v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// One command's live output.
 #[derive(Debug, Default)]
 pub struct CommandOutput {

@@ -4,7 +4,7 @@ use crate::contract::{
     NativeRefStrength, PlanId, ThreadId, TurnItem, TurnItemBody, TurnItemStatus,
 };
 use crate::protocol::server::ThreadItem;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub struct ItemContext<'a> {
     pub thread_id: &'a ThreadId,
@@ -142,16 +142,63 @@ fn command_actions(actions: &[Value]) -> Vec<CommandAction> {
 // v1: apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts:318-348, except the input:
 // GOAT 2 keeps a tool call as name, summary and engine locator only (docs/lanes/PART1.md fixed
 // decisions; goat2-contracts ItemCompleted). Arguments and prompts stay in Codex's own record,
-// reachable through the locator, and are never stored.
+// reachable through the locator, and are never stored; the one exception is the target a
+// goat_call names ([goat_call_target]). Of the output only its compact metadata stays
+// (`output_meta`, v1 compactDynamicToolOutput), so html-render and McpApp rows survive.
 fn dynamic(name: String, summary: Option<String>, completed: bool) -> TurnItemBody {
+    tool_call(name, Value::Null, summary, None, completed)
+}
+
+fn tool_call(
+    name: String,
+    input: Value,
+    summary: Option<String>,
+    output_meta: Option<Box<goat2_contracts::CompactToolOutput>>,
+    completed: bool,
+) -> TurnItemBody {
     TurnItemBody::DynamicTool {
         tool_name: Some(name),
-        input: Value::Null,
+        input,
         output: None,
         output_omitted: completed.then_some(true),
         tool_summary: summary,
-        output_meta: None,
+        output_meta,
     }
+}
+
+/// The keys that name the GOAT tool a goat_call to GOAT's own server ran (v1
+/// packages/contracts/src/agentSurface/callArguments.ts:11-13,58-99: `path`, `name`, `tool`, or
+/// `resource` with `verb`), each kept only as a one-line string of at most [SUMMARY_MAX_CHARS]
+/// characters. The client folds them as v1's goatCallTarget does to label the row and find an
+/// html-render page; the call's `args` are never kept (the expanded view reads them back from
+/// Codex through read_item).
+fn goat_call_target(server: &str, tool: &str, arguments: &Value) -> Value {
+    if server != crate::protocol::client::GOAT_MCP_SERVER || tool != "goat_call" {
+        return Value::Null;
+    }
+    let Some(arguments) = arguments.as_object() else {
+        return Value::Null;
+    };
+    let target: serde_json::Map<String, Value> = ["path", "name", "tool", "resource", "verb"]
+        .into_iter()
+        .filter_map(|key| {
+            let value = arguments.get(key)?.as_str()?;
+            (value.chars().count() <= SUMMARY_MAX_CHARS && !value.contains(['\n', '\r']))
+                .then(|| (key.to_owned(), Value::from(value)))
+        })
+        .collect();
+    if target.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(target)
+    }
+}
+
+/// The compact metadata of the output v1 stored for a finished MCP or dynamic tool call
+/// (Adapters/CodexToolOutput.ts, [crate::detail::tool_output]).
+fn output_meta(stored: Value) -> Option<Box<goat2_contracts::CompactToolOutput>> {
+    let output = crate::detail::tool_output(&stored)?;
+    goat2_contracts::tool_output::compact_tool_output(Some(&output))
 }
 
 // v1: apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts:4301-4844
@@ -345,20 +392,39 @@ fn project(item: &ThreadItem, ctx: &ItemContext<'_>, completed: bool) -> Option<
         ThreadItem::McpToolCall {
             server,
             tool,
-            arguments: _,
+            arguments,
             status: s,
+            error,
+            result,
             ..
         } => {
             if completed {
                 status = item_status(s.as_deref());
             }
-            dynamic(format!("{server}.{tool}"), None, completed)
+            let meta = if completed {
+                output_meta(json!({
+                    "type": "mcpToolCall",
+                    "result": result,
+                    "error": error.as_ref().map(|e| json!({"message": e.message})),
+                }))
+            } else {
+                None
+            };
+            tool_call(
+                format!("{server}.{tool}"),
+                goat_call_target(server, tool, arguments),
+                None,
+                meta,
+                completed,
+            )
         }
         ThreadItem::DynamicToolCall {
             tool,
             namespace,
             arguments: _,
             status: s,
+            success,
+            content_items,
             ..
         } => {
             if completed {
@@ -369,7 +435,16 @@ fn project(item: &ThreadItem, ctx: &ItemContext<'_>, completed: bool) -> Option<
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map_or_else(|| tool.clone(), |ns| format!("{ns}.{tool}"));
-            dynamic(name, None, completed)
+            let meta = if completed {
+                output_meta(json!({
+                    "type": "dynamicToolCall",
+                    "contentItems": content_items,
+                    "success": success,
+                }))
+            } else {
+                None
+            };
+            tool_call(name, Value::Null, None, meta, completed)
         }
         ThreadItem::ImageView { path, .. } if completed => {
             // The viewed path is the call's one-line summary.

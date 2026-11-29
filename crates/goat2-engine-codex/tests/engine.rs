@@ -234,6 +234,9 @@ async fn read_item_fetches_full_details_from_the_requested_turn() {
             {"path": "two.rs", "kind": {"type": "add"}, "diff": "two\n"}]}),
         json!({"type": "dynamicToolCall", "id": "tool", "tool": "example", "status": "completed", "arguments": {"query": "full"}, "contentItems": [{"type": "inputText", "text": "full output\nsecond line"}]}),
         json!({"type": "mcpToolCall", "id": "mcp", "server": "server", "tool": "call", "status": "completed", "arguments": {}, "result": {"content": [{"type": "text", "text": "result"}]}}),
+        json!({"type": "mcpToolCall", "id": "call", "server": "goat", "tool": "goat_call", "status": "completed",
+            "arguments": {"path": "html.render", "args": {"apiKey": "sk-live-0123456789abcdef", "note": "Authorization: Bearer abcdefghijklmnop0123456789", "title": "Report"}},
+            "result": {"content": [{"type": "text", "text": "password=hunter2-hunter2"}]}}),
     ];
     // One thread/items/read per item (never the whole history), answered from the asked turn only.
     let mut id = 3;
@@ -289,6 +292,29 @@ async fn read_item_fetches_full_details_from_the_requested_turn() {
         .unwrap();
     assert!(
         matches!(item.body, TurnItemBody::DynamicTool { output: Some(output), output_omitted: None, .. } if output == json!([{"type": "text", "text": "result"}]))
+    );
+    // A goat_call's full args come back for the expanded view, through the credential ruleset;
+    // its output keeps the live stream's rule (lane E).
+    let item = h
+        .session
+        .read_item(&locator("wanted-turn", "call"))
+        .await
+        .unwrap();
+    let TurnItemBody::DynamicTool { input, output, .. } = item.body else {
+        panic!("not a tool call");
+    };
+    let replacement = goat2_secret_redaction::replacement();
+    assert_eq!(input["path"], "html.render");
+    assert_eq!(input["args"]["apiKey"], replacement);
+    assert_eq!(input["args"]["title"], "Report");
+    let args = input.to_string();
+    assert!(
+        !args.contains("sk-live-0123456789abcdef") && !args.contains("abcdefghijklmnop0123456789"),
+        "{args}"
+    );
+    assert_eq!(
+        output,
+        Some(json!([{"type": "text", "text": "password=hunter2-hunter2"}]))
     );
     assert!(
         h.session
