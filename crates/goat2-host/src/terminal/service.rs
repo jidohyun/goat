@@ -923,9 +923,22 @@ impl TerminalService {
             // herdr-core has no conditional kill: a relabel between this check and the kill (same
             // terminal, ids are never reused) is still killed. Narrow, and only the person relabelling
             // a GOAT terminal at that instant can hit it.
-            client
+            match client
                 .call("terminal.kill", json!({"terminal": info.address}))
-                .await?;
+                .await
+            {
+                Ok(_) => {}
+                // Removed since the lookup (a concurrent close, or a resend arriving mid-close):
+                // nothing is left to end or remove.
+                Err(HcError::Rpc { kind, .. }) if kind == "not_found" => {
+                    self.registry
+                        .lock()
+                        .expect("registry")
+                        .forget(&info.address);
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         match client
             .call("terminal.rm", json!({"terminal": info.address}))

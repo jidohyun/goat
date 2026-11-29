@@ -143,6 +143,36 @@ async fn opens_streams_writes_resizes_and_closes_a_thread_terminal() {
     assert!(kill.is_some() && rm > kill, "kill, then rm: {log:?}");
 }
 
+/// Two closes of one live terminal (another view, or a resend arriving mid-close): the second saw it
+/// live, but the first killed and removed it before the second's kill. Both succeed; one kill, one rm.
+#[tokio::test]
+async fn two_concurrent_closes_of_a_live_terminal_both_succeed() {
+    let core = FakeCore::start(vec![]).await;
+    let terminals = TerminalService::new(config(&core));
+    let a = terminals
+        .open("thr_1", "/work", vec![], 80, 24)
+        .await
+        .unwrap()
+        .address;
+
+    let (held, release) = core.hold_next_get();
+    let (second, first) = tokio::join!(terminals.close(&a), async {
+        // The second close's lookup is held after it found the terminal live.
+        held.await.unwrap();
+        let first = terminals.close(&a).await;
+        release.send(()).unwrap();
+        first
+    });
+    first.unwrap();
+    second.unwrap();
+
+    assert!(terminals.list("thr_1").await.unwrap().is_empty());
+    let log = core.log();
+    for line in [format!("kill {a}"), format!("rm {a}")] {
+        assert_eq!(log.iter().filter(|l| **l == line).count(), 1, "{log:?}");
+    }
+}
+
 /// Only a person's close clears: a terminal that ended on its own stays listed and readable until then.
 #[tokio::test]
 async fn a_terminal_that_ended_on_its_own_stays_readable_until_a_person_closes_it() {
