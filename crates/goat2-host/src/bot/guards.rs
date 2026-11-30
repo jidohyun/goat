@@ -122,8 +122,17 @@ pub(crate) enum Seen {
 
 /// Hook (every appended batch, inside Host::publish): pass the run items on to the observer
 /// task. Takes no lock here, since a receipt is written while the guards lock is held and that
-/// append publishes again.
+/// append publishes again. Only a bot's own session thread is looked at (a cheap memory check
+/// first), so other threads' items are never copied; the channel is unbounded and carries only
+/// those threads' items.
 pub(crate) fn observed(host: &Host, thread: &ThreadId, lines: &[goat2_contracts::LogLine]) {
+    if !lines
+        .iter()
+        .any(|l| matches!(l.event, LogEvent::ItemCompleted(_)))
+        || !super::registry::is_bot_thread(host, thread)
+    {
+        return;
+    }
     let mut seen = Vec::new();
     for line in lines {
         let LogEvent::ItemCompleted(done) = &line.event else {
@@ -148,9 +157,22 @@ pub(crate) fn observed(host: &Host, thread: &ThreadId, lines: &[goat2_contracts:
     if seen.is_empty() {
         return;
     }
-    if let Some(tx) = host.inner.bot.seen.lock().expect("seen").as_ref() {
-        let _ = tx.send(seen);
+    if let Some(tx) = host.inner.bot.seen.lock().expect("seen").as_ref()
+        && tx.send(seen).is_ok()
+    {
+        host.inner
+            .bot
+            .seen_batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Batches [observed] passed on (tests: other threads' appends pass nothing).
+pub fn seen_batches(host: &Host) -> u64 {
+    host.inner
+        .bot
+        .seen_batches
+        .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Host start: the one task that turns a session's first message into its receipt, in log order.

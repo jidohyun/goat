@@ -1343,6 +1343,62 @@ async fn an_ack_sent_by_tool_is_not_repeated_by_the_first_message() {
     assert_eq!(sent[1].kind, NotifyKind::Result);
 }
 
+/// Lane E: the publish hook passes on only a bot session thread's items; a burst of completed
+/// items on a worker thread copies and sends nothing.
+#[tokio::test]
+async fn only_bot_session_items_reach_the_first_message_observer() {
+    use goat2_host::bot::guards::seen_batches;
+    let t = setup_quiet().await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "ob-1", "start one").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    let worker = start_worker(&t, &me, "Work").await;
+    eventually("worker running", || running(&t, &worker)).await;
+    let before = seen_batches(&t.host);
+    for i in 0..20 {
+        let turn_id = t.fake.active_turn(&worker).unwrap();
+        let mut item = assistant_item(&worker, &ItemId::new(format!("w-{i}")), &turn_id, "");
+        item.body = TurnItemBody::CommandExecution {
+            input: format!("step {i}"),
+            command_actions: None,
+            output: None,
+            output_omitted: None,
+            output_indicates_failure: None,
+            exit_code: Some(0),
+        };
+        t.fake.emit(
+            &worker,
+            EngineEvent::ItemCompleted {
+                turn_id,
+                item: Box::new(item),
+                locator: None,
+            },
+        );
+    }
+    eventually("worker items stored", || {
+        t.host
+            .store()
+            .read_after(&worker, 0)
+            .unwrap()
+            .iter()
+            .filter(|l| matches!(l.event, LogEvent::ItemCompleted(_)))
+            .count()
+            >= 20
+    })
+    .await;
+    assert_eq!(
+        seen_batches(&t.host),
+        before,
+        "nothing from a worker thread"
+    );
+    t.fake.emit(&id, command_item(&t, &id, "ls"));
+    eventually("the bot's item is passed on", || {
+        seen_batches(&t.host) > before
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_failed_run_without_an_answer_says_so_and_a_stopped_one_says_nothing() {
     // Guard timers far beyond the test, so no 20 s / 55 s line can come first on a loaded machine:

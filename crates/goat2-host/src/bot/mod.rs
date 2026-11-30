@@ -40,6 +40,8 @@ pub struct BotState {
     pub(crate) inbox_gen: tokio::sync::watch::Sender<u64>,
     /// Run items for the session-first receipt task ([guards::start]); None until host start.
     pub(crate) seen: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<guards::Seen>>>>,
+    /// Batches sent on `seen` ([guards::seen_batches]).
+    pub(crate) seen_batches: std::sync::atomic::AtomicU64,
 }
 
 impl Default for BotState {
@@ -53,6 +55,7 @@ impl Default for BotState {
             alerts_seq: tokio::sync::watch::channel(0).0,
             inbox_gen: tokio::sync::watch::channel(0).0,
             seen: Mutex::default(),
+            seen_batches: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
