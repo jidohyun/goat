@@ -42,8 +42,9 @@ impl LogHeader {
 #[serde(rename_all = "camelCase")]
 pub struct LogLine {
     /// Line format version: [LOG_FORMAT_VERSION], or
-    /// [crate::limits::PROVIDER_SWITCHED_LINE_VERSION] on a `provider.switched` line
-    /// ([LogEvent::line_version]; [LogLine::new] sets it).
+    /// [crate::limits::PROVIDER_SWITCHED_LINE_VERSION] on a `provider.switched` line and on a
+    /// `checkpoint` whose fold holds a pending handoff ([LogEvent::line_version]; [LogLine::new]
+    /// sets it).
     pub v: u32,
     /// Per-thread sequence, starting at 1, at most [crate::limits::MAX_SAFE_WIRE_INTEGER].
     #[serde(with = "crate::serde_util::safe_u64")]

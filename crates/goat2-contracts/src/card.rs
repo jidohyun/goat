@@ -663,7 +663,9 @@ pub struct ThreadCard {
     pub open_resends: Option<u32>,
 }
 
-/// `threads/<threadId>/card.json`: `{"v":1,"card":ThreadCard,"fold":Fold}`, replaced atomically.
+/// `threads/<threadId>/card.json`: `{"v":1,"card":ThreadCard,"fold":Fold}`, replaced atomically. `v` is
+/// [crate::limits::CARD_FILE_PENDING_HANDOFF_VERSION] (2) while the fold holds a pending handoff
+/// ([CardFile::version_for]; C5-24); the card index row stores the same document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CardFile {

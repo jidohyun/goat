@@ -4133,7 +4133,7 @@
           "type": "integer"
         },
         "v": {
-          "description": "Line format version: [LOG_FORMAT_VERSION], or\n[crate::limits::PROVIDER_SWITCHED_LINE_VERSION] on a `provider.switched` line\n([LogEvent::line_version]; [LogLine::new] sets it).",
+          "description": "Line format version: [LOG_FORMAT_VERSION], or\n[crate::limits::PROVIDER_SWITCHED_LINE_VERSION] on a `provider.switched` line and on a\n`checkpoint` whose fold holds a pending handoff ([LogEvent::line_version]; [LogLine::new]\nsets it).",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,
