@@ -226,6 +226,7 @@ async fn a_machine_that_never_syncs_holds_the_first_caught_up_two_seconds_at_mos
     let waited = started.elapsed();
     assert_eq!(short(&frames), ["+local/t@1", "cards_caught_up"]);
     assert!(waited >= FIRST_REMOTE_CAUGHT_UP_WAIT, "{waited:?}");
+    assert!(waited < FIRST_REMOTE_CAUGHT_UP_WAIT + Duration::from_millis(1500), "{waited:?}");
     assert_eq!(frames[1]["cursor"]["remotes"][0]["cardSeq"], 0, "counted with what the host holds of it");
 
     let mut down = hub.attach(machine("down")).unwrap();
@@ -333,4 +334,50 @@ async fn a_remote_only_lag_sends_no_local_card_again() {
     let frames = until_caught_up(&mut ws).await;
     assert_eq!(short(&frames), [format!("+a/x@{}", n + 1), "cards_caught_up".to_owned()]);
     assert_eq!(frames[1]["cursor"]["cardSeq"], first["cursor"]["cardSeq"], "the local cursor is unchanged");
+}
+
+/// Review of 25fac5f8ee1, P1: live changes delivered after the caught_up, then a lag on the remote source alone: the
+/// catch-up starts from what was already sent of the machine, so nothing is sent twice, the machine's seq never
+/// goes back, and there is no reset.
+#[tokio::test]
+async fn a_remote_lag_after_live_changes_resends_nothing_and_never_goes_back() {
+    let (_dir, host, url) = setup().await;
+    let hub = hub(&host);
+    let mut a = hub.attach(machine("a")).unwrap();
+    sync(&mut a, &[("w", 1)], 1);
+    let mut ws = connect(&url).await;
+    write(&mut ws, json!({"type":"subscribe_cards","subId":"c","includeRemote":true})).await;
+    until_caught_up(&mut ws).await;
+    change(&mut a, "x", 2);
+    change(&mut a, "y", 3);
+    assert_eq!(short(&[read(&mut ws).await, read(&mut ws).await]), ["+a/x@2", "+a/y@3"]);
+    let n = goat2_mesh::remote::REMOTE_EVENTS_CAPACITY as u64 + 50;
+    for i in 0..n {
+        change(&mut a, "z", 4 + i);
+    }
+    let frames = until_caught_up(&mut ws).await;
+    assert_eq!(short(&frames), [format!("+a/z@{}", n + 3), "cards_caught_up".to_owned()]);
+    assert_eq!(frames[1]["cursor"]["remotes"][0]["cardSeq"], n + 3);
+}
+
+/// Review of 25fac5f8ee1, P2 2: a machine that leaves and rejoins (a new generation) before a cursorless
+/// subscription's first caught_up is simply held as the new one: no reset for the old generation follows.
+#[tokio::test]
+async fn a_machine_that_leaves_and_rejoins_before_the_first_caught_up_gets_no_stale_reset() {
+    let (_dir, host, url) = setup().await;
+    let hub = hub(&host);
+    let mut slow = hub.attach(machine("slow")).unwrap();
+    let mut a = hub.attach(machine("a")).unwrap();
+    sync(&mut a, &[("x", 1)], 1);
+    let mut ws = connect(&url).await;
+    write(&mut ws, json!({"type":"subscribe_cards","subId":"c","includeRemote":true})).await;
+    assert_eq!(short(&[read(&mut ws).await, read(&mut ws).await]), ["+local/t@1", "+a/x@1"]);
+    drop(a);
+    let mut a = hub.attach(machine("a")).unwrap();
+    sync(&mut a, &[("y", 1)], 1);
+    assert_eq!(short(&[read(&mut ws).await]), ["+a/y@1"]);
+    sync(&mut slow, &[], 0);
+    assert_eq!(short(&until_caught_up(&mut ws).await), ["cards_caught_up"]);
+    change(&mut a, "y", 2);
+    assert_eq!(short(&[read(&mut ws).await]), ["+a/y@2"], "no reset for the old generation came first");
 }

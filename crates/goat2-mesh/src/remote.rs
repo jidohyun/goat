@@ -283,18 +283,22 @@ impl Feed {
             let e = machines
                 .get_mut(&self.machine.node_id)
                 .expect("a feed's machine stays attached until the feed drops");
+            let omitted_before = e.cards.omitted();
             let (changes, r) = f(&mut e.cards);
             let was_synced = e.synced;
             e.synced |= e.cards.resume_from().is_some();
-            let event =
-                (!changes.is_empty() || e.synced != was_synced).then(|| RemoteEvent::Changes {
-                    machine: self.machine.clone(),
-                    generation: e.cards.generation().clone(),
-                    seq: e.cards.seq(),
-                    changes: changes.into(),
-                    synced: e.synced,
-                    omitted: e.cards.omitted(),
-                });
+            // a change in how many cards are left out alone is news too: remotesTruncated (review of 25fac5f8ee1, P2 3)
+            let news = !changes.is_empty()
+                || e.synced != was_synced
+                || e.cards.omitted() != omitted_before;
+            let event = news.then(|| RemoteEvent::Changes {
+                machine: self.machine.clone(),
+                generation: e.cards.generation().clone(),
+                seq: e.cards.seq(),
+                changes: changes.into(),
+                synced: e.synced,
+                omitted: e.cards.omitted(),
+            });
             (event, r)
         };
         if let Some(event) = event {

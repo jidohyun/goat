@@ -210,3 +210,24 @@ fn truncated_lists_only_machines_with_cards_left_out() {
         }]
     );
 }
+
+/// Review of 25fac5f8ee1, P2 3: a batch that only changes how many cards are left out is still an event.
+#[test]
+fn a_change_in_left_out_cards_alone_is_published() {
+    let hub = RemoteCards::new(NonZeroUsize::new(1).unwrap());
+    let mut a = hub.attach(machine("a")).unwrap();
+    a.apply(|p| {
+        let mut newer = card("x", 1);
+        newer.updated_at = "2026-11-30T00:00:02Z".into();
+        let mut out = p.changed(newer);
+        out.extend(p.changed(card("y", 2)));
+        out.extend(p.caught_up(Epoch::new("remote-1"), 2));
+        (out, ())
+    });
+    assert_eq!(hub.counters()[0].omitted, 1);
+    let mut rx = hub.subscribe();
+    a.apply(|p| (p.removed(ThreadId::new("y"), 3), ()));
+    assert!(
+        matches!(rx.try_recv(), Ok(RemoteEvent::Changes { omitted: 0, ref changes, .. }) if changes.is_empty())
+    );
+}

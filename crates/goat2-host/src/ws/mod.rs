@@ -818,10 +818,16 @@ async fn cards(
             tx.burst_done();
         } else if remote_lag && let Some(r) = remote.as_mut() {
             // Behind on the remote source only (its receiver lagged, or a generation this subscription was never
-            // answered for): answer the remote side from the cursor, then a caught_up with the same local cursor.
-            // The local side is not read again (lane E P2 on 24168a6ca0).
+            // answered for): answer the remote side from what this subscription already sent of each machine (its
+            // delivered marks: nothing was dropped on the socket, so nothing is sent twice and no machine's seq goes
+            // back), then a caught_up with the same local cursor. The local side is not read again (lane E P2 on
+            // 24168a6ca0; review of 25fac5f8ee1, P1).
             r.rx = r.hub.subscribe();
-            r.answer(&full, &sub_id, client.cursor.as_ref());
+            let after = client.cursor.clone().map(|mut cursor| {
+                cursor.remotes = r.delivered();
+                cursor
+            });
+            r.answer(&full, &sub_id, after.as_ref());
             if r.waiting.as_ref().is_none_or(|w| w.is_empty()) {
                 r.caught_up(&full, &sub_id, &mut client);
             }
@@ -977,12 +983,13 @@ impl RemoteSide {
                     }
                 }
                 m.delivered = m.delivered.max(seq);
+                let truncation_changed = m.omitted != omitted;
                 m.omitted = omitted;
                 let newly = synced && !m.synced;
                 m.synced |= synced;
                 if newly {
                     self.ready(&node, tx, sub_id, client);
-                } else if new_to_client {
+                } else if new_to_client || (truncation_changed && self.waiting.is_none()) {
                     self.caught_up_soon();
                 }
             }
@@ -1042,6 +1049,18 @@ impl RemoteSide {
         }
     }
 
+    /// Each machine as this subscription has been sent it, sorted by node id (the cursor of a remote-only catch-up).
+    fn delivered(&self) -> Vec<goat2_contracts::RemoteCardCursor> {
+        self.machines
+            .iter()
+            .map(|(node, m)| goat2_contracts::RemoteCardCursor {
+                node_id: node.clone(),
+                epoch: m.generation.clone(),
+                card_seq: m.delivered,
+            })
+            .collect()
+    }
+
     /// A later caught_up within [LATER_CAUGHT_UP_EVERY] (coalesced).
     fn caught_up_soon(&mut self) {
         self.later
@@ -1070,15 +1089,7 @@ impl RemoteSide {
         let Some(mut cursor) = self.local.clone() else {
             return;
         };
-        cursor.remotes = self
-            .machines
-            .iter()
-            .map(|(node, m)| goat2_contracts::RemoteCardCursor {
-                node_id: node.clone(),
-                epoch: m.generation.clone(),
-                card_seq: m.delivered,
-            })
-            .collect();
+        cursor.remotes = self.delivered();
         send(
             tx,
             HostFrame::CardsCaughtUp {
@@ -1095,8 +1106,13 @@ impl RemoteSide {
         self.waiting = None;
         self.later = None;
         self.may_reset = true;
-        // machines that left before the first caught_up: their reset now, then one more caught_up (lane C (a))
+        // machines that left before the first caught_up: their reset now, then one more caught_up (lane C (a)); one
+        // that has rejoined under a new generation since is held as that one and simply left out (review of
+        // 25fac5f8ee1, P2 2)
         for (machine, epoch) in std::mem::take(&mut self.left_early) {
+            if self.machines.contains_key(&machine.node_id) {
+                continue;
+            }
             send_machine_reset(tx, sub_id, &machine, ResetReason::ThreadMissing, epoch);
             self.caught_up_soon();
         }
