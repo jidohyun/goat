@@ -580,6 +580,20 @@ impl<'de> Deserialize<'de> for FleetMachine {
 #[serde(rename_all = "camelCase")]
 pub struct FleetSnapshot {
     pub machines: Vec<FleetMachine>,
+    /// Alerts only the host knows (R-D; lane C 2026-11-30): today FleetAlertKind identity, a machine whose mesh hello
+    /// was refused. Alerts a client can derive from `machines` (connection, telemetry and the rest, v1
+    /// fleetTelemetry.ts fleetAlerts) stay client-derived and are never sent here, so nothing shows twice; the client
+    /// shows the union keyed by `key`, the host's alert winning a clash. Absent when empty (null is invalid), at
+    /// most 256, sorted by key, keys unique, checked on read and on write. Kept in host memory only: an identity
+    /// alert clears when its binding is forgotten ("forget device" in Machines, R-E) or the node leaves the mesh.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "alerts_write"
+    )]
+    #[ts(optional, as = "Option<Vec<FleetAlert>>")]
+    #[schemars(length(max = 256), extend("uniqueItems" = true))]
+    pub alerts: Vec<FleetAlert>,
 }
 impl<'de> Deserialize<'de> for FleetSnapshot {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -587,13 +601,30 @@ impl<'de> Deserialize<'de> for FleetSnapshot {
         #[serde(rename_all = "camelCase")]
         struct Raw {
             machines: Vec<FleetMachine>,
+            #[serde(default, deserialize_with = "crate::serde_util::present_nonnull")]
+            alerts: Option<Vec<FleetAlert>>,
         }
         let r =
             Raw::deserialize(d).map_err(|_| serde::de::Error::custom("invalid FleetSnapshot"))?;
+        let alerts = r.alerts.unwrap_or_default();
+        if !alerts_ok(&alerts) {
+            return Err(serde::de::Error::custom("invalid FleetSnapshot"));
+        }
         Ok(Self {
             machines: r.machines,
+            alerts,
         })
     }
+}
+/// At most 256 alerts, sorted by key, keys unique.
+fn alerts_ok(alerts: &[FleetAlert]) -> bool {
+    alerts.len() <= 256 && alerts.windows(2).all(|w| w[0].key < w[1].key)
+}
+fn alerts_write<S: Serializer>(alerts: &[FleetAlert], serializer: S) -> Result<S::Ok, S::Error> {
+    if !alerts_ok(alerts) {
+        return Err(serde::ser::Error::custom("invalid FleetSnapshot"));
+    }
+    alerts.serialize(serializer)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, TS, JsonSchema)]

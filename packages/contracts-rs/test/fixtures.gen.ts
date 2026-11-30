@@ -1599,6 +1599,33 @@ export const fleet_snapshot__example = {
   ]
 } satisfies FleetSnapshot;
 
+export const fleet_snapshot__with_identity_alert = {
+  "alerts": [
+    {
+      "detail": "Refused: this Pen node presented a device id another node holds, or a different one than before",
+      "key": "aaaaaaaaaaaaaaaaaaaaaaaaaa:identity",
+      "kind": "identity",
+      "label": "Unknown machine",
+      "machine": {
+        "name": "Unknown machine",
+        "nodeId": "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "tone": "destructive"
+    }
+  ],
+  "machines": [
+    {
+      "status": {
+        "machine": {
+          "name": "Mac",
+          "nodeId": "node-1"
+        },
+        "state": "online"
+      }
+    }
+  ]
+} satisfies FleetSnapshot;
+
 export const fleet_summary__example = {
   "goatRunning": true,
   "running": 1,

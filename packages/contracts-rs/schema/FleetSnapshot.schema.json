@@ -43,6 +43,125 @@
       ],
       "type": "object"
     },
+    "FleetAlert": {
+      "properties": {
+        "action": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FleetAlertAction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "type": "string"
+        },
+        "key": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/FleetAlertKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "lines": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "machine": {
+          "$ref": "#/$defs/MachineRef"
+        },
+        "tone": {
+          "$ref": "#/$defs/FleetAlertTone"
+        }
+      },
+      "required": [
+        "kind",
+        "tone",
+        "machine",
+        "key",
+        "label",
+        "detail"
+      ],
+      "type": "object"
+    },
+    "FleetAlertAction": {
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/FleetAlertActionKind"
+        }
+      },
+      "required": [
+        "kind",
+        "environmentId"
+      ],
+      "type": "object"
+    },
+    "FleetAlertActionKind": {
+      "anyOf": [
+        {
+          "enum": [
+            "retry",
+            "compact",
+            "clean_up",
+            "memory_settings",
+            "storage",
+            "cloud_machines"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "FleetAlertKind": {
+      "anyOf": [
+        {
+          "enum": [
+            "connection",
+            "unreadable",
+            "reach",
+            "child_setup",
+            "idle_billing",
+            "responsive",
+            "storage",
+            "strays",
+            "identity"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "FleetAlertTone": {
+      "anyOf": [
+        {
+          "enum": [
+            "destructive",
+            "warning",
+            "muted"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
     "FleetMachine": {
       "properties": {
         "cached": {
@@ -458,6 +577,15 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "alerts": {
+      "description": "Alerts only the host knows (R-D; lane C 2026-11-30): today FleetAlertKind identity, a machine whose mesh hello\nwas refused. Alerts a client can derive from `machines` (connection, telemetry and the rest, v1\nfleetTelemetry.ts fleetAlerts) stay client-derived and are never sent here, so nothing shows twice; the client\nshows the union keyed by `key`, the host's alert winning a clash. Absent when empty (null is invalid), at\nmost 256, sorted by key, keys unique, checked on read and on write. Kept in host memory only: an identity\nalert clears when its binding is forgotten (\"forget device\" in Machines, R-E) or the node leaves the mesh.",
+      "items": {
+        "$ref": "#/$defs/FleetAlert"
+      },
+      "maxItems": 256,
+      "type": "array",
+      "uniqueItems": true
+    },
     "machines": {
       "items": {
         "$ref": "#/$defs/FleetMachine"
