@@ -976,6 +976,12 @@ mod tests {
         assert!(a.events.iter().all(|e| e.sequence > 4));
         let p = page_of(&a, 0);
         assert_eq!((p.gap, seqs(&p)), (Some((1, 4)), vec![5]));
+        // A client inside the folded area (it had the retired event 2): the rest of the prefix
+        // is its gap, and the retired events are never served.
+        let p = page_of(&a, 2);
+        assert_eq!((p.gap, seqs(&p)), (Some((3, 4)), vec![5]));
+        let p = page_of(&a, 3);
+        assert_eq!((p.gap, seqs(&p)), (Some((4, 4)), vec![5]));
     }
 
     #[test]
