@@ -161,3 +161,101 @@ fn bindings_persist_in_the_mesh_cache_and_keep_unknown_fields() {
             .unwrap();
     assert_eq!(raw["future"], 1);
 }
+
+fn member(node: &str) -> SnapshotMember {
+    SnapshotMember {
+        node_id: node.into(),
+        noise_pub: "x".into(),
+        name: "member".into(),
+        online: true,
+    }
+}
+
+/// Lane E P2-1: a member that leaves the mesh loses its link and alert at once, but its binding stays (identity
+/// memory, not access): another node claiming its device id is still refused, the former node rebinds on its return.
+#[tokio::test]
+async fn a_member_leaving_keeps_its_binding_and_loses_its_alert() {
+    const C: &str = "cccccccccccccccccccccccccc";
+    let (bindings, alerts) = (
+        Arc::new(Bindings::in_memory()),
+        Arc::new(IdentityAlerts::default()),
+    );
+    let pen = links(bindings.clone(), alerts.clone());
+    pen.sync(&[member(A), member(B)]);
+    d(&bindings, &alerts, A, "device-x");
+    d(&bindings, &alerts, B, "device-x");
+    assert_eq!(pen.alerts().len(), 1);
+    pen.sync(&[member(A)]);
+    assert!(pen.alerts().is_empty(), "B left: its alert goes");
+    pen.sync(&[member(C)]);
+    assert_eq!(
+        bindings.device_of(A).as_deref(),
+        Some("device-x"),
+        "A left: its binding stays"
+    );
+    assert_eq!(
+        d(&bindings, &alerts, C, "device-x"),
+        Decision::Refused(Refusal::DeviceHeld { holder: A.into() })
+    );
+    pen.sync(&[member(A), member(C)]);
+    assert_eq!(
+        d(&bindings, &alerts, A, "device-x"),
+        Decision::Link(hello("device-x").machine),
+        "the former node rebinds"
+    );
+    drop(pen);
+    assert_eq!(
+        bindings.device_of(A).as_deref(),
+        Some("device-x"),
+        "dropping the links (a session restart) keeps bindings"
+    );
+}
+
+/// Lane E P2-2: a cache file that does not parse is moved aside, never overwritten; the new file holds only new
+/// bindings.
+#[test]
+fn an_unparsable_cache_is_kept_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let mesh = dir.path().join("mesh");
+    std::fs::create_dir_all(&mesh).unwrap();
+    std::fs::write(mesh.join("cache.json"), b"{not json").unwrap();
+    let bindings = Bindings::load(dir.path());
+    assert_eq!(bindings.device_of(A), None);
+    bindings.check_and_bind("device-y", B, T).unwrap();
+    let aside: Vec<_> = std::fs::read_dir(&mesh)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("cache.json.unreadable-"))
+        .collect();
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(std::fs::read(mesh.join(&aside[0])).unwrap(), b"{not json");
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(mesh.join("cache.json")).unwrap()).unwrap();
+    assert_eq!(raw["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(raw["bindings"][0]["deviceId"], "device-y");
+}
+
+/// Pool cc-03 P2-2: a new binding that cannot be written is not made (no alert, table unchanged), so a restart can
+/// never hand its device id to whichever node says it first; it binds once the file can be written.
+#[test]
+fn a_binding_that_cannot_be_written_is_not_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let bindings = Bindings::load(dir.path());
+    std::fs::write(dir.path().join("mesh"), b"a file where the folder goes").unwrap();
+    let alerts = IdentityAlerts::default();
+    assert_eq!(
+        d(&bindings, &alerts, A, "device-x"),
+        Decision::Refused(Refusal::NotSaved)
+    );
+    assert_eq!(bindings.device_of(A), None);
+    assert!(alerts.list().is_empty(), "not an identity problem");
+    std::fs::remove_file(dir.path().join("mesh")).unwrap();
+    assert_eq!(
+        d(&bindings, &alerts, A, "device-x"),
+        Decision::Link(hello("device-x").machine)
+    );
+    assert_eq!(
+        Bindings::load(dir.path()).device_of(A).as_deref(),
+        Some("device-x")
+    );
+}

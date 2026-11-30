@@ -6,8 +6,16 @@
 //! node a device id arrives through keeps it (trust on first use). A hello whose device id another node holds, or a
 //! node presenting a different device id than before, is refused (no link, no cards), logged with both node ids and
 //! shown as a fleet alert of kind identity naming the refused node; nothing is ever rebound silently. Only a bound
-//! machine is linked, under its bound device id. "Forget device" (R-E, the forget_machine command) drops a binding;
-//! a member that leaves the mesh loses its binding, link and alert.
+//! machine is linked, under its bound device id. "Forget device" (R-E, the forget_machine command) drops a binding.
+//! A member that leaves the mesh loses its link and alert at once (access ends with membership), but its binding
+//! stays: a binding is identity memory, not access, so a snapshot that briefly lacks a member, or a member removed
+//! and added again, never reopens first-use trust for its device id (lane E review of S16, P2-1).
+//!
+//! The cache file is the only record of the bindings. A file that does not parse is moved aside
+//! (`cache.json.unreadable-<unix seconds>`) before the host starts with no bindings, so no pairing evidence is lost; a
+//! file that exists but cannot be read (or moved aside) is never overwritten and no new binding is made. A new binding
+//! that cannot be written is not made (the node is tried again later), so nothing trusted on first use is lost at a
+//! restart; a forget or trust whose write fails stays in memory and the old binding returns after a restart.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -42,29 +50,70 @@ pub enum Refusal {
     NodeChanged { before: String },
     /// The table holds 1000 bindings; no binding is ever evicted.
     Full,
+    /// The new binding could not be written to the cache file, so it was not made (a binding that would not survive
+    /// a restart would hand the device id to whichever node says it first next time). Logged, never alerted; the
+    /// node is tried again later.
+    NotSaved,
+    /// The hello's device id or the node id do not make a valid binding. Logged, never alerted.
+    Invalid,
+}
+
+/// Where the table is kept.
+enum Store {
+    /// Tests: memory only, every write succeeds.
+    Memory,
+    File(PathBuf),
+    /// The file exists but could not be read or moved aside: no new binding is made until the host restarts with a
+    /// readable file (it is never overwritten).
+    Broken,
 }
 
 /// The binding table, kept in the mesh cache file (unknown fields kept on rewrite).
 pub struct Bindings {
-    path: Option<PathBuf>,
+    store: Store,
     cache: Mutex<MeshCache>,
     /// Device ids forgotten from a machine row: only their former node may bind them until the instant (memory only).
     held: Mutex<HashMap<String, (String, std::time::Instant)>>,
 }
 
 impl Bindings {
-    /// Reads `<data dir>/mesh/cache.json` (a missing or unreadable file starts empty, logged).
+    /// Reads `<data dir>/mesh/cache.json`. A missing file starts empty. A file that does not parse is moved aside
+    /// first (`cache.json.unreadable-<unix seconds>`, warned once); one that cannot be read or moved aside is never
+    /// overwritten, and no new binding is made until a restart finds it readable.
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join("mesh").join("cache.json");
-        let cache = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                tracing::warn!("the mesh cache is not readable; starting with no machine bindings");
-                empty()
-            }),
-            Err(_) => empty(),
+        let (cache, store) = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(cache) => (cache, Store::File(path)),
+                Err(_) => {
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let aside = path.with_file_name(format!("cache.json.unreadable-{secs}"));
+                    match std::fs::rename(&path, &aside) {
+                        Ok(()) => {
+                            tracing::warn!(
+                                aside = %aside.display(),
+                                "the mesh cache did not parse; moved aside, starting with no machine bindings"
+                            );
+                            (empty(), Store::File(path))
+                        }
+                        Err(e) => {
+                            tracing::warn!(%e, "the mesh cache did not parse and could not be moved aside; bindings stay in memory only");
+                            (empty(), Store::Broken)
+                        }
+                    }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (empty(), Store::File(path)),
+            Err(e) => {
+                tracing::warn!(%e, "the mesh cache could not be read; no new machine binding until it can be");
+                (empty(), Store::Broken)
+            }
         };
         Bindings {
-            path: Some(path),
+            store,
             cache: Mutex::new(cache),
             held: Mutex::new(HashMap::new()),
         }
@@ -73,7 +122,7 @@ impl Bindings {
     /// A table kept in memory only (tests).
     pub fn in_memory() -> Self {
         Bindings {
-            path: None,
+            store: Store::Memory,
             cache: Mutex::new(empty()),
             held: Mutex::new(HashMap::new()),
         }
@@ -96,7 +145,10 @@ impl Bindings {
     }
 
     /// Trust on first use: bind the device to this node, or say why not. Never rebinds.
+    /// The hold is checked under the table lock (table, then held, as in forget_device and rebind), so a forget can
+    /// never fall between the hold check and the bind (pool cc-03 review of S16).
     pub fn check_and_bind(&self, device: &str, node: &str, now: &str) -> Result<(), Refusal> {
+        let mut c = self.lock();
         {
             let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
             held.retain(|_, (_, until)| *until > std::time::Instant::now());
@@ -108,7 +160,6 @@ impl Bindings {
                 });
             }
         }
-        let mut c = self.lock();
         if let Some(b) = c.bindings.iter().find(|b| b.device_id == device) {
             return if b.pen_node_id == node {
                 Ok(())
@@ -129,29 +180,34 @@ impl Bindings {
         let binding: MeshBinding = serde_json::from_value(serde_json::json!({
             "deviceId": device, "penNodeId": node, "firstSeenAt": now
         }))
-        .map_err(|_| Refusal::Full)?;
+        .map_err(|_| Refusal::Invalid)?;
         let at = c
             .bindings
             .partition_point(|b| b.device_id.as_str() < device);
         c.bindings.insert(at, binding);
-        self.save(&c);
+        if let Err(e) = self.save(&c) {
+            c.bindings.remove(at);
+            tracing::warn!(%e, node, "a new machine binding could not be written; not made");
+            return Err(Refusal::NotSaved);
+        }
         Ok(())
     }
 
     /// Drop the binding of this device id (a machine row's "Forget device"); for [FORGET_HOLD] only the node that
-    /// held it may bind it again. True when there was one.
-    pub fn forget_device(&self, device: &str) -> bool {
+    /// held it may bind it again. The node that held it, when there was one.
+    pub fn forget_device(&self, device: &str) -> Option<String> {
         let mut c = self.lock();
-        let Some(at) = c.bindings.iter().position(|b| b.device_id == device) else {
-            return false;
-        };
+        let at = c.bindings.iter().position(|b| b.device_id == device)?;
         let node = c.bindings.remove(at).pen_node_id;
-        self.save(&c);
+        // a failed write keeps the forget in memory; after a restart the old binding is back (fail closed)
+        if let Err(e) = self.save(&c) {
+            tracing::warn!(%e, "a forgotten machine binding could not be written");
+        }
         self.held.lock().unwrap_or_else(|p| p.into_inner()).insert(
             device.to_owned(),
-            (node, std::time::Instant::now() + FORGET_HOLD),
+            (node.clone(), std::time::Instant::now() + FORGET_HOLD),
         );
-        true
+        Some(node)
     }
 
     /// The person trusts a refused node (its identity alert's "Forget device"): the device id it claimed is bound to it
@@ -169,7 +225,10 @@ impl Bindings {
             .bindings
             .partition_point(|b| b.device_id.as_str() < device);
         c.bindings.insert(at, binding);
-        self.save(&c);
+        // a failed write keeps the trust in memory; after a restart the former holder is back (fail closed)
+        if let Err(e) = self.save(&c) {
+            tracing::warn!(%e, "a trusted machine binding could not be written");
+        }
         self.held
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -177,24 +236,18 @@ impl Bindings {
         true
     }
 
-    /// Drop the binding of this Pen node (it left the mesh).
-    pub fn forget_node(&self, node: &str) -> bool {
-        let mut c = self.lock();
-        let before = c.bindings.len();
-        c.bindings.retain(|b| b.pen_node_id != node);
-        let changed = c.bindings.len() != before;
-        if changed {
-            self.save(&c);
-        }
-        changed
-    }
-
     fn lock(&self) -> std::sync::MutexGuard<'_, MeshCache> {
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn save(&self, cache: &MeshCache) {
-        let Some(path) = &self.path else { return };
+    fn save(&self, cache: &MeshCache) -> std::io::Result<()> {
+        let path = match &self.store {
+            Store::Memory => return Ok(()),
+            Store::Broken => {
+                return Err(std::io::Error::other("the mesh cache file is unreadable"));
+            }
+            Store::File(path) => path,
+        };
         let write = || -> std::io::Result<()> {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir)?;
@@ -204,9 +257,7 @@ impl Bindings {
             std::fs::write(&tmp, bytes)?;
             std::fs::rename(&tmp, path)
         };
-        if let Err(e) = write() {
-            tracing::warn!(%e, "the mesh cache could not be written");
-        }
+        write()
     }
 }
 
@@ -274,6 +325,7 @@ pub fn identity_alert(
         }
         Refusal::NodeChanged { .. } => "Refused: this Pen node named a different device id before",
         Refusal::Full => "Refused: this host holds the most machines it can bind",
+        Refusal::NotSaved | Refusal::Invalid => return None,
     };
     Some(FleetAlert {
         kind: FleetAlertKind::Identity,
@@ -330,6 +382,12 @@ pub fn decide(
                 }
                 Refusal::Full => {
                     tracing::warn!(node, "mesh hello refused: the binding table is full")
+                }
+                // logged where they happen; not an identity problem, so no alert
+                Refusal::NotSaved => return Decision::Refused(refusal),
+                Refusal::Invalid => {
+                    tracing::warn!(node, "mesh hello refused: it does not make a valid binding");
+                    return Decision::Refused(refusal);
                 }
             }
             // the holder: the machine bound to the claimed device id, named from this host's own member list
@@ -459,7 +517,8 @@ impl PenLinks {
         })
     }
 
-    /// Follow the mesh's members: a new member gets its link task, one that left loses its link, binding and alert.
+    /// Follow the mesh's members: a new member gets its link task, one that left loses its link and alert (its binding
+    /// stays, see the module doc).
     pub fn sync(self: &Arc<Self>, members: &[SnapshotMember]) {
         let mut held = self.members.lock().unwrap_or_else(|p| p.into_inner());
         let now: HashMap<&str, &SnapshotMember> = members
@@ -479,7 +538,6 @@ impl PenLinks {
             if let Some(device) = self.bindings.device_of(&node) {
                 self.links.remove(&device);
             }
-            self.bindings.forget_node(&node);
             self.alerts.clear(&node);
         }
         for (node, info) in now {
@@ -500,11 +558,11 @@ impl PenLinks {
     /// node may bind it again for [FORGET_HOLD], which its next hello does. Never moves a device id to another node.
     /// False when no such device id is bound.
     pub fn forget(self: &Arc<Self>, device: &str) -> bool {
-        if !self.bindings.forget_device(device) {
+        let Some(node) = self.bindings.forget_device(device) else {
             return false;
-        }
+        };
         self.links.remove(device);
-        self.restart_members();
+        self.restart_members(&[node.as_str()]);
         true
     }
 
@@ -522,13 +580,16 @@ impl PenLinks {
         self.bindings.rebind(device, pen_node, &now);
         self.alerts.clear(pen_node);
         self.links.remove(device);
-        self.restart_members();
+        if let Some(former) = holder.as_deref() {
+            self.restart_members(&[pen_node, former]);
+        }
         Trust::Done
     }
 
-    fn restart_members(self: &Arc<Self>) {
+    /// Restart only these members' tasks (the nodes a forget or trust changed); other linked members keep their link.
+    fn restart_members(self: &Arc<Self>, nodes: &[&str]) {
         let mut held = self.members.lock().unwrap_or_else(|p| p.into_inner());
-        for (_, m) in held.iter_mut() {
+        for (_, m) in held.iter_mut().filter(|(n, _)| nodes.contains(&n.as_str())) {
             m.task.abort();
             m.task = tokio::spawn(member(self.clone(), m.info.clone()));
         }
