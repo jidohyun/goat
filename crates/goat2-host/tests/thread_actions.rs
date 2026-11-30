@@ -2083,7 +2083,8 @@ async fn a_wake_that_lost_a_race_is_decided_again_on_the_newer_card() {
     let id = start_thread(&t, "redecide", None).await;
     let until = snooze_for(&t, &id, 300).await;
     // Just before the timer's write, the snooze is replaced by a slightly later one, written
-    // under the store seam (no broadcast): the stale wake loses and the timer drops that card.
+    // under the store seam (no broadcast): the stale wake loses and the timer decides again on
+    // the store's card.
     let replacement = format_ms(now_ms() + 900);
     let later = replacement.clone();
     *t.before_append_if.lock().unwrap() =
@@ -2102,8 +2103,7 @@ async fn a_wake_that_lost_a_race_is_decided_again_on_the_newer_card() {
         t.before_append_if.lock().unwrap().is_none()
     })
     .await;
-    // The next broadcast of the thread (any write) carries the newer card: it wakes at its own
-    // time.
+    // A later broadcast of the thread (any write) changes nothing: it wakes at its own time.
     t.host
         .command(ClientFrame::RenameThread {
             req_id: "r-rename".into(),
@@ -2120,6 +2120,38 @@ async fn a_wake_that_lost_a_race_is_decided_again_on_the_newer_card() {
     assert_eq!(wake_writes(&t, &id, &until), 0);
     assert_eq!(wake_writes(&t, &id, &replacement), 1);
     assert_eq!(card(&t, &id).snoozed_until, None);
+}
+
+/// The write that beats the timer's wake changes no card field: only `appliedSeq` moves, and the
+/// store announces no card for it (so no live card reaches the timer). The stale wake loses, the
+/// timer decides again on the store's card, and the snooze still wakes at its time, with no other
+/// write of the thread.
+#[tokio::test]
+async fn a_wake_beaten_by_a_write_that_changed_no_card_field_still_wakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = open(dir.path(), 1, None).await;
+    let id = start_thread(&t, "unbroadcast", None).await;
+    let until = snooze_for(&t, &id, 300).await;
+    let before = card(&t, &id);
+    *t.before_append_if.lock().unwrap() =
+        Some(Box::new(move |inner: &LaneAStore, id: &ThreadId| {
+            inner
+                .append(id, vec![LogEvent::ThreadChanged(Box::default())])
+                .unwrap();
+        }));
+    eventually("the hook ran", || {
+        t.before_append_if.lock().unwrap().is_none()
+    })
+    .await;
+    eventually("woken after the lost race", || {
+        card(&t, &id).last_snooze_wake_at.as_deref() == Some(until.as_str())
+    })
+    .await;
+    assert_eq!(wake_writes(&t, &id, &until), 1);
+    let woke = card(&t, &id);
+    assert_eq!(woke.snoozed_until, None);
+    // The write that came first moved appliedSeq only (the store announced no card for it).
+    assert!(woke.applied_seq > before.applied_seq + 1);
 }
 
 #[tokio::test]
