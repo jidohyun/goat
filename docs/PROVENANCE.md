@@ -2932,3 +2932,5 @@ Owner ruling (Aside): replace the custom Wave 6-W2 palette (`c50d19d6e62`) and d
 | GOAT 2 path | Origin | Adaptation |
 |---|---|---|
 | `apps/web/src/host/desktopWakeups.ts`, `transport.ts` | v1 `apps/web/src/connection/desktopWakeups.ts`, `packages/client-runtime/src/connection/{wakeups,supervisor,connectedLease}.ts` @ `502ef3875c5` | Callback wakeups; host ping frames replace client probes. |
+| `apps/web/src/v1/seam/goat2/timeline/projectThread.ts` | `packages/contracts/src/chatAttachment.ts:148-186` @ `916b5ccc1b2` | seam | Projects GOAT 2 attachment metadata into v1's existing attachment schema; blob storage remains host-owned. |
+| `apps/web/src/v1/seam/assets/assetUrls.ts` (`withLocalMinimumLife`) | `apps/web/src/assets/assetUrls.ts` @ `916b5ccc1b2` | seam fix | A URL the host mints with an expiresAt already past by this clock (host clock behind, demo host fixed clock) gets 2 min of life here, so it shows and is minted again at most once a minute; before, each cache write re-ran the mint effect in a loop that froze the page. |
