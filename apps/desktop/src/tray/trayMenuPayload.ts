@@ -1,12 +1,13 @@
 // Adapted from apps/desktop/src/tray/trayMenuPayload.ts:1-48 @ 916b5ccc1b2.
 export interface TrayThread { threadId: string; title: string; project: string | null }
 export interface TrayMenuPayload { needsYou: number; running: number; recentThreads: TrayThread[] }
+export type TrayAction = { kind: 'inbox' | 'new-thread' } | { kind: 'open-thread'; threadId: string };
 
 /** Validate data crossing the untrusted renderer boundary. */
 export function parseTrayMenuPayload(value: unknown): TrayMenuPayload | null {
   if (!value || typeof value !== 'object') return null;
   const v = value as Record<string, unknown>;
-  const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= 1_000_000;
+  const count = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= 2_147_483_647;
   if (!count(v.needsYou) || !count(v.running) || !Array.isArray(v.recentThreads) || v.recentThreads.length > 20) return null;
   const threads: TrayThread[] = [];
   for (const item of v.recentThreads) {

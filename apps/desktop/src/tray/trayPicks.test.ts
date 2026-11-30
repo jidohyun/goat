@@ -19,7 +19,7 @@ it('retains latest pick until a live renderer listens and does not replay sends'
 it('holds picks across destroyed renderers and ignores an unrelated gone event', () => {
   let destroyed = true;
   const received: string[] = [];
-  const renderer = {isDestroyed: () => destroyed, send: (_channel: string, action: string) => received.push(action)};
+  const renderer = {isDestroyed: () => destroyed, send: (_channel: string, action: string) => { received.push(action); }};
   const other = {isDestroyed: () => false, send: (_channel: string, _action: string) => {}};
   const picks = createTrayPicks<string, typeof renderer>('action');
   picks.listening(renderer);
