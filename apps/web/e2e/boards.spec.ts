@@ -1462,6 +1462,20 @@ test("a bot run that fails or is stopped shows its end and reason in the bot cha
   await expect(chat).toContainText("Stopped by you.");
 });
 
+test("the bot home's Now strip lists what needs you first, at most three, and a card's Answer opens its thread (owner 2026-11-30)", async ({ page }) => {
+  await open(page, "2R-1");
+  const strip = page.locator("[data-now-strip]");
+  const items = strip.locator("[data-now-item]");
+  await expect(items).toHaveCount(3);
+  await expect(items.first()).toHaveAttribute("data-now-item", "needs-you");
+  await expect(strip.locator("[data-needs-you-dot]")).toHaveCount(3);
+  // A thread's card opens that thread in thread mode.
+  const thread = strip.locator('[data-now-item="needs-you"]', { hasText: "Which columns?" });
+  const id = await thread.getAttribute("data-now-thread");
+  await thread.locator("[data-now-answer]").click();
+  await expect(page.locator("[data-timeline]").first()).toHaveAttribute("data-timeline", id!);
+});
+
 test("a fenced bot thread takes nothing from bot home: the draft stays with the notice (lane C C5-3)", async ({ page }) => {
   await open(page, "2R-1");
   await page.evaluate(() => {
