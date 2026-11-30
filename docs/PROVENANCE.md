@@ -2932,3 +2932,27 @@ Owner ruling (Aside): replace the custom Wave 6-W2 palette (`c50d19d6e62`) and d
 | GOAT 2 path | Origin | Adaptation |
 |---|---|---|
 | `apps/web/src/host/desktopWakeups.ts`, `transport.ts` | v1 `apps/web/src/connection/desktopWakeups.ts`, `packages/client-runtime/src/connection/{wakeups,supervisor,connectedLease}.ts` @ `502ef3875c5` | Callback wakeups; host ping frames replace client probes. |
+
+## #6C: Settings › Appearance Verbatim GOAT 1 `TypographySettings` & `FontFamilyPicker` (Neon Worker 35 `goat2_neon_w7_v1_typography`, 2026-11-30)
+
+Lifts GOAT 1's verbatim typography settings, virtualized searchable font picker (`@legendapp/list`), live font previews (`PromptFontPreview`, `CodeFontPreview`, `TerminalFontPreview`), and default-family probe cache from `goat-si/goat` `@916b5ccc1b2` (MIT) via `scripts/v1-lift.d/typography.txt`. Pure TS/Web; zero Rust edits; zero new npm dependencies; `python3 scripts/v1-lift.py --check` = 0 problems.
+
+### Verbatim Lifted Files (`scripts/v1-lift.d/typography.txt`)
+
+| GOAT 2 path (`apps/web/src/v1/...`) | v1 source (`@916b5ccc1b2`) | How |
+|---|---|---|
+| `components/settings/TypographySettings.tsx` | `apps/web/src/components/settings/TypographySettings.tsx` | verbatim (`v1-lift.d/typography.txt`) |
+| `components/settings/FontFamilyPicker.tsx` | `apps/web/src/components/settings/FontFamilyPicker.tsx` | verbatim (`v1-lift.d/typography.txt`) |
+| `components/settings/SettingsFontPreviews.tsx` | `apps/web/src/components/settings/SettingsFontPreviews.tsx` | verbatim (`v1-lift.d/typography.txt`) |
+| `components/settings/fontDefaultFamiliesCache.ts` | `apps/web/src/components/settings/fontDefaultFamiliesCache.ts` | verbatim (`v1-lift.d/typography.txt`) |
+| `appearanceFonts.ts` | `apps/web/src/appearanceFonts.ts` | already verbatim (`v1-lift.d/terminal.txt`), now driven live by `useAppearancePrefs.ts` |
+
+### Bridged Seams & System-Font Fallback Delta
+
+| GOAT 2 path | v1 source (`@916b5ccc1b2`) | How |
+|---|---|---|
+| `seam/hooks/localFontsFallback.ts` | none (GOAT 2 web/non-Electron fallback) | native-first wrapper over `window.queryLocalFonts`: uses native browser/Electron local font enumeration when supported and granted, and falls back honestly to a curated macOS/Windows/Linux proportional + monospace catalog (probed via `isFontFamilyAvailable` when 2D canvas metrics are available; full curated catalog when unavailable such as jsdom) when `queryLocalFonts` is absent or denied |
+| `seam/components/ComposerPromptEditor.tsx`, `seam/components/composerContextPresentation.tsx` | `apps/web/src/components/{ComposerPromptEditor.tsx,composerContextPresentation.tsx}` | thin bridges used exclusively by verbatim `SettingsFontPreviews.tsx` (`PromptFontPreview`) delegating to GOAT 2's TipTap `seam/goat2/composer/ComposerPromptEditor.tsx` while honoring `--font-composer` / `--font-sans` and `--font-size-prompt` live |
+| `seam/components/settings/settingsSearch.ts` | `apps/web/src/components/settings/settingsSearch.ts:339-374,1376-1397` | adds typography row metadata (`interface-font`, `prompt-font`, `code-font`, `terminal-font`, `font-smoothing`, `word-wrap`), `isAdvancedTypographyTarget`, and `revealSettingsSearchTarget` persistence of `TYPOGRAPHY_ADVANCED_STORAGE_KEY` |
+| `seam/hooks/useAppearancePrefs.ts`, `apps/web/src/app.css` | `apps/web/src/appearanceFonts.ts` (`applyAppearanceFontVariables`) | delegates live font-family/size/smoothing CSS custom properties (`--font-sans`, `--font-mono`, `--font-composer`, `--font-size-prompt`, `--font-size-code`, `--diffs-font-size`, `--list-marker-sans`, `font-size`, `-webkit-font-smoothing`) to verbatim `applyAppearanceFontVariables`, mirrors `--goat2-font-sans` / `--goat2-font-mono` into `[data-v1]` boundaries in `app.css` (zero `html.dark !important`) so runtime overrides pass through Tailwind `@theme` scoping in Light & Dark mode, and listens to `goat:local_storage_change` for `TYPOGRAPHY_ADVANCED_STORAGE_KEY` |
+| `seam/goat2/AppearanceSettingsScreen.tsx` | `apps/web/src/components/settings/AppearanceSettingsPanel.tsx` | mounts verbatim `<TypographySection />` inside `<AppAtomRegistryProvider>` + `<FallbackToastProviders>`, replacing the temporary manual font-size stepper while preserving Theme (Color mode / High contrast / Diff colors / desktop material notice), Interface (Reading width), and Motion (Reduce motion) |
