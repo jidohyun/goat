@@ -147,3 +147,31 @@ async fn a_peer_stream_reads_the_proofs_leftover_bytes_first() {
     io.read_to_string(&mut got).await.unwrap();
     assert_eq!(got, "GET /x");
 }
+
+/// Lane E P2 on 190566ffbf: one peer stream holds at most MAX_PEER_SUBSCRIPTIONS card subscriptions; re-using a
+/// subscription id replaces it.
+#[tokio::test]
+async fn a_peer_stream_holds_a_bounded_number_of_card_subscriptions() {
+    let (_dir, host, _url) = setup().await;
+    let access = PeerAccess::new("self");
+    access.set_members(members(&["p"]));
+    let streams = serve(&host, &access);
+    let mut ws = dial(&streams, "p", PEER_CARDS_PATH).await.unwrap();
+    let max = crate::ws::peer::MAX_PEER_SUBSCRIPTIONS;
+    for i in 0..max {
+        ws.send(ClientMessage::Text(json!({"type":"subscribe_cards","subId":format!("c{i}")}).to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "card_changed");
+        assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "cards_caught_up");
+    }
+    ws.send(ClientMessage::Text(json!({"type":"subscribe_cards","subId":"one-more"}).to_string().into()))
+        .await
+        .unwrap();
+    let refused = next_frame(&mut ws).await.unwrap();
+    assert_eq!((refused["type"].as_str(), refused["subId"].as_str()), (Some("error"), Some("one-more")), "{refused}");
+    ws.send(ClientMessage::Text(json!({"type":"subscribe_cards","subId":"c0"}).to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "card_changed", "the same id replaces its subscription");
+}

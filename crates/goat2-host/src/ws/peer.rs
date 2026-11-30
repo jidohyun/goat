@@ -25,6 +25,9 @@ use tokio::task::JoinHandle;
 
 use super::{AFTER_CARDS_SENT, Tx, WsHost, WsOptions, cards, error, send};
 
+/// Card subscriptions one peer stream may hold (a linking host needs one; lane E P2 on 190566ffbf).
+pub const MAX_PEER_SUBSCRIPTIONS: usize = 4;
+
 /// The peer router's one path; the UI listener has no such route (and the peer router has no `/ws`).
 pub const PEER_CARDS_PATH: &str = "/mesh/cards";
 
@@ -254,6 +257,11 @@ async fn peer_connection(socket: WebSocket, app: PeerApp, peer: Arc<Peer>) {
                 last_seen = Instant::now();
                 match msg {
                     Message::Text(text) => match serde_json::from_str::<ClientFrame>(&text) {
+                        Ok(ClientFrame::SubscribeCards { sub_id, .. })
+                            if !subs.contains_key(&sub_id) && subs.len() >= MAX_PEER_SUBSCRIPTIONS =>
+                        {
+                            error(&tx, Some(sub_id), None, "bad_frame", "too many card subscriptions on this stream");
+                        }
                         Ok(ClientFrame::SubscribeCards { sub_id, after, .. }) => {
                             tracing::info!(node = %peer.node_id, sub = %sub_id, "peer subscribed to cards");
                             if let Some(old) = subs.remove(&sub_id) {
