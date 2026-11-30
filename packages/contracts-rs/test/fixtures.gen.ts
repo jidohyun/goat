@@ -1482,13 +1482,13 @@ export const fleet_alert__example = {
 } satisfies FleetAlert;
 
 export const fleet_alert__identity = {
-  "detail": "Refused: this machine's device id arrived through another Pen node first",
-  "key": "device-b:identity",
+  "detail": "Refused: this Pen node presented a device id another node holds, or a different one than before",
+  "key": "bbbbbbbbbbbbbbbbbbbbbbbbbb:identity",
   "kind": "identity",
-  "label": "Mac mini",
+  "label": "Unknown machine",
   "machine": {
-    "name": "Mac mini",
-    "nodeId": "device-b"
+    "name": "Unknown machine",
+    "nodeId": "bbbbbbbbbbbbbbbbbbbbbbbbbb"
   },
   "tone": "destructive"
 } satisfies FleetAlert;

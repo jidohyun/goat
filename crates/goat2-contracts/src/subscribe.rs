@@ -2368,7 +2368,13 @@ pub enum HostFrame {
     /// another node holds, a device id other than the one this node presented before, or a device id that already
     /// has a live link (the newer link is refused, both node ids logged) refuses the link, and the fleet shows a
     /// fleet alert of kind identity. A second mesh_hello, or any frame before it, closes the link; the receiver
-    /// waits at most 10 s for it. Unknown fields inside are ignored (mesh record, R-C3).
+    /// waits at most [crate::limits::MESH_HELLO_WAIT_SECS] for it. Unknown fields inside are ignored (mesh record,
+    /// R-C3). Every identity refusal is logged with both Pen node ids; cards attach only after the check passes,
+    /// under the bound device id. The identity alert names the refused Pen node with a fixed name, never the
+    /// hello's machine or name (a refused hello's name is never shown). HostFrame is internally tagged, so a frame
+    /// type this build does not know fails to decode: the peer client decodes each peer frame as a JSON value first
+    /// and skips an unknown type (logged once per type), so the next additive peer frame does not break an older
+    /// host (a catch-all variant is a lane C follow-up).
     MeshHello {
         hello: crate::MeshHello,
         machine: crate::MachineRef,

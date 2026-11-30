@@ -2,10 +2,10 @@
   "kind": "identity",
   "tone": "destructive",
   "machine": {
-    "nodeId": "device-b",
-    "name": "Mac mini"
+    "nodeId": "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "name": "Unknown machine"
   },
-  "key": "device-b:identity",
-  "label": "Mac mini",
-  "detail": "Refused: this machine's device id arrived through another Pen node first"
+  "key": "bbbbbbbbbbbbbbbbbbbbbbbbbb:identity",
+  "label": "Unknown machine",
+  "detail": "Refused: this Pen node presented a device id another node holds, or a different one than before"
 }

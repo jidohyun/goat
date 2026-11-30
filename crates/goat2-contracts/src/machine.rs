@@ -25,7 +25,10 @@ pub struct MeshCache {
     /// arrives through keeps it (trust on first use): later, a node presenting a device id another node holds, or a
     /// device id other than the one it presented before, is refused (a fleet alert of kind identity says so). This
     /// stops one member from taking over a device id another node already holds; it does not prove a device id
-    /// that has never linked. The authority comes later with the signed membership of R-H / Part 10; the peer
+    /// that has never linked. Every refusal is logged with both Pen node ids as well as alerted, and a machine's
+    /// cards attach only after the check passes, under the bound device id. With 1000 bindings a new device id is
+    /// refused (identity alert); no binding is ever evicted, since eviction would reopen takeover. The authority
+    /// comes later with the signed membership of R-H / Part 10; the peer
     /// access check and this table are the two places it plugs in.
     ///
     /// Recovery: a binding is dropped when its Pen node leaves the mesh membership (the same moment the machine's
@@ -57,6 +60,7 @@ pub struct MeshBinding {
     )]
     pub device_id: String,
     /// The Pen 2 node id (26 lowercase base32 characters).
+    #[serde(serialize_with = "write_pen_node")]
     #[schemars(regex(pattern = r"^[a-z2-7]{26}$"))]
     pub pen_node_id: String,
     #[serde(serialize_with = "write_rfc3339")]
@@ -79,12 +83,7 @@ impl<'de> Deserialize<'de> for MeshBinding {
         }
         let bad = || serde::de::Error::custom("invalid mesh binding");
         let raw = Raw::deserialize(d).map_err(|_| bad())?;
-        let pen_ok = raw.pen_node_id.len() == 26
-            && raw
-                .pen_node_id
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(&c));
-        if !pen_ok || !crate::serde_util::is_rfc3339(&raw.first_seen_at) {
+        if !valid_pen_node(&raw.pen_node_id) || !crate::serde_util::is_rfc3339(&raw.first_seen_at) {
             return Err(bad());
         }
         Ok(Self {
@@ -93,6 +92,20 @@ impl<'de> Deserialize<'de> for MeshBinding {
             first_seen_at: raw.first_seen_at,
             extra: raw.extra,
         })
+    }
+}
+/// A Pen 2 node id: 26 lowercase base32 characters (the reader and the writer share this rule).
+fn valid_pen_node(id: &str) -> bool {
+    id.len() == 26
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || (b'2'..=b'7').contains(&c))
+}
+fn write_pen_node<S: Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    if valid_pen_node(value) {
+        serializer.serialize_str(value)
+    } else {
+        Err(serde::ser::Error::custom("invalid mesh binding"))
     }
 }
 fn write_rfc3339<S: Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {

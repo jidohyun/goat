@@ -17,7 +17,10 @@ export type MeshCache = { machines: Array<MeshCacheEntry>,
  * arrives through keeps it (trust on first use): later, a node presenting a device id another node holds, or a
  * device id other than the one it presented before, is refused (a fleet alert of kind identity says so). This
  * stops one member from taking over a device id another node already holds; it does not prove a device id
- * that has never linked. The authority comes later with the signed membership of R-H / Part 10; the peer
+ * that has never linked. Every refusal is logged with both Pen node ids as well as alerted, and a machine's
+ * cards attach only after the check passes, under the bound device id. With 1000 bindings a new device id is
+ * refused (identity alert); no binding is ever evicted, since eviction would reopen takeover. The authority
+ * comes later with the signed membership of R-H / Part 10; the peer
  * access check and this table are the two places it plugs in.
  *
  * Recovery: a binding is dropped when its Pen node leaves the mesh membership (the same moment the machine's
