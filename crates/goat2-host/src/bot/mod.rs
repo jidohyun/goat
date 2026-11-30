@@ -220,6 +220,23 @@ pub(crate) fn apply_brief(
     }
 }
 
+/// How a person's message steered into a running bot turn reaches the session (engine text
+/// only; the log keeps the person's words).
+pub const STEERED_MESSAGE: &str = "[A new message from the person arrived while you were working on the one before. Reply to it now with goat_send_to_user {kind: \"result\"}, then finish the earlier request and send its result too.]";
+
+/// Hook (a person's message steered into a running turn): on a bot thread, say that it arrived
+/// mid-turn. GOAT 2 steers where v1 queued (owner decision, PROVENANCE); without this a session
+/// that had not written anything yet answered only the newest message and dropped the first
+/// (real Codex run of done criterion 4).
+pub(crate) fn frame_steer(host: &Host, thread: &ThreadId, inputs: &mut [EngineInput]) {
+    if !registry::is_bot_thread(host, thread) {
+        return;
+    }
+    for input in inputs {
+        input.text = format!("{STEERED_MESSAGE}\n\n{}", input.text);
+    }
+}
+
 /// Hook: the engine accepted the briefed turn; later starts resume this session.
 /// The record is kept in memory even when its file cannot be written (the live session stays
 /// briefed; after a restart a missing file rotates once).

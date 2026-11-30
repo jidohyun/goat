@@ -923,6 +923,36 @@ async fn a_message_during_a_bot_turn_is_steered_in_when_the_engine_can() {
             .any(|c| matches!(c, FakeCall::Steer { thread_id, .. } if thread_id == &id))
     })
     .await;
+    // The engine is told the message arrived mid-turn; the log keeps the person's words.
+    let steered = t
+        .fake
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            FakeCall::Steer {
+                thread_id, texts, ..
+            } if thread_id == id => Some(texts),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        steered,
+        [format!(
+            "{}\n\nalso, what time is it?",
+            goat2_host::bot::STEERED_MESSAGE
+        )]
+    );
+    assert!(
+        t.host
+            .store()
+            .read_after(&id, 0)
+            .unwrap()
+            .iter()
+            .any(|l| matches!(
+                &l.event,
+                LogEvent::InputAccepted(i) if i.text == "also, what time is it?"
+            ))
+    );
     // Each message gets its own ack and its own result in the same run, oldest first.
     let me = caller(&t, &id).await;
     for (kind, text) in [
