@@ -297,3 +297,40 @@ async fn lagging_on_the_remote_source_catches_up_in_place() {
     assert_eq!(last_two, [format!("+a/x@{}", top - 1), format!("+a/y@{top}")]);
     assert_eq!(frames.last().unwrap()["cursor"]["remotes"][0]["cardSeq"], top);
 }
+
+/// Lane E P2 on 24168a6ca0: after local churn, a lag on the remote source alone re-answers only the remote side:
+/// no local card goes out again, and the caught_up keeps the local cursor.
+#[tokio::test]
+async fn a_remote_only_lag_sends_no_local_card_again() {
+    let (_dir, host, url) = setup().await;
+    let hub = hub(&host);
+    let mut a = hub.attach(machine("a")).unwrap();
+    sync(&mut a, &[("x", 1)], 1);
+    let mut ws = connect(&url).await;
+    write(&mut ws, json!({"type":"subscribe_cards","subId":"c","includeRemote":true})).await;
+    let first = until_caught_up(&mut ws).await.pop().unwrap();
+    // local churn after the caught_up: stored and delivered live, so a full re-answer would send it again
+    for title in ["one", "two", "three"] {
+        let result = host
+            .store
+            .append(
+                &ThreadId::from("t"),
+                vec![LogEvent::ThreadChanged(Box::new(ThreadChanged {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }))],
+            )
+            .unwrap();
+        host.cards
+            .send(CardUpdate::Changed(Arc::new(result.card)))
+            .unwrap();
+        assert_eq!(read(&mut ws).await["card"]["title"], title);
+    }
+    let n = goat2_mesh::remote::REMOTE_EVENTS_CAPACITY as u64 + 50;
+    for i in 0..n {
+        change(&mut a, "x", 2 + i);
+    }
+    let frames = until_caught_up(&mut ws).await;
+    assert_eq!(short(&frames), [format!("+a/x@{}", n + 1), "cards_caught_up".to_owned()]);
+    assert_eq!(frames[1]["cursor"]["cardSeq"], first["cursor"]["cardSeq"], "the local cursor is unchanged");
+}

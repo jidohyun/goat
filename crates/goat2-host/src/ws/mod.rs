@@ -728,15 +728,17 @@ async fn cards(
         // that cursor would (PRD perf.md #14 invariant 6). cards_reset only when the store
         // answers one for that cursor, never because of the overflow itself.
         let mut lagged = tx.behind();
+        let mut remote_lag = false;
         if !lagged {
             let next_timer = remote.as_ref().and_then(RemoteSide::next_timer);
             let local = match remote.as_mut() {
                 None => Some(rx.recv().await),
+                // Unbiased: a steady local flood must not starve the remote receiver into its catch-up path
+                // (lane E P3 on 24168a6ca0). Order between sources is free; each source keeps its own.
                 Some(r) => tokio::select! {
-                    biased;
                     local = rx.recv() => Some(local),
                     event = r.rx.recv() => {
-                        lagged = match event {
+                        remote_lag = match event {
                             Ok(event) => !r.on_event(event, &tx, &sub_id, &mut client),
                             Err(broadcast::error::RecvError::Lagged(_)) => true,
                             // the hub lives as long as this side holds it
@@ -813,6 +815,16 @@ async fn cards(
                 r.rx = r.hub.subscribe();
             }
             seen = cards_answer(&host, &full, &sub_id, &mut client, remote.as_mut());
+            tx.burst_done();
+        } else if remote_lag && let Some(r) = remote.as_mut() {
+            // Behind on the remote source only (its receiver lagged, or a generation this subscription was never
+            // answered for): answer the remote side from the cursor, then a caught_up with the same local cursor.
+            // The local side is not read again (lane E P2 on 24168a6ca0).
+            r.rx = r.hub.subscribe();
+            r.answer(&full, &sub_id, client.cursor.as_ref());
+            if r.waiting.as_ref().is_none_or(|w| w.is_empty()) {
+                r.caught_up(&full, &sub_id, &mut client);
+            }
             tx.burst_done();
         }
     }
