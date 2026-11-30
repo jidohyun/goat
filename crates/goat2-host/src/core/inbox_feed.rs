@@ -334,7 +334,17 @@ fn compute(host: &Host, read_cards: bool) -> Computed {
         (Seen::from_cards(&read.cards), read.cursor.card_seq)
     });
     let mut items = match crate::bot::decisions::inbox(host) {
-        Ok(items) => items,
+        Ok(read) => {
+            // Damaged threads cost only their own items (lane E's notice carries them to
+            // clients next).
+            if !read.unreadable.is_empty() {
+                tracing::warn!(
+                    threads = read.unreadable.len(),
+                    "inbox: some threads' decisions cannot be read (damaged log)"
+                );
+            }
+            read.items
+        }
         Err(err) => return (seen, Err(err)),
     };
     // C5-21: the wire copy is clamped to the DecisionItem bounds before the change check (these
