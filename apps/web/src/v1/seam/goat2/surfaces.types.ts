@@ -92,7 +92,7 @@ export declare function useAddProjectRequests(deps: {
   readonly projectsUnavailable: () => string | null;
 }): void;
 export declare const AddProjectPalette: ComponentType<{
-  readonly browse: (partialPath: string, cwd?: string) => Promise<import("@goat2/contracts-rs").DirectoryBrowse | { error: string }>;
+  readonly browse: (partialPath: string, cwd?: string) => Promise<import("@goat2/contracts-rs").DirectoryBrowse | { error: { code?: string; reason?: string; message: string } }>;
   readonly openProjectFolder: (workspaceRoot: string) => Promise<{ project: import("@goat2/contracts-rs").Project; created: boolean } | { error: string }>;
   readonly cards: () => Readonly<Record<string, import("@goat2/contracts-rs").ThreadCard>>;
   readonly openThread: (threadId: string) => void;

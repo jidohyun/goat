@@ -31,6 +31,8 @@ export function AddProjectPalette(props: AddProjectPaletteProps) {
   const [query, setQuery] = useState('~/');
   const [result, setResult] = useState<DirectoryBrowse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // GOAT 2 delta: v1 creates a missing folder (createWorkspaceRootIfMissing); GOAT 2's open_project_folder does not yet.
+  const [missing, setMissing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [sourceQuery, setSourceQuery] = useState('');
@@ -45,12 +47,12 @@ export function AddProjectPalette(props: AddProjectPaletteProps) {
   const path = getFilesystemBrowsePath(query);
   const requestPath = browseRequestPath(path.directoryPath, path.filterQuery, truncatedDirectory === path.directoryPath);
   useEffect(() => {
-    if (!open || view !== 'browse' || !path.isBrowsing || !path.directoryPath) { setLoading(false); setResult(null); setError(null); return; }
+    if (!open || view !== 'browse' || !path.isBrowsing || !path.directoryPath) { setLoading(false); setResult(null); setError(null); setMissing(false); return; }
     let current = true;
-    setResult(null); setError(null); setLoading(true);
+    setResult(null); setError(null); setMissing(false); setLoading(true);
     void latest.current.browse(requestPath, latest.current.cwd ?? undefined).then((response) => {
       if (!current) return;
-      if ('error' in response) setError(browseErrorMessage(response.error)); else {
+      if ('error' in response) { setError(browseErrorMessage(response.error)); setMissing(response.error.reason === 'path_missing'); } else {
         setResult(response);
         if (response.truncated) setTruncatedDirectory(path.directoryPath);
       }
@@ -59,8 +61,10 @@ export function AddProjectPalette(props: AddProjectPaletteProps) {
     return () => { current = false; };
   }, [open, view, path.directoryPath, path.isBrowsing, requestPath, props.cwd]);
   const { visibleEntries: entries, exactEntry: exact } = filterFilesystemBrowseEntries(result?.entries ?? [], path.filterQuery);
+  // A typed name with no matching folder would also be created by v1; GOAT 2 refuses it the same way.
+  const absent = missing || (result !== null && !hasTrailingPathSeparator(query) && path.filterQuery !== '' && exact === null);
   const submit = async () => {
-    if (busy || loading) return;
+    if (busy || loading || absent) return;
     const unavailable = latest.current.projectsUnavailable();
     if (unavailable) { toastManager.add(stackedThreadToast({ type: 'error', title: 'Failed to add project', description: `Projects are not available yet: ${unavailable}` })); return; }
     const rawFolder = hasTrailingPathSeparator(query) ? (result?.parentPath ?? query.trim()) : (exact?.fullPath ?? query.trim());
@@ -105,12 +109,12 @@ export function AddProjectPalette(props: AddProjectPaletteProps) {
             else if (event.key === 'ArrowUp') { event.preventDefault(); setHighlight((i) => Math.max(i - 1, -1)); }
             else if (event.key === 'Enter') { event.preventDefault(); const entry = entries[highlight]; if (entry) browseTo(entry.name); else void submit(); }
           }} />
-          <button type="button" disabled={busy || loading || !query.trim()} onClick={() => void submit()} className="rounded border px-2 py-1 text-xs">Add project ↵</button>
+          <button type="button" disabled={busy || loading || absent || !query.trim()} onClick={() => void submit()} className="rounded border px-2 py-1 text-xs">Add project ↵</button>
         </div>
         <div className="max-h-80 overflow-y-auto p-2">
           {error && <p role="alert" className="px-2 py-2 text-sm text-muted-foreground">{error}</p>}
           {loading && <p role="status" className="px-2 py-2 text-sm text-muted-foreground">Loading folders...</p>}
-          {!loading && !error && !result && query.trim() && <p className="px-2 py-2 text-sm text-muted-foreground">Press Enter to create this folder and add it as a project.</p>}
+          {!loading && absent && <p role="status" className="px-2 py-2 text-sm text-muted-foreground">This folder does not exist on this Mac. Create it first, then add it as a project.</p>}
           {(entries.length > 0 || path.canBrowseUp) && <div className="px-2 py-1.5 font-medium text-muted-foreground text-xs">Directories</div>}
           {path.canBrowseUp && <button type="button" className="block w-full rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent" onClick={() => { if (path.parentPath) setQuery(path.parentPath); setHighlight(-1); }}>↑ ..</button>}
           {entries.map((entry, i) => <button type="button" key={entry.fullPath} onMouseEnter={() => setHighlight(i)} onClick={() => browseTo(entry.name)} className={`flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm ${highlight === i ? 'bg-accent' : ''}`}><FolderIcon className="size-4 text-icon-muted" />{entry.name}</button>)}

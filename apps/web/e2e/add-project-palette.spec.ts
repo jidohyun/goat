@@ -69,7 +69,8 @@ test('retries a truncated listing with the typed prefix and handles browse failu
   await expect(page.getByRole('button', { name: 'Other', exact: true })).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => (window as unknown as { __goat2Fake: { received: { type: string; partialPath?: string }[] } }).__goat2Fake.received.some((f) => f.type === 'browse_directory' && f.partialPath === '~/Fo'))).toBe(true);
   await input.fill('~/missing/');
-  await expect(page.getByText('Press Enter to create this folder and add it as a project.')).toBeVisible();
+  await expect(page.getByText('This folder does not exist on this Mac. Create it first, then add it as a project.')).toBeVisible();
+  await expect(page.getByRole('button', { name: /Add project/ })).toBeDisabled();
   await expect(page.getByRole('alert')).toHaveCount(0);
   await input.fill('~/broken/');
   await expect(page.getByRole('alert')).toHaveText('Could not read directory.');
