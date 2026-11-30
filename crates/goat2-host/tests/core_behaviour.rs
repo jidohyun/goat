@@ -5077,6 +5077,112 @@ async fn a_fenced_thread_card_carries_the_fence_until_restart() {
     drop(keep);
 }
 
+/// C5-3 beyond the cards feed: a fenced child reads as fenced to its parent (thread_list and
+/// thread_read carry `fenced`) and leaves the fleet's work counters, though its stored card still
+/// says running.
+#[tokio::test]
+async fn a_fenced_child_reads_as_fenced_to_its_parent_and_stops_counting_as_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let fake = FakeEngine::new(manual());
+    let (inner, _) = LaneAStore::open(&path).unwrap();
+    let fail_type = Arc::new(std::sync::Mutex::new(None));
+    let store = FlakyStore {
+        inner,
+        fail: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        fail_type: fail_type.clone(),
+        folds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let stall = StallRecorder::open(&path).unwrap();
+    let host = Host::open(
+        opts(&path, 4),
+        Arc::new(store),
+        Arc::new(fake.clone()),
+        stall,
+    )
+    .unwrap();
+    host.set_mcp_url("http://127.0.0.1:1/mcp".into());
+    host.start(&[]).await.unwrap();
+    let t = T {
+        host,
+        fake,
+        _dir: Some(dir),
+    };
+    let parent = start_user_thread(&t, "fence-parent", Some("go")).await;
+    eventually("parent running", || running(&t, &parent)).await;
+    let me = caller(&t, &parent).await;
+    let child = child_id(
+        &t.host
+            .thread_start(
+                &me,
+                ThreadStartArgs {
+                    task: "child work".into(),
+                    ..Default::default()
+                },
+            )
+            .await,
+    );
+    eventually("child running", || running(&t, &child)).await;
+    let counted = |n: u32| t.host.fleet_work().is_some_and(|w| w.running == n);
+    eventually("both counted as running", || counted(2)).await;
+
+    // Only the child's request.opened fails to write: the child fences, the parent does not.
+    *fail_type.lock().unwrap() = Some("request.opened");
+    t.fake.emit(
+        &child,
+        goat2_host::engine::EngineEvent::RequestOpened {
+            turn_id: t.fake.active_turn(&child).unwrap(),
+            key: "key-fence-child".into(),
+            item_id: None,
+            kind: RequestKind::Approval,
+            summary: "Run the command?".into(),
+            item: None,
+        },
+    );
+    eventually("engine stopped", || shut_down(&t, &child)).await;
+    *fail_type.lock().unwrap() = None;
+    eventually("the fenced child stops counting", || counted(1)).await;
+    assert_eq!(
+        t.host.store().card(&child).unwrap().status,
+        goat2_contracts::ThreadStatus::Running,
+        "the stored card keeps its last written status"
+    );
+
+    let SurfaceResult::Ok { value: list } = t
+        .host
+        .thread_list(&me, goat2_host::api::ThreadListArgs::default())
+        .await
+    else {
+        panic!("thread_list failed");
+    };
+    let row = list["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["threadId"] == child.to_string())
+        .unwrap()
+        .clone();
+    assert_eq!(row["fenced"]["reason"], "log_write_failed", "{row}");
+    let SurfaceResult::Ok { value: read } = t
+        .host
+        .thread_read(
+            &me,
+            goat2_host::api::ThreadReadArgs {
+                thread_id: child.clone(),
+                before: None,
+                limit: None,
+            },
+        )
+        .await
+    else {
+        panic!("thread_read failed");
+    };
+    assert_eq!(read["card"]["fenced"], row["fenced"], "{read}");
+    // The parent is not fenced: its own row in a list has no fence and it still runs.
+    assert!(running(&t, &parent));
+    assert!(t.host.store().card(&parent).unwrap().fenced.is_none());
+}
+
 #[tokio::test]
 async fn a_session_signin_left_by_a_restart_is_closed() {
     let keep = tempfile::tempdir().unwrap();
