@@ -68,6 +68,12 @@ impl PeerAccess {
         });
     }
 
+    /// Nobody may read any more: every open stream closes (the service run that admitted them ended: this host left
+    /// its mesh or joined another, or the host stops).
+    pub fn close_all(&self) {
+        self.set_members(BTreeSet::new());
+    }
+
     pub fn peer_may(&self, node_id: &str, capability: PeerCapability) -> bool {
         match capability {
             PeerCapability::ReadCards => {

@@ -94,6 +94,10 @@ async fn session(host: &Arc<dyn WsHost>, node: &PenNode, options: WsOptions) -> 
     });
     let access = PeerAccess::new(first.self_id.clone());
     access.set_members(member_ids(&first));
+    // axum runs each accepted stream in its own task, so aborting the server does not end them: when this run ends
+    // (returned or aborted on shutdown), every stream it admitted closes through its access (review of 680b7738955,
+    // P1)
+    let _close = CloseOnDrop(access.clone());
     let mut listener: DeliveryListener = listen_deliveries(pin).await.map_err(|e| e.to_string())?;
     let mut registration: Registration = register(node, SERVICE, listener.port, &key)
         .await
@@ -132,6 +136,14 @@ async fn session(host: &Arc<dyn WsHost>, node: &PenNode, options: WsOptions) -> 
 
 fn member_ids(snapshot: &goat2_mesh::pen::Snapshot) -> BTreeSet<String> {
     snapshot.members.iter().map(|m| m.node_id.clone()).collect()
+}
+
+struct CloseOnDrop(Arc<PeerAccess>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close_all();
+    }
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);

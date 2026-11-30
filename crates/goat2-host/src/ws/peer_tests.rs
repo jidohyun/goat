@@ -175,3 +175,25 @@ async fn a_peer_stream_holds_a_bounded_number_of_card_subscriptions() {
         .unwrap();
     assert_eq!(next_frame(&mut ws).await.unwrap()["type"], "card_changed", "the same id replaces its subscription");
 }
+
+/// Review of 680b7738955, P1: when the service run that admitted a stream ends (this host left its mesh, joined
+/// another, or stops), its streams close even though axum runs each in its own task.
+#[tokio::test]
+async fn ending_the_run_closes_every_stream_it_admitted() {
+    let (_dir, host, _url) = setup().await;
+    let access = PeerAccess::new("self");
+    access.set_members(members(&["p", "q"]));
+    let streams = serve(&host, &access);
+    let mut p = dial(&streams, "p", PEER_CARDS_PATH).await.unwrap();
+    let mut q = dial(&streams, "q", PEER_CARDS_PATH).await.unwrap();
+    for ws in [&mut p, &mut q] {
+        ws.send(ClientMessage::Text(json!({"type":"subscribe_cards","subId":"c"}).to_string().into()))
+            .await
+            .unwrap();
+        assert_eq!(next_frame(ws).await.unwrap()["type"], "card_changed");
+        assert_eq!(next_frame(ws).await.unwrap()["type"], "cards_caught_up");
+    }
+    access.close_all();
+    assert_eq!(next_frame(&mut p).await, None);
+    assert_eq!(next_frame(&mut q).await, None);
+}
