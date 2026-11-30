@@ -162,6 +162,12 @@ pub const WORKSPACE_FILE_PATH_MAX_UTF16: usize = 512;
 pub const WORKSPACE_FILE_CONTENTS_MAX_BYTES: usize = 1024 * 1024;
 /// A file `version` (and `expectedVersion`): opaque, at most this many bytes.
 pub const WORKSPACE_FILE_VERSION_MAX_BYTES: usize = 128;
+/// `browse_directory` `partialPath` and `cwd`, in UTF-16 units after trimming (v1
+/// `FILESYSTEM_PATH_MAX_LENGTH`, filesystem.ts:4 @ 916b5ccc1b2).
+pub const BROWSE_PATH_MAX_UTF16: usize = 512;
+/// Entries in one `directoryBrowse` answer; past it the host sets `truncated` (GOAT 2; v1 had
+/// no bound).
+pub const BROWSE_ENTRIES_MAX: usize = 1000;
 /// `workspace_git_status` (lane P3-F): most changed paths one answer carries, and most UTF-8 bytes of
 /// paths among them (so the answer stays far under one frame). Past either the answer is
 /// `truncated`: the tree colours what it got.
