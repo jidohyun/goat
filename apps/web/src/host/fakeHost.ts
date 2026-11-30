@@ -128,6 +128,8 @@ function cascadeStamp(at: string): string {
 
 export class FakeHost implements Transport {
   state: ConnectionState = "connecting";
+  /** E2E-only injected directory replies; absent entries retain the demo's unavailable response. */
+  browseDirectories: Record<string, import("@goat2/contracts-rs").DirectoryBrowse> = {};
   /** Tests only: when set, mark_read is refused with this error code. */
   refuseMarkRead: string | null = null;
   private frameCbs = new Set<(f: HostFrame) => void>();
@@ -619,8 +621,11 @@ export class FakeHost implements Transport {
         this.phoneList = this.phoneList.filter((p) => !frame.phoneIds.includes(p.id));
         this.emitPhones();
         return this.ok();
-      case "browse_directory":
+      case "browse_directory": {
+        const directoryBrowse = this.browseDirectories[frame.partialPath];
+        if (directoryBrowse) return this.ok({ directoryBrowse });
         return this.fail("not_available", "Browsing the host's folders is not available in this demo.");
+      }
       case "open_machine":
       case "set_machine_interest":
         return frame.machine.nodeId === "demo-local"
