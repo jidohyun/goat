@@ -554,6 +554,30 @@ impl crate::engine::acp::SignInEnvironment for SignInValues {
     }
 }
 
+struct RegistryUsage(std::sync::Weak<Inner>);
+
+impl crate::engine::acp::RegistryUsageSink for RegistryUsage {
+    fn usage_epoch(&self, instance_id: &str) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(0, |inner| inner.providers.usage_epoch(instance_id))
+    }
+    fn record(&self, epoch: u64, usage: goat2_contracts::ProviderUsageSnapshot) {
+        if let Some(inner) = self.0.upgrade() {
+            let host = Host { inner };
+            host.inner.providers.record_probe_usage(&host, epoch, usage);
+        }
+    }
+    fn clear(&self, instance_id: &str, epoch: u64) {
+        if let Some(inner) = self.0.upgrade() {
+            let host = Host { inner };
+            host.inner
+                .providers
+                .clear_probe_usage(&host, instance_id, epoch);
+        }
+    }
+}
+
 impl Host {
     /// Build the host with one engine factory, registered as the `codex` driver (tests, and the
     /// host until more drivers are built in). See [Host::open_with_factories].
@@ -725,6 +749,7 @@ impl Host {
         // An env_var sign-in keeps its values as the instance's environment variables; a
         // sign-out removes them.
         registry.set_environment_store(Arc::new(SignInValues(Arc::downgrade(&self.inner))));
+        registry.set_usage_sink(Arc::new(RegistryUsage(Arc::downgrade(&self.inner))));
         let host = Arc::downgrade(&self.inner);
         // A probe that waited for consent ended: show its result.
         let finished = registry.probe_changes();
@@ -1647,6 +1672,15 @@ impl Host {
 
     pub(crate) fn runtime_of(&self, id: &ThreadId) -> Option<Runtime> {
         self.inner.runtime.lock().expect("runtime").get(id).cloned()
+    }
+
+    /// The start gate of a thread's starting run (engines that report TurnStarted): its state
+    /// and how many GOAT calls wait on it now (each waiting call holds one receiver); None when
+    /// no gate is open. Read-only; tests observe held calls with it instead of sleeping.
+    #[doc(hidden)]
+    pub fn start_gate_probe(&self, id: &ThreadId) -> Option<(GateState, usize)> {
+        let gate = self.runtime_of(id)?.start_gate?;
+        Some((gate.current(), gate.state.receiver_count()))
     }
 
     /// The stored card (which never holds wire-only fields) with the thread's in-memory fence
