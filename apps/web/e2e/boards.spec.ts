@@ -1494,6 +1494,27 @@ test("the bot home's Now strip lists what needs you first, at most three, and a 
   await expect(page.locator("[data-timeline]").first()).toHaveAttribute("data-timeline", id!);
 });
 
+test("the Now strip shows a running thread with Working when nothing needs you, and hides when nothing runs either (owner 2026-11-30)", async ({ page }) => {
+  await open(page, "2R-1");
+  const strip = page.locator("[data-now-strip]");
+  await expect(strip.locator("[data-now-item]")).toHaveCount(3);
+  // Everything that asked is answered, and one thread runs.
+  const setStatus = (onlyRunning: string | null) => page.evaluate((runningId) => {
+    const fake = (window as unknown as { __goat2Fake: { cardSubs: Set<string>; world: { threads: Record<string, { card: Record<string, unknown> }> }; emit: (f: unknown) => void } }).__goat2Fake;
+    for (const t of Object.values(fake.world.threads)) {
+      const card = { ...t.card, status: t.card.id === runningId ? "running" : "idle", needsYou: null, cardSeq: (t.card.cardSeq as number) + 100 };
+      for (const subId of fake.cardSubs) fake.emit({ type: "card_changed", subId, card });
+    }
+  }, onlyRunning);
+  await setStatus("t-billing");
+  await expect(strip.locator("[data-now-item]")).toHaveCount(1);
+  const running = strip.locator('[data-now-item="running"]');
+  await expect(running).toContainText("Working");
+  await expect(running).toHaveAttribute("data-now-thread", "t-billing");
+  await setStatus(null);
+  await expect(strip).toHaveCount(0);
+});
+
 test("a fenced bot thread takes nothing from bot home: the draft stays with the notice (lane C C5-3)", async ({ page }) => {
   await open(page, "2R-1");
   await page.evaluate(() => {
