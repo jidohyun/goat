@@ -409,6 +409,16 @@ async fn inbox_frames_answer_or_refuse_and_never_echo_a_secret() {
         );
         assert!(!conflict.to_string().contains("sentinel-secret-arguments"));
     }
+    // R-D forget_machine: not_available (passing) on a host without the mesh, the same on a resend.
+    for req in ["forget", "forget-same"] {
+        let frame = json!({"type":"forget_machine","reqId":req,"clientRequestId":"rd-forget","nodeId":"device-a"});
+        ws.send(Message::text(frame.to_string())).await.unwrap();
+        let res = until(&mut ws, &mut all, |f| {
+            f["type"] == "command_result" && f["reqId"] == req
+        })
+        .await;
+        assert_eq!(res["error"]["reason"], "not_available", "{res}");
+    }
 
     // Lane E's inbox feed: the host's open items at once (none on a fresh host).
     ws.send(Message::text(

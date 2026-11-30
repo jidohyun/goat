@@ -1605,10 +1605,16 @@ pub enum ClientFrame {
     /// machine row's MachineRef.nodeId (the device id: its binding and its link are dropped, its cards go with one
     /// machine-scoped reset) or an identity alert's machine.nodeId (the refused Pen node: the binding that blocked it
     /// and the alert are dropped). The machine is linked again on its next mesh hello. Answered by command_result
-    /// with an empty value; `not_available` on a host without the mesh, `not_found` when nothing is bound to or
-    /// refused for `nodeId`. Deduplicated by clientRequestId. A live link for that device id is closed, and its next dial re-checks
-    /// the hello; forgetting an honest, currently linked device is allowed (its next hello binds it again, first seen
-    /// wins).
+    /// with an empty value; `not_available` on a host without the mesh (passing: a resend with the same
+    /// clientRequestId runs again), `not_found` when nothing is bound to or refused for `nodeId` (replayed, like a
+    /// success). When one string names both a bound device and a refused node, the bound device wins. For a device id
+    /// its cached entry (last card, last seen) is dropped with the binding, its link closes and its cards go with one
+    /// machine-scoped reset; for five minutes only the Pen node that held it may bind it again, so its own next hello
+    /// re-binds it and a refused node still dialing cannot take it in the gap; identity alerts other nodes raised
+    /// against that device id stay until those nodes' next hello is decided. For a refused Pen node the person trusts
+    /// it: the device id it claimed is bound to it at once and its alert clears; the node that held the device id
+    /// loses its link and cards (one machine-scoped reset) and is refused, with an identity alert, on its next hello. Forgetting an honest,
+    /// currently linked device is allowed.
     #[serde(deserialize_with = "closed_forget_machine")]
     #[schemars(extend("additionalProperties" = false))]
     ForgetMachine {

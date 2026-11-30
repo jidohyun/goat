@@ -39,6 +39,10 @@ fn client_ids_are_nonempty_and_bounded_in_utf16() {
             vec!["reqId", "clientRequestId"],
         ),
         (
+            json!({"type":"forget_machine","reqId":"r","clientRequestId":"c","nodeId":"device-a"}),
+            vec!["reqId", "clientRequestId"],
+        ),
+        (
             json!({"type":"open_project_folder","reqId":"r","clientRequestId":"c","workspaceRoot":"/w"}),
             vec!["reqId", "clientRequestId"],
         ),
