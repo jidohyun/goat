@@ -55,8 +55,10 @@ pub enum Reason {
     ProviderNotFound,
     /// The provider's driver is not built into this host.
     DriverUnavailable,
-    /// No remote machine bound to or refused for that id (forget_machine, R-D).
+    /// No remote machine bound to that device id, or no identity alert for that node (R-D).
     MachineNotFound,
+    /// A remote machine's identity changed since the person saw it (trust_machine, R-D).
+    IdentityChanged,
     /// An external operation may have succeeded, so repeating it is unsafe.
     UnknownOutcome,
     Internal,
@@ -86,6 +88,7 @@ impl Reason {
             Self::ProviderNotFound => "provider_not_found",
             Self::DriverUnavailable => "driver_unavailable",
             Self::MachineNotFound => "machine_not_found",
+            Self::IdentityChanged => "identity_changed",
             Self::UnknownOutcome => "unknown_outcome",
             Self::Internal => "internal",
         }
@@ -105,9 +108,11 @@ impl Reason {
             Self::NotAllowed => AgentSurfaceErrorCode::PermissionDenied,
             Self::SteerRefused | Self::RunNotFound => AgentSurfaceErrorCode::FailedPrecondition,
             Self::ThreadRunning | Self::ResendHeld => AgentSurfaceErrorCode::FailedPrecondition,
-            Self::IdempotencyConflict | Self::NotQueued | Self::StaleRun | Self::NotesChanged => {
-                AgentSurfaceErrorCode::Conflict
-            }
+            Self::IdempotencyConflict
+            | Self::NotQueued
+            | Self::StaleRun
+            | Self::NotesChanged
+            | Self::IdentityChanged => AgentSurfaceErrorCode::Conflict,
             Self::ChildBudget => AgentSurfaceErrorCode::ResourceExhausted,
             Self::PayloadTooLarge | Self::InvalidRequest => AgentSurfaceErrorCode::InvalidRequest,
             Self::NotAvailable => AgentSurfaceErrorCode::Unavailable,

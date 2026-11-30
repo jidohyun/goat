@@ -79,6 +79,14 @@ impl Bindings {
         }
     }
 
+    pub fn node_of(&self, device: &str) -> Option<String> {
+        let c = self.lock();
+        c.bindings
+            .iter()
+            .find(|b| b.device_id == device)
+            .map(|b| b.pen_node_id.clone())
+    }
+
     pub fn device_of(&self, node: &str) -> Option<String> {
         let c = self.lock();
         c.bindings
@@ -207,50 +215,85 @@ fn empty() -> MeshCache {
 }
 
 /// Identity alerts, in host memory only, keyed by the refused Pen node; each remembers which device id the node
-/// claimed (host-side only, never shown) so forgetting the alert can drop the binding that blocked it.
+/// claimed (host-side, for trust_machine), why it was refused, and the holder: the machine this host has bound to
+/// that device id, from its own list (never from the refused peer).
 #[derive(Default)]
 pub struct IdentityAlerts {
-    by_node: Mutex<BTreeMap<String, String>>,
+    by_node: Mutex<BTreeMap<String, Raised>>,
+}
+
+#[derive(Debug, Clone)]
+struct Raised {
+    claimed: String,
+    reason: Refusal,
+    holder: Option<MachineRef>,
 }
 
 impl IdentityAlerts {
-    pub fn raise(&self, node: &str, claimed: &str) {
-        self.lock().insert(node.to_owned(), claimed.to_owned());
+    pub fn raise(&self, node: &str, claimed: &str, reason: Refusal, holder: Option<MachineRef>) {
+        self.lock().insert(
+            node.to_owned(),
+            Raised {
+                claimed: claimed.to_owned(),
+                reason,
+                holder,
+            },
+        );
     }
     pub fn clear(&self, node: &str) -> Option<String> {
-        self.lock().remove(node)
+        self.lock().remove(node).map(|r| r.claimed)
     }
     pub fn claimed(&self, node: &str) -> Option<String> {
-        self.lock().get(node).cloned()
+        self.lock().get(node).map(|r| r.claimed.clone())
     }
     /// The alerts, sorted by key (FleetSnapshot.alerts).
     pub fn list(&self) -> Vec<FleetAlert> {
         self.lock()
-            .keys()
-            .filter_map(|node| identity_alert(node))
+            .iter()
+            .filter_map(|(node, r)| identity_alert(node, &r.reason, r.holder.clone()))
             .collect()
     }
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Raised>> {
         self.by_node.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
-/// The identity alert for a refused node: fixed text, the node id, never anything the peer sent.
-pub fn identity_alert(node: &str) -> Option<FleetAlert> {
+/// The identity alert for a refused node: fixed text for its one reason, the node id, the host-known holder; never
+/// anything the peer sent.
+pub fn identity_alert(
+    node: &str,
+    reason: &Refusal,
+    holder: Option<MachineRef>,
+) -> Option<FleetAlert> {
     let machine: MachineRef =
         serde_json::from_value(serde_json::json!({"nodeId": node, "name": UNKNOWN_MACHINE}))
             .ok()?;
+    let detail = match reason {
+        Refusal::DeviceHeld { .. } => {
+            "Refused: the device id it named is bound to another Pen node"
+        }
+        Refusal::NodeChanged { .. } => "Refused: this Pen node named a different device id before",
+        Refusal::Full => "Refused: this host holds the most machines it can bind",
+    };
     Some(FleetAlert {
         kind: FleetAlertKind::Identity,
         tone: FleetAlertTone::Destructive,
         machine,
         key: format!("{node}:identity"),
         label: UNKNOWN_MACHINE.to_owned(),
-        detail: "Refused: this Pen node presented a device id another node holds, or a different one than before"
-            .to_owned(),
+        detail: detail.to_owned(),
         action: None,
         lines: None,
+        holder,
     })
+}
+
+/// What trust_machine did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    Done,
+    NoAlert,
+    Changed,
 }
 
 /// What a checked hello leads to.
@@ -267,6 +310,7 @@ pub fn decide(
     node: &str,
     hello: &PeerHello,
     now: &str,
+    holder_name: impl Fn(&str) -> Option<String>,
 ) -> Decision {
     match bindings.check_and_bind(&hello.machine.node_id, node, now) {
         Ok(()) => {
@@ -288,7 +332,16 @@ pub fn decide(
                     tracing::warn!(node, "mesh hello refused: the binding table is full")
                 }
             }
-            alerts.raise(node, &hello.machine.node_id);
+            // the holder: the machine bound to the claimed device id, named from this host's own member list
+            let claimed = &hello.machine.node_id;
+            let holder = match &refusal {
+                Refusal::DeviceHeld { holder } => holder_name(holder).and_then(|name| {
+                    serde_json::from_value(serde_json::json!({"nodeId": claimed, "name": name}))
+                        .ok()
+                }),
+                _ => None,
+            };
+            alerts.raise(node, claimed, refusal.clone(), holder);
             Decision::Refused(refusal)
         }
     }
@@ -337,7 +390,14 @@ impl CardSource for PenCardSource {
             Ok(_) => start_cards(socket, after).await,
             Err(crate::remote_links::HelloError::Identity) => {
                 tracing::warn!(node = %self.target.node_id, "mesh hello refused: the node named another device id");
-                self.alerts.raise(&self.target.node_id, &self.device);
+                self.alerts.raise(
+                    &self.target.node_id,
+                    &self.device,
+                    Refusal::NodeChanged {
+                        before: self.device.clone(),
+                    },
+                    None,
+                );
                 Err(LinkError::Refused)
             }
             Err(_) => Err(LinkError::Refused),
@@ -436,30 +496,48 @@ impl PenLinks {
         }
     }
 
-    /// forget_machine. A bound device id (a machine row; it wins when one string names both) drops its binding and
-    /// link (its cards go with one scoped reset); only its own node may bind it again for [FORGET_HOLD], which its
-    /// next hello does. A refused Pen node (an identity alert) is trusted: the device id it claimed is bound to it
-    /// now, the node that held it loses its link and cards and is refused on its next hello. Every member task
-    /// starts over. False when nothing matched.
-    pub fn forget(self: &Arc<Self>, node_id: &str) -> bool {
-        let device = if self.bindings.forget_device(node_id) {
-            Some(node_id.to_owned())
-        } else if let Some(claimed) = self.alerts.clear(node_id) {
-            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            self.bindings.rebind(&claimed, node_id, &now);
-            Some(claimed)
-        } else {
-            None
+    /// forget_machine: a bound device id drops its binding and link (its cards go with one scoped reset); only its own
+    /// node may bind it again for [FORGET_HOLD], which its next hello does. Never moves a device id to another node.
+    /// False when no such device id is bound.
+    pub fn forget(self: &Arc<Self>, device: &str) -> bool {
+        if !self.bindings.forget_device(device) {
+            return false;
+        }
+        self.links.remove(device);
+        self.restart_members();
+        true
+    }
+
+    /// trust_machine: bind the device id the person saw to the refused node, if that is still what the node claims
+    /// and the device id is still bound to another node (else Changed; NoAlert without an alert for the node).
+    pub fn trust(self: &Arc<Self>, pen_node: &str, device: &str) -> Trust {
+        let Some(claimed) = self.alerts.claimed(pen_node) else {
+            return Trust::NoAlert;
         };
-        let Some(device) = device else { return false };
-        self.links.remove(&device);
-        // restart every member task, so the holder and the refused node both dial and decide again
+        let holder = self.bindings.node_of(device);
+        if claimed != device || holder.is_none() || holder.as_deref() == Some(pen_node) {
+            return Trust::Changed;
+        }
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        self.bindings.rebind(device, pen_node, &now);
+        self.alerts.clear(pen_node);
+        self.links.remove(device);
+        self.restart_members();
+        Trust::Done
+    }
+
+    fn restart_members(self: &Arc<Self>) {
         let mut held = self.members.lock().unwrap_or_else(|p| p.into_inner());
         for (_, m) in held.iter_mut() {
             m.task.abort();
             m.task = tokio::spawn(member(self.clone(), m.info.clone()));
         }
-        true
+    }
+
+    /// The member list's name for a Pen node (the holder of an identity alert).
+    fn member_name(&self, node: &str) -> Option<String> {
+        let held = self.members.lock().unwrap_or_else(|p| p.into_inner());
+        held.get(node).map(|m| m.info.name.clone())
     }
 
     pub fn alerts(&self) -> Vec<FleetAlert> {
@@ -513,7 +591,15 @@ async fn member(links: Arc<PenLinks>, info: SnapshotMember) {
         match probe.await {
             Some(hello) => {
                 let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                match decide(&links.bindings, &links.alerts, &info.node_id, &hello, &now) {
+                let names = |node: &str| links.member_name(node);
+                match decide(
+                    &links.bindings,
+                    &links.alerts,
+                    &info.node_id,
+                    &hello,
+                    &now,
+                    names,
+                ) {
                     Decision::Link(_) => continue,
                     Decision::Refused(_) => tokio::time::sleep(REFUSED_RETRY).await,
                 }
