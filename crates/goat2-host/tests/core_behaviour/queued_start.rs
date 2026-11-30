@@ -228,3 +228,31 @@ async fn a_stop_while_the_pick_waits_keeps_every_input_queued() {
     eventually("second turn", || turns(&t, &id).len() == 2).await;
     assert_eq!(turns(&t, &id)[1], vec![a.to_string()]);
 }
+
+/// A Stop hold restored after a restart (the persisted held queue) still lets queued_run.start
+/// start the one selected input; the hold stays for the rest.
+#[tokio::test]
+async fn a_hold_restored_after_a_restart_still_starts_the_selected_input_alone() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().to_path_buf();
+    let (id, [a, b, c]) = first_generation(path.clone(), |t| {
+        Box::pin(async move { stopped_with_three(&t, "qs-restart").await })
+    });
+    let t = open_at(&path, None, FakeEngine::new(manual()), 2).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(turns(&t, &id).is_empty(), "held across the restart");
+    assert_eq!(queued(&t, &id), [a.clone(), b.clone(), c.clone()]);
+    start(&t, &id, &b).await.unwrap();
+    eventually("b runs", || turns(&t, &id).len() == 1).await;
+    assert_eq!(turns(&t, &id)[0], vec![b.to_string()], "b alone");
+    t.fake.finish_turn(&id, "done");
+    eventually("b finished", || count(&t, &id, "run.finished") == 2).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        turns(&t, &id).len(),
+        1,
+        "the restored hold stays for the rest"
+    );
+    assert_eq!(queued(&t, &id), [a, c]);
+    drop(keep);
+}
