@@ -4,7 +4,7 @@
 // pretends an engine ran: a demo run answers that no engine is connected.
 import type { ConnectionState, Transport } from "./transport.ts";
 import { isKnownTurnItem } from "@goat2/contracts-rs";
-import type { FleetSnapshot, Project, ThreadWorkspace, WorkspaceStrategy } from "@goat2/contracts-rs";
+import type { FleetSnapshot, PhoneInvite, PhoneRow, Project, ThreadWorkspace, WorkspaceStrategy } from "@goat2/contracts-rs";
 import type { FakeProviders } from "./fakeProviders.ts";
 import { FakeTerminals } from "./fakeTerminals.ts";
 import { listFakeRefs, type FakeRepo } from "./fakeRefs.ts";
@@ -12,7 +12,7 @@ import { createProject, deleteProject, openProjectFolder, updateProject, type Pr
 import { demoFolderExists, demoListing } from "./fakeWorkspace.ts";
 import type { ServerProviderEntry } from "../providers/wire.ts";
 import type {
-  BotProfile, ClientFrame, CommandResult, CommandValue, HostFrame, HostSettings, LogLine, ThreadCard, TurnItem,
+  BotProfile, ClientFrame, CommandResult, CommandValue, GlobalSkillEntry, HostFrame, HostSettings, LogLine, McpSecretSlot, McpServerConfig, ThreadCard, TurnItem,
 } from "./wire.ts";
 
 type Ev = LogLine extends infer L ? (L extends LogLine ? Omit<L, "v" | "seq" | "at"> : never) : never;
@@ -46,6 +46,10 @@ export interface FakeWorld {
   /** list_refs: repository folder (absolute) -> its refs. Any other folder answers isRepo: false, as the real host does
    * for a folder outside a repository. */
   refs?: Record<string, FakeRepo>;
+  /** W4-3 global skills directory shown by rescan_global_skills in demo/tests. */
+  globalSkillsDir?: string;
+  /** W4-3 initial global skills served by rescan_global_skills / remove_global_skill. */
+  globalSkills?: GlobalSkillEntry[];
 }
 export interface FakeOptions {
   /** "never": the socket stays connecting (send-first scenes). */
@@ -90,6 +94,16 @@ export function redactFrame(frame: ClientFrame): ClientFrame {
     if (frame.config) out.config = Object.fromEntries(Object.entries(frame.config).map(([k, v]) => [k, v === null ? null : "<redacted>"]));
     return out;
   }
+  if (frame.type === "upsert_mcp_server") {
+    // MCP env/headers carry write-only secrets: keep keys and kinds only.
+    const redactEntries = (entries: Record<string, unknown> | undefined) =>
+      Object.fromEntries(Object.entries(entries ?? {}).map(([k]) => [k, { kind: "keep" as const }]));
+    const server =
+      frame.server.transport === "stdio"
+        ? { ...frame.server, env: redactEntries(frame.server.env) }
+        : { ...frame.server, headers: redactEntries(frame.server.headers) };
+    return { ...frame, server };
+  }
   return frame;
 }
 
@@ -121,6 +135,9 @@ export class FakeHost implements Transport {
   private cardSubs = new Set<string>();
   private threadSubs = new Map<string, string>(); // subId -> threadId
   private providerSubs = new Map<string, () => void>(); // subId -> stop
+  private providerSubEmitters = new Map<string, (list: ServerProviderEntry[]) => void>();
+  private lastProviders: ServerProviderEntry[] = [];
+  private deletedProviders = new Set<string>();
   private settingsSubs = new Set<string>();
   private projectSubs = new Set<string>();
   private hostStatusSubs = new Set<string>();
@@ -131,7 +148,16 @@ export class FakeHost implements Transport {
     // v1's default background model (HostSettings.textGenerationModelSelection).
     textGenerationModelSelection: { instanceId: "codex", model: "gpt-6-luna", options: [{ id: "reasoningEffort", value: "low" }] },
     threadTitleInstructions: "",
+    disabledGlobalSkills: [],
+    agentToolListing: "core",
+    enableAgentThemeWrites: false,
+    disabledBuiltInSkills: [],
+    mcpServers: {},
   };
+  /** In-memory secret store for FakeHost external MCP servers (never emitted on settings frames). */
+  private mcpSecrets = new Map<string, string>();
+  private globalSkillsDir = "/demo/.goat/skills";
+  private globalSkills: GlobalSkillEntry[] = [];
   readonly terminals = new FakeTerminals({
     schedule: (run) => this.schedule(run),
     deliver: (frame) => this.deliver(frame),
@@ -149,6 +175,8 @@ export class FakeHost implements Transport {
 
   constructor(world: FakeWorld, opts: FakeOptions = {}) {
     this.world = world;
+    if (world.globalSkillsDir !== undefined) this.globalSkillsDir = world.globalSkillsDir;
+    if (world.globalSkills !== undefined) this.globalSkills = world.globalSkills.map((s) => ({ ...s }));
     this.opts = { connect: "open", latency: 0, runStepMs: 400, startDelayMs: 0, now: () => new Date().toISOString(), ...opts };
     if (this.opts.connect === "open") setTimeout(() => this.setState("open"), 0);
     if (typeof window !== "undefined") (window as unknown as { __goat2FakeHost?: FakeHost }).__goat2FakeHost = this; // e2e reaches the demo host
@@ -164,6 +192,41 @@ export class FakeHost implements Transport {
    * nodes, one claiming that machine's device id (holder) and one with no holder. The demo still answers trust_machine
    * and forget_machine not_available. */
   private fleetAlerts = false;
+
+  /** R-D phones as goat2-host serves them (e2e/fleet.spec.ts): host_status.phones, the list, one live invite, waiting
+   * pairings. Off until servePhones(), as on a host without Pen. */
+  private phonesServed = false;
+  private phoneSubs = new Set<string>();
+  private phoneList: PhoneRow[] = [];
+  private phoneInvite: PhoneInvite | null = null;
+  private phonePairings = new Map<string, { inviteId: string; name: string; platform: string; code: string; expiresAt: string }>();
+  private phoneSeq = 0;
+  private phoneId(prefix: string) { return (prefix + "a".repeat(26)).slice(0, 25) + "abcdefghijklmnopqrstuvwxyz234567"[++this.phoneSeq % 32]; }
+  servePhones() {
+    this.phonesServed = true;
+    for (const subId of this.hostStatusSubs) this.emitHostStatus(subId);
+  }
+  /** A phone scanned the live QR: it waits for the person with its code. */
+  scanPhoneInvite(name: string, platform: string, code: string) {
+    if (this.phoneInvite === null) throw new Error("no live invite");
+    const pairingId = this.phoneId("pair");
+    const pairing = { inviteId: this.phoneInvite.inviteId, name, platform, code, expiresAt: this.phoneInvite.expiresAt };
+    this.phonePairings.set(pairingId, pairing);
+    for (const subId of this.phoneSubs) this.emit({ type: "phone_pairing", subId, pairingId, ...pairing });
+  }
+  private emitPhones() { for (const subId of this.phoneSubs) this.emit({ type: "phones", subId, phones: [...this.phoneList].sort((a, b) => a.id.localeCompare(b.id)) }); }
+  private endPairing(pairingId: string, outcome: "accepted" | "declined") {
+    this.phonePairings.delete(pairingId);
+    for (const subId of this.phoneSubs) this.emit({ type: "phone_pairing_ended", subId, pairingId, outcome });
+  }
+  private emitHostStatus(subId: string) {
+    const since = this.opts.now();
+    this.emit({ type: "host_status", subId,
+      pressure: { level: "ok", since, reasons: [], loadPerCore: null, eventLoopDelayMs: null },
+      disk: { level: "ok", since, availableBytes: 0, totalBytes: 0 },
+      admission: { running: 0, waiting: 0, waitingThreadIds: [], maxRuns: null },
+      ...(this.phonesServed ? { phones: { max: 8 } } : {}) });
+  }
   raiseIdentityAlerts() {
     this.fleetAlerts = true;
     for (const subId of this.fleetSubs) this.emit({ type: "fleet", subId, snapshot: this.fleetSnapshot() });
@@ -196,7 +259,7 @@ export class FakeHost implements Transport {
   close() { this.closed = true; this.drop(); }
   /** Tests: drop the connection (frames in flight are lost). */
   drop() {
-    this.cardSubs.clear(); this.threadSubs.clear(); this.projectSubs.clear(); this.hostStatusSubs.clear(); this.fleetSubs.clear(); this.terminals.resetConnection();
+    this.cardSubs.clear(); this.threadSubs.clear(); this.projectSubs.clear(); this.hostStatusSubs.clear(); this.fleetSubs.clear(); this.phoneSubs.clear(); this.terminals.resetConnection();
     this.setState("closed");
   }
   reconnect() { this.setState("open"); }
@@ -260,10 +323,12 @@ export class FakeHost implements Transport {
         this.terminals.unsubscribe(frame.subId);
         this.providerSubs.get(frame.subId)?.();
         this.providerSubs.delete(frame.subId);
+        this.providerSubEmitters.delete(frame.subId);
         this.settingsSubs.delete(frame.subId);
         this.projectSubs.delete(frame.subId);
         this.hostStatusSubs.delete(frame.subId);
         this.fleetSubs.delete(frame.subId);
+        this.phoneSubs.delete(frame.subId);
         return;
       // The demo host has no inbox items or bot attention events; settings are served from memory.
       case "subscribe_inbox":
@@ -274,15 +339,11 @@ export class FakeHost implements Transport {
         return;
       case "subscribe_settings":
         this.settingsSubs.add(frame.subId);
-        this.emit({ type: "settings", subId: frame.subId, settings: this.settings });
+        this.emit({ type: "settings", subId: frame.subId, settings: this.settings, externalMcpInjectionEnabled: false });
         return;
       case "subscribe_host_status": {
         this.hostStatusSubs.add(frame.subId);
-        const since = this.opts.now();
-        this.emit({ type: "host_status", subId: frame.subId,
-          pressure: { level: "ok", since, reasons: [], loadPerCore: null, eventLoopDelayMs: null },
-          disk: { level: "ok", since, availableBytes: 0, totalBytes: 0 },
-          admission: { running: 0, waiting: 0, waitingThreadIds: [], maxRuns: null } });
+        this.emitHostStatus(frame.subId);
         return;
       }
       case "subscribe_fleet": {
@@ -317,7 +378,11 @@ export class FakeHost implements Transport {
       case "subscribe_providers": {
         // Provider scenes serve fakeProviders.ts; a world without one has no provider instances (empty state).
         const subId = frame.subId;
-        const emitList = (providers: ServerProviderEntry[]) => this.emit({ type: "providers", subId, providers });
+        const emitList = (providers: ServerProviderEntry[]) => {
+          this.lastProviders = providers;
+          this.emit({ type: "providers", subId, providers: providers.filter((e) => !this.deletedProviders.has(e.instanceId)) });
+        };
+        this.providerSubEmitters.set(subId, emitList);
         if (this.world.providers) this.providerSubs.set(subId, this.world.providers.onList(emitList));
         else emitList([]);
         return;
@@ -335,6 +400,17 @@ export class FakeHost implements Transport {
       case "terminal_resize":
       case "terminal_input":
         this.terminals.input(frame);
+        return;
+      case "subscribe_phones":
+        if (!this.phonesServed) {
+          // the real host answers the same until it serves phones (R-D; host_status.phones says when it does)
+          this.emit({ type: "error", subId: frame.subId, code: "not_available", message: "Phones are not available in this demo." });
+          return;
+        }
+        // R-D: the whole list, then every pairing still waiting.
+        this.phoneSubs.add(frame.subId);
+        this.emit({ type: "phones", subId: frame.subId, phones: [...this.phoneList] });
+        for (const [pairingId, pairing] of this.phonePairings) this.emit({ type: "phone_pairing", subId: frame.subId, pairingId, ...pairing });
         return;
       case "resync_item":
       case "pong":
@@ -524,6 +600,27 @@ export class FakeHost implements Transport {
       case "forget_machine":
       case "trust_machine":
         return this.fail("not_available", "Remote machines are not available in this demo.");
+      case "create_phone_invite":
+        if (!this.phonesServed) return this.fail("not_available", "Phones are not available in this demo.");
+        this.phoneInvite = { inviteId: `demo-invite-${String(++this.phoneSeq).padStart(4, "0")}`, qr: "goat-pair-demo", expiresAt: new Date(Date.now() + 600_000).toISOString() };
+        return this.ok({ phoneInvite: this.phoneInvite });
+      case "answer_phone_pairing":
+        if (!this.phonesServed) return this.fail("not_available", "Phones are not available in this demo.");
+        {
+          const pairing = this.phonePairings.get(frame.pairingId);
+          if (!pairing) return this.unavailable("pairing_not_found", "not_found", "No such pairing waits.");
+          if (frame.accept) this.phoneList.push({ id: this.phoneId("phone"), name: pairing.name, platform: pairing.platform, pairedAt: this.opts.now(), connected: true });
+          this.endPairing(frame.pairingId, frame.accept ? "accepted" : "declined");
+          if (frame.accept) this.emitPhones();
+          return this.ok();
+        }
+      case "remove_phones":
+        if (!this.phonesServed) return this.fail("not_available", "Phones are not available in this demo.");
+        this.phoneList = this.phoneList.filter((p) => !frame.phoneIds.includes(p.id));
+        this.emitPhones();
+        return this.ok();
+      case "browse_directory":
+        return this.fail("not_available", "Browsing the host's folders is not available in this demo.");
       case "open_machine":
       case "set_machine_interest":
         return frame.machine.nodeId === "demo-local"
@@ -771,7 +868,12 @@ export class FakeHost implements Transport {
         if (main?.archivedAt) return this.fail("not_allowed", "Unarchive the main thread before opening a new side chat.");
         const modelSelection = frame.modelSelection ?? main?.engine.modelSelection;
         if (!modelSelection) return this.fail("invalid_request", "modelSelection is required");
-        const card = blankCard(id, frame.kind, frame.title ?? (main ? `Side chat: ${main.title}` : "New thread"), now, { botId: frame.botId ?? null, parent: frame.parent ? { threadId: frame.parent, byItemId: "user" } : null, model: modelSelection.model, cwd: frame.cwd ?? main?.engine.cwd ?? "~" });
+        // C5-22 / P5-W (goat2 0f9c7ad): the project the thread belongs to; its folder unless a cwd is given.
+        const project = frame.projectId === undefined ? undefined : this.liveProjects().find((p) => p.id === frame.projectId);
+        if (frame.projectId !== undefined && project === undefined) return { type: "command_result", ok: false, error: { code: "not_found", reason: "project_not_found", message: "No such project.", retryable: false } };
+        if (project?.archivedAt) return { type: "command_result", ok: false, error: { code: "failed_precondition", reason: "project_archived", message: "This project is archived.", retryable: false } };
+        const card = blankCard(id, frame.kind, frame.title ?? (main ? `Side chat: ${main.title}` : "New thread"), now, { botId: frame.botId ?? null, parent: frame.parent ? { threadId: frame.parent, byItemId: "user" } : null, model: modelSelection.model, cwd: frame.cwd ?? project?.workspaceRoot ?? main?.engine.cwd ?? "~" });
+        if (project) card.projectId = project.id;
         if (main) card.sideChatOf = main.id;
         card.engine = { ...card.engine, providerInstanceId: modelSelection.instanceId, modelSelection, runtimeMode: frame.runtimeMode ?? main?.engine.runtimeMode ?? card.engine.runtimeMode };
         if (frame.workspaceStrategy !== undefined) {
@@ -781,7 +883,7 @@ export class FakeHost implements Transport {
         }
         const t: FakeThread = { card, lines: [] };
         this.world.threads[id] = t;
-        this.append(t, { type: "thread.created", kind: frame.kind, title: card.title, projectId: null, botId: card.botId, parent: card.parent, ...(main ? { sideChatOf: main.id } : {}), engine: card.engine, followUpMode: card.followUpMode });
+        this.append(t, { type: "thread.created", kind: frame.kind, title: card.title, projectId: project?.id ?? null, botId: card.botId, parent: card.parent, ...(main ? { sideChatOf: main.id } : {}), engine: card.engine, followUpMode: card.followUpMode });
         if (frame.text) {
           const inputId = `in-${frame.clientRequestId}`;
           this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: "followup", text: frame.text, clientRequestId: frame.clientRequestId });
@@ -821,7 +923,11 @@ export class FakeHost implements Transport {
       case "get_turn_item": {
         const t = this.world.threads[frame.threadId];
         if (!t) return this.fail("thread_not_found", "No such thread.");
-        const item = t.lines.flatMap((l) => (l.type === "item.completed" && l.item.id === frame.itemId ? [l.item] : []))[0];
+        // As the real host (C5-27, lane E goat2 ad93259): with runId exactly that run's item.completed of the id, else the
+        // newest; an engine may reuse an item id in later runs.
+        const copies = t.lines.flatMap((l) => (l.type === "item.completed" && l.item.id === frame.itemId && (frame.runId === undefined || l.runId === frame.runId) ? [l.item] : []));
+        const item = copies.at(-1);
+        if (!item && frame.runId !== undefined) return this.unavailable("request_not_found", "not_found", "That run has no such item.");
         if (!item) return this.unavailable("item_not_found", "not_found", "No such item.");
         // As the real host: an omitted output it cannot read back (no engine detail) is not available.
         if ((item as { outputOmitted?: boolean }).outputOmitted === true && t.details?.[item.id] === undefined) {
@@ -842,10 +948,31 @@ export class FakeHost implements Transport {
       case "search_acp_registry":
       case "prepare_acp_registry_agent":
       case "set_provider_instance": {
+        if (frame.type === "set_provider_instance") this.deletedProviders.delete(frame.instanceId);
         // Provider scenes answer from fakeProviders.ts; without a provider world the demo host says it does not serve them.
         const outcome = this.world.providers?.run(frame);
         if (!outcome) return this.unavailable("fake_host_unsupported", "unavailable", `The demo host does not serve ${frame.type}.`);
         return outcome.ok ? this.ok(outcome.value) : { type: "command_result", ok: false, error: outcome.error };
+      }
+      case "delete_provider_instance": {
+        if (!this.world.providers) return this.unavailable("fake_host_unsupported", "unavailable", `The demo host does not serve ${frame.type}.`);
+        if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(frame.instanceId)) {
+          return { type: "command_result", ok: false, error: { code: "invalid_request", reason: "invalid_request", message: "instanceId must start with a letter and use only letters, digits, '_' or '-' (at most 64)", retryable: false } };
+        }
+        let current = this.lastProviders;
+        if (current.length === 0) {
+          this.world.providers.onList((list) => { current = list; })();
+        }
+        const existing = current.find((e) => e.instanceId === frame.instanceId && !this.deletedProviders.has(e.instanceId));
+        if (!existing) {
+          return { type: "command_result", ok: false, error: { code: "not_found", reason: "provider_not_found", message: `No provider instance ${frame.instanceId}.`, retryable: false } };
+        }
+        if (existing.driver !== "acpRegistry" && existing.instanceId === existing.driver) {
+          return { type: "command_result", ok: false, error: { code: "invalid_request", reason: "invalid_request", message: `The built-in ${existing.driver} provider cannot be deleted. Disable it instead.`, retryable: false } };
+        }
+        this.deletedProviders.add(frame.instanceId);
+        for (const emitList of this.providerSubEmitters.values()) emitList(current);
+        return this.ok({});
       }
       case "update_settings": {
         // Instructions are trimmed and at most 4096 UTF-16 units after trimming (JS length counts UTF-16 units);
@@ -857,8 +984,126 @@ export class FakeHost implements Transport {
         if (frame.newWorktreesStartFromOrigin !== undefined) this.settings = { ...this.settings, newWorktreesStartFromOrigin: frame.newWorktreesStartFromOrigin };
         if (frame.textGenerationModelSelection !== undefined) this.settings = { ...this.settings, textGenerationModelSelection: frame.textGenerationModelSelection };
         if (instructions !== undefined) this.settings = { ...this.settings, threadTitleInstructions: instructions };
-        for (const subId of this.settingsSubs) this.emit({ type: "settings", subId, settings: this.settings });
+        if (frame.disabledGlobalSkills !== undefined) this.settings = { ...this.settings, disabledGlobalSkills: [...frame.disabledGlobalSkills] };
+        if (frame.agentToolListing !== undefined) this.settings = { ...this.settings, agentToolListing: frame.agentToolListing };
+        if (frame.enableAgentThemeWrites !== undefined) this.settings = { ...this.settings, enableAgentThemeWrites: frame.enableAgentThemeWrites };
+        if (frame.disabledBuiltInSkills !== undefined) this.settings = { ...this.settings, disabledBuiltInSkills: [...frame.disabledBuiltInSkills] };
+        for (const subId of this.settingsSubs) this.emit({ type: "settings", subId, settings: this.settings, externalMcpInjectionEnabled: false });
         return this.ok({});
+      }
+      case "upsert_mcp_server": {
+        if (frame.name.toLowerCase() === "goat") {
+          return this.fail("invalid_request", "The name 'goat' is reserved for GOAT's built-in MCP server.");
+        }
+        if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(frame.name)) {
+          return this.fail("invalid_request", "Name must start with a lowercase letter or number and contain at most 40 lowercase letters, numbers, or hyphens.");
+        }
+        const existing = this.settings.mcpServers[frame.name];
+        const stageSecrets = (
+          kind: "env" | "header",
+          entries: Record<string, { kind: "keep" } | { kind: "value"; value: string } | { kind: "reference"; reference: { provider: string; reference: string } }>,
+          existingSlots: Record<string, McpSecretSlot> | undefined,
+        ): Record<string, McpSecretSlot> | string => {
+          const slots: Record<string, McpSecretSlot> = {};
+          const keyRe = kind === "env" ? /^[A-Za-z_][A-Za-z0-9_]*$/ : /^[A-Za-z0-9-]{1,64}$/;
+          for (const [k, v] of Object.entries(entries)) {
+            if (!keyRe.test(k)) return `Invalid ${kind === "env" ? "environment variable" : "HTTP header"} name.`;
+            const storeKey = `${frame.name}:${kind}:${k}`;
+            if (v.kind === "keep" || (v.kind === "value" && v.value === "\u2022\u2022\u2022\u2022\u2022\u2022")) {
+              const prev = existingSlots?.[k];
+              if (!prev || !this.mcpSecrets.has(storeKey)) {
+                return `Cannot keep secret for '${k}': no existing secret is stored.`;
+              }
+              slots[k] = prev;
+            } else if (v.kind === "value") {
+              this.mcpSecrets.set(storeKey, v.value);
+              slots[k] = { hasValue: true, source: "stored" };
+            } else {
+              this.mcpSecrets.set(storeKey, JSON.stringify(v.reference));
+              slots[k] = { hasValue: true, source: "reference", referenceProvider: v.reference.provider };
+            }
+          }
+          return slots;
+        };
+        let nextConfig: McpServerConfig;
+        if (frame.server.transport === "stdio") {
+          if (!frame.server.command.trim()) return this.fail("invalid_request", "Command must not be empty.");
+          const existingSlots = existing?.transport === "stdio" ? existing.env : undefined;
+          const slots = stageSecrets("env", frame.server.env ?? {}, existingSlots);
+          if (typeof slots === "string") return this.fail("invalid_request", slots);
+          nextConfig = { transport: "stdio", enabled: frame.server.enabled ?? true, command: frame.server.command, args: frame.server.args ?? [], env: slots };
+        } else {
+          try {
+            const raw = frame.server.url;
+            const parsed = new URL(raw);
+            const loopback = parsed.hostname === "localhost" || parsed.hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/.test(parsed.hostname);
+            const hasUserAt = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(raw.trim().replace(/[\t\n\r]/g, "").replaceAll("\\", "/"));
+            if (!((parsed.protocol === "https:" || (parsed.protocol === "http:" && loopback)) && !hasUserAt && !parsed.username && !parsed.password && !raw.includes("?") && !raw.includes("#"))) {
+              throw new Error("bad url");
+            }
+          } catch {
+            return this.fail("invalid_request", "URL must use HTTPS or loopback HTTP (localhost, 127.x.y.z, [::1]), without credentials, query, or fragment.");
+          }
+          const existingSlots = existing?.transport === "http" ? existing.headers : undefined;
+          const slots = stageSecrets("header", frame.server.headers ?? {}, existingSlots);
+          if (typeof slots === "string") return this.fail("invalid_request", slots);
+          nextConfig = { transport: "http", enabled: frame.server.enabled ?? true, url: frame.server.url, headers: slots };
+        }
+        // Delete stale in-memory secrets for removed keys or switched transport.
+        const activeKeys = new Set(
+          Object.keys(nextConfig.transport === "stdio" ? nextConfig.env : nextConfig.headers).map(
+            (k) => `${frame.name}:${nextConfig.transport === "stdio" ? "env" : "header"}:${k}`,
+          ),
+        );
+        for (const key of [...this.mcpSecrets.keys()]) {
+          if (key.startsWith(`${frame.name}:`) && !activeKeys.has(key)) this.mcpSecrets.delete(key);
+        }
+        this.settings = { ...this.settings, mcpServers: { ...this.settings.mcpServers, [frame.name]: nextConfig } };
+        for (const subId of this.settingsSubs) this.emit({ type: "settings", subId, settings: this.settings, externalMcpInjectionEnabled: false });
+        return this.ok({ mcpServer: nextConfig });
+      }
+      case "remove_mcp_server": {
+        if (frame.name.toLowerCase() === "goat") {
+          return this.fail("invalid_request", "The name 'goat' is reserved for GOAT's built-in MCP server.");
+        }
+        if (!(frame.name in this.settings.mcpServers)) {
+          return this.unavailable("mcp_server_not_found", "not_found", `No MCP server named '${frame.name}'.`);
+        }
+        const nextServers = { ...this.settings.mcpServers };
+        delete nextServers[frame.name];
+        for (const key of [...this.mcpSecrets.keys()]) {
+          if (key.startsWith(`${frame.name}:`)) this.mcpSecrets.delete(key);
+        }
+        this.settings = { ...this.settings, mcpServers: nextServers };
+        for (const subId of this.settingsSubs) this.emit({ type: "settings", subId, settings: this.settings, externalMcpInjectionEnabled: false });
+        return this.ok({});
+      }
+      case "rescan_global_skills": {
+        const disabled = new Set(this.settings.disabledGlobalSkills);
+        const skills = this.globalSkills.map((s) => ({ ...s, enabled: !disabled.has(s.name) }));
+        return this.ok({ globalSkills: { globalSkillsDir: this.globalSkillsDir, skills } });
+      }
+      case "remove_global_skill": {
+        const prefix = "goat:";
+        const folder = frame.name.startsWith(prefix) ? frame.name.slice(prefix.length) : "";
+        if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(folder)) {
+          return this.fail("invalid_request", "Invalid global skill name");
+        }
+        const before = this.globalSkills.length;
+        this.globalSkills = this.globalSkills.filter((s) => s.name !== frame.name);
+        if (this.globalSkills.length === before) {
+          return this.unavailable("skill_not_found", "not_found", "Skill not found");
+        }
+        if (this.settings.disabledGlobalSkills.includes(frame.name)) {
+          this.settings = {
+            ...this.settings,
+            disabledGlobalSkills: this.settings.disabledGlobalSkills.filter((n) => n !== frame.name),
+          };
+          for (const subId of this.settingsSubs) this.emit({ type: "settings", subId, settings: this.settings, externalMcpInjectionEnabled: false });
+        }
+        const disabled = new Set(this.settings.disabledGlobalSkills);
+        const skills = this.globalSkills.map((s) => ({ ...s, enabled: !disabled.has(s.name) }));
+        return this.ok({ globalSkills: { globalSkillsDir: this.globalSkillsDir, skills } });
       }
       case "answer_secret_request":
         // Refused in command() before the dedupe cache; never reached.

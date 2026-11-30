@@ -4,6 +4,7 @@
 mod control;
 mod dial;
 mod home;
+mod invite;
 mod key;
 mod listener;
 mod proof;
@@ -11,17 +12,22 @@ mod service;
 mod snapshot;
 
 pub use control::{
-    ControlError, Registration, RegistrationEvent, ReportError, TrafficReport, connect, register,
-    report_traffic,
+    ControlError, InviteWas, OpError, Registration, RegistrationEvent, ReportError, TrafficReport,
+    connect, register, register_on, report_traffic,
 };
 pub use dial::{OpenError, READY_DEADLINE, ServiceStream, ServiceTarget, open_service};
 pub use home::{NodeError, PenChannel, PenNode};
+pub use invite::{
+    InviteSecret, PAIR_QR_VERSION, PairQrError, invite_id, invite_psk, pair_code,
+    pair_code_from_sas, pair_link, pair_qr,
+};
 pub use key::{ServiceKey, decode_key32, encode_key32, valid_service_name};
 pub use listener::{Delivery, DeliveryListener, LiveStream, listen_deliveries};
 pub use proof::{DELIVERY_DEADLINE, DeliveryPin, ProofError, ProvenDelivery, prove_delivery};
 pub use service::{
-    SERVICE_LINE1_CAP, SERVICE_LINE3_CAP, ServiceCaller, ServiceIdentity, ServiceLineError,
-    ServicePin, parse_service_hello, service_answer, verify_service_identity,
+    SERVICE_LINE1_CAP, SERVICE_LINE3_CAP, ServiceCaller, ServiceClient, ServiceFrom,
+    ServiceIdentity, ServiceLineError, ServicePairing, ServicePin, parse_service_hello,
+    service_answer, verify_service_identity,
 };
 pub use snapshot::{
     SNAPSHOT_LINE_CAP, Snapshot, SnapshotMember, SnapshotRelay, SnapshotRevoked, SnapshotWatch,

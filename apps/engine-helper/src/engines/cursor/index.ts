@@ -5,7 +5,7 @@ import { HelperError, type EngineInput, type InitializeParams, type LaunchSpec, 
 import { containRejections } from "../../rejections.ts";
 import { fakeSdkPath, loadSdk } from "../../sdkLoader.ts";
 import { classifyCursorRejection } from "./rejections.ts";
-import { cursorMcpServers, cursorSdkModelSelection, makeCursorAgentOptions } from "./options.ts";
+import { cursorMcpServers, cursorSdkModelSelection, makeCursorAgentOptions, redactableExternalMcpSecrets } from "./options.ts";
 import { CursorProjection } from "./projection.ts";
 import { cursorFailure } from "./errors.ts";
 import { CursorCatalogError, fetchCursorCatalog } from "./catalog.ts";
@@ -13,6 +13,7 @@ import { cursorBackendIdentity } from "./backend.ts";
 import { FileCursorCredentialStore, readValidStoredCursorCredentials } from "./credentialStore.ts";
 import { createCursorKeychain, type CursorKeychain } from "./keychain.ts";
 import { CursorAuthController, defaultPendingStore } from "./auth.ts";
+import { CURSOR_USAGE_TIMEOUT_MS, readCursorUsageLimits } from "./usageLimits.ts";
 import type { ServerProviderAuth, ServerProviderModel } from "@goat2/contracts-rs";
 import { errorItem } from "../../items.ts";
 import { createDeadlineSignal, parseJsonReply, withTempDir } from "../../textGeneration.ts";
@@ -33,10 +34,13 @@ function cursorSandboxUnsupported(cause: unknown): boolean {
 
 // Redact credentials from every event and diagnostic emitted by this adapter.
 function safeHost(host: EngineHost, secrets: ReadonlyArray<string>): EngineHost {
+  const orderedSecrets = [...new Set(secrets.filter((secret) => secret.length > 0))].sort(
+    (a, b) => b.length - a.length,
+  );
   const redact = (value: unknown): unknown => {
     if (typeof value === "string") {
       let result = value;
-      for (const secret of secrets) if (secret) result = result.split(secret).join("[redacted]");
+      for (const secret of orderedSecrets) result = result.split(secret).join("[redacted]");
       return result.replace(/Bearer\s+[^\s"\x27]+/gi, "Bearer [redacted]");
     }
     if (Array.isArray(value)) return value.map(redact);
@@ -44,7 +48,7 @@ function safeHost(host: EngineHost, secrets: ReadonlyArray<string>): EngineHost 
     return value;
   };
   const tails = new Map<string, { text: string; event: Extract<Parameters<EngineHost["emit"]>[0], { type: "text_delta" | "content_delta" }> }>();
-  const keep = Math.max(0, ...secrets.map(secret => secret.length - 1));
+  const keep = Math.max(0, ...orderedSecrets.map(secret => secret.length - 1));
   const emitTail = (turnId: string, itemId: string) => {
     const tail = tails.get(itemId);
     if (tail?.text) host.emit(redact({ ...tail.event, turnId, itemId, text: tail.text }) as typeof tail.event);
@@ -56,8 +60,7 @@ function safeHost(host: EngineHost, secrets: ReadonlyArray<string>): EngineHost 
       if (event.type === "text_delta" || event.type === "content_delta") {
         const text = (tails.get(event.itemId)?.text ?? "") + event.text;
         let cutoff = Math.max(0, text.length - keep);
-        for (const secret of secrets) {
-          if (!secret) continue;
+        for (const secret of orderedSecrets) {
           const start = text.indexOf(secret, Math.max(0, cutoff - secret.length + 1));
           if (start >= 0 && start < cutoff && start + secret.length > cutoff) cutoff = start;
         }
@@ -494,7 +497,7 @@ export const cursorEngine: EngineModule = {
       const shared = await library.createAgentPlatform({ workspaceRef: params.cwd });
       const platform = new library.CursorAgentPlatform(shared.store, shared.checkpointStore, shared.eventStore, shared.eventNotifier, params.cwd);
       const agent = params.resume === null ? await platform.createAgent(options) : await platform.resumeAgent(params.resume, options);
-      const secrets = [key ?? "", params.mcp?.bearerToken ?? "", ...Object.entries(process.env).filter(([name]) => /CURSOR.*(token|secret|password|api.?key)/i.test(name)).map(([, value]) => value ?? ""), ...Object.entries(params.launch?.env ?? {}).filter(([name]) => /token|secret|password|api.?key/i.test(name)).map(([, value]) => value)];
+      const secrets = [key ?? "", params.mcp?.bearerToken ?? "", ...Object.entries(process.env).filter(([name]) => /CURSOR.*(token|secret|password|api.?key)/i.test(name)).map(([, value]) => value ?? ""), ...Object.entries(params.launch?.env ?? {}).filter(([name]) => /token|secret|password|api.?key/i.test(name)).map(([, value]) => value), ...redactableExternalMcpSecrets(params.externalMcpServers)];
       sessionOpen = true;
       const loadCatalog = async () => key === undefined ? [] : fetchCursorCatalog(key).then((result) => result.models, () => { host.log("debug", "Cursor model catalog unavailable"); return []; });
       return new CursorSession(agent, platform, shared.checkpointStore, params, safeHost(host, secrets), loadCatalog);
@@ -506,12 +509,13 @@ export const cursorEngine: EngineModule = {
   async probe(params, host) {
     if (preparing || sessionOpen) throw new HelperError("unavailable", "Cursor helper is busy or already has a session.");
     preparing = true;
+    const startedAt = Date.now();
     try {
       const scope = setupEnvironment(params);
       guardDiagnostics(host);
       const checkedAt = host.now();
       let library: Sdk;
-      try { library = await sdk(); } catch (error) { if (error instanceof HelperError) throw error; return { installed: false, version: null, status: "error", auth: { status: "unknown" }, models: [], checkedAt, message: "Cursor SDK could not be loaded." }; }
+      try { library = await sdk(); } catch (error) { if (error instanceof HelperError) throw error; return { installed: false, version: null, status: "error", auth: { status: "unknown" }, models: [], checkedAt, message: "Cursor SDK could not be loaded.", usageClear: true }; }
       const resolved = await resolveCursorKey(params.credentialPath, scope, library, host);
       if (!resolved) {
         return {
@@ -522,10 +526,26 @@ export const cursorEngine: EngineModule = {
           models: [],
           checkedAt,
           message: "Sign in with Cursor or add CURSOR_API_KEY in provider settings.",
+          usageClear: true,
         };
       }
       try {
         const { user, models: discovered } = await fetchCursorCatalog(resolved.apiKey);
+        const remainingUsageMs = Math.min(
+          CURSOR_USAGE_TIMEOUT_MS,
+          Math.max(0, startedAt + 25_000 - Date.now()),
+        );
+        const usageOutcome =
+          remainingUsageMs > 0
+            ? await readCursorUsageLimits({
+                providerInstanceId: params.instanceId ?? "cursor",
+                checkedAt,
+                resolved,
+                allowServerLogins: scope.serverLogins,
+                environment: process.env,
+                timeoutMs: remainingUsageMs,
+              })
+            : undefined;
         return {
           installed: true,
           version: "1.2.0",
@@ -534,6 +554,11 @@ export const cursorEngine: EngineModule = {
           models: discovered,
           checkedAt,
           ...(discovered.length === 0 ? { message: "Cursor SDK model discovery returned no built-in models." } : {}),
+          ...(usageOutcome === undefined
+            ? {}
+            : usageOutcome.kind === "snapshot"
+              ? { usage: usageOutcome.usage }
+              : { usageClear: true }),
         };
       } catch (error) {
         if (error instanceof CursorCatalogError) {
@@ -551,6 +576,7 @@ export const cursorEngine: EngineModule = {
               models: [],
               checkedAt,
               message,
+              usageClear: true,
             };
           }
           if (error.planRequired) {
@@ -565,6 +591,7 @@ export const cursorEngine: EngineModule = {
               models: [],
               checkedAt,
               message,
+              usageClear: true,
             };
           }
         }
@@ -577,6 +604,7 @@ export const cursorEngine: EngineModule = {
           models: [],
           checkedAt,
           message: unauthenticated ? "Cursor SDK authentication failed." : "Cursor SDK catalog request failed.",
+          ...(unauthenticated ? { usageClear: true } : {}),
         };
       }
     } finally { preparing = false; }

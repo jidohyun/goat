@@ -4,9 +4,10 @@ import { apply, botRows, clearEndedThreadTransient, presentFenced, dropToolOutpu
 import { Outbox, type OutboxStorage, type OutboxTarget } from "./outbox.ts";
 import type { ConnectionState, Transport } from "./transport.ts";
 import { TERMINAL_INPUT_OVERFLOW } from "./wire.ts";
-import type { ClientFrame, CommandBody, CommandResult, DiffList, DiffPatch, FrameOf, HostFrame, HostSettings, InputModeKnown, LogLine, TerminalCursor, TerminalFrame, ThreadCard } from "./wire.ts";
+import type { ClientFrame, CommandBody, CommandResult, DiffList, DiffPatch, FrameOf, HostFrame, HostSettings, InputModeKnown, LogLine, McpServerInput, TerminalCursor, TerminalFrame, ThreadCard } from "./wire.ts";
 import type { ProviderCommandBody, ServerProviderEntry } from "../providers/wire.ts";
 import type { CommandError, FleetSnapshot, Project, VcsListRefsResult } from "@goat2/contracts-rs";
+import { PhonesFeedController, type PhonesFeed } from "./phones.ts";
 
 /** The host's projects (subscribe_projects): the live list, or the host's refusal while its projects module is a lane. */
 export type ProjectsFeed = { readonly projects: ReadonlyArray<Project>; readonly unavailable: string | null };
@@ -156,11 +157,15 @@ export class HostClient {
   private fleetWatchers = new Set<(feed: FleetFeed) => void>();
   private fleetSubId: string | null = null;
   private lastFleet: FleetFeed | null = null;
+  /** Paired phones (lane R-E, phones.ts): subscribed only while host_status says the host serves phones. */
+  private readonly phonesFeed = new PhonesFeedController((frame) => this.send(frame), (prefix) => `${prefix}-${++this.subCounter}`);
   /** Host settings feed (subscribe_settings): watchers, the live subscription, and its last answer or refusal. */
   private settingsWatchers = new Set<(settings: HostSettings | null) => void>();
   private settingsSubId: string | null = null;
   /** The host's settings, or null while unknown or refused (a host without the settings feed). */
   private lastSettings: HostSettings | null = null;
+  /** Whether the connected host injects external MCP servers into engine sessions (W4-3 Slice 2). */
+  private lastExternalMcpInjectionEnabled = false;
   readonly outbox: Outbox;
   private readonly cache: CacheStorage | null;
   commandTimeoutMs = 15000;
@@ -420,10 +425,12 @@ export class HostClient {
       if (this.providerSubscribers() > 0) this.subscribeProviders();
       if (this.projectWatchers.size > 0) this.subscribeProjects();
       if (this.fleetWatchers.size > 0) this.subscribeFleet();
+      this.phonesFeed.onOpen();
       if (this.settingsWatchers.size > 0) this.subscribeSettings();
       for (const watch of this.terminalWatches) this.subscribeTerminal(watch);
       for (const watch of this.workspaceWatches) this.subscribeWorkspace(watch);
     } else if (s === "closed") {
+      this.phonesFeed.onClosed();
       // The providers subscription ends with the connection: its list stays as history, a refusal does not carry over.
       if (this.providerSubscribers() > 0) {
         this.providersSubId = null;
@@ -535,12 +542,14 @@ export class HostClient {
     // keep their own value.
     if (frame.type === "error" && frame.subId !== undefined && frame.subId === this.settingsSubId) {
       this.lastSettings = null;
+      this.lastExternalMcpInjectionEnabled = false;
       for (const cb of this.settingsWatchers) cb(null);
       return;
     }
     if (frame.type === "settings") {
       if (frame.subId !== this.settingsSubId) return; // a stale subscription's settings
       this.lastSettings = frame.settings;
+      this.lastExternalMcpInjectionEnabled = frame.externalMcpInjectionEnabled === true;
       for (const cb of this.settingsWatchers) cb(frame.settings);
       return;
     }
@@ -572,6 +581,7 @@ export class HostClient {
       this.publishFleet({ snapshot: frame.snapshot, unavailable: null });
       return;
     }
+    if (this.phonesFeed.onFrame(frame)) return;
     if (frame.type === "command_result") {
       this.outbox.onResult(frame);
       const r = this.pending.get(frame.reqId);
@@ -1043,6 +1053,11 @@ export class HostClient {
     for (const cb of this.fleetWatchers) cb(feed);
   }
 
+  /** Paired phones and waiting pairings (phones.ts); the latest feed is replayed to a new watcher. */
+  watchPhones(cb: (feed: PhonesFeed) => void): () => void {
+    return this.phonesFeed.watch(cb);
+  }
+
   /** The host's settings (settings frame): the latest now, if any, then every change; null while unknown or when the host
    * refuses the feed (the caller keeps its own value then). The last value stays while disconnected; resubscribes on
    * reconnect. */
@@ -1056,15 +1071,43 @@ export class HostClient {
       if (this.settingsSubId && this.snapshot.connection === "open") this.send({ type: "unsubscribe", subId: this.settingsSubId });
       this.settingsSubId = null;
       this.lastSettings = null;
+      this.lastExternalMcpInjectionEnabled = false;
     };
+  }
+  /** True when the host advertises W4-3 Slice 2 external MCP / agentToolListing engine injection. */
+  externalMcpInjectionEnabled(): boolean {
+    return this.lastExternalMcpInjectionEnabled;
   }
   private subscribeSettings() {
     this.settingsSubId = `settings-${++this.subCounter}`;
     this.send({ type: "subscribe_settings", subId: this.settingsSubId });
   }
 
+  /** Create or update an external MCP server (W4-3). */
+  upsertMcpServer(name: string, server: McpServerInput, clientRequestId = newId()): Promise<CommandResult> {
+    return this.command({ type: "upsert_mcp_server", name, server }, clientRequestId);
+  }
+
+  /** Remove an external MCP server and its stored secrets (W4-3). */
+  removeMcpServer(name: string, clientRequestId = newId()): Promise<CommandResult> {
+    return this.command({ type: "remove_mcp_server", name }, clientRequestId);
+  }
+
+  /** Rescan `<dataDir>/skills` and return the current global skills inventory (W4-3). */
+  rescanGlobalSkills(clientRequestId = newId()): Promise<CommandResult> {
+    return this.command({ type: "rescan_global_skills" }, clientRequestId);
+  }
+
+  /** Remove one global skill (`goat:<folder>`) and return the updated inventory (W4-3). */
+  removeGlobalSkill(name: string, clientRequestId = newId()): Promise<CommandResult> {
+    return this.command({ type: "remove_global_skill", name }, clientRequestId);
+  }
+
   /** A provider command (docs/part2/provider-wire.md); resolves with its command_result like command(). */
-  providerCommand(body: ProviderCommandBody, clientRequestId = newId()): Promise<CommandResult> {
+  providerCommand(
+    body: ProviderCommandBody | CommandBody<"delete_provider_instance">,
+    clientRequestId = newId(),
+  ): Promise<CommandResult> {
     return this.command(body as CommandBody, clientRequestId);
   }
 

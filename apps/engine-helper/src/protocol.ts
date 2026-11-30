@@ -8,6 +8,7 @@ import type {
   ProviderAuthState,
   ProviderCapabilities,
   ProviderProbeResult,
+  ProviderUsageSnapshot,
   RequestOutcome,
   RuntimeMode,
   ThreadTokenUsageSnapshot,
@@ -25,6 +26,23 @@ export interface McpEndpoint {
   readonly url: string;
   readonly bearerToken: string;
 }
+
+export type ExternalMcpServer =
+  | {
+      readonly name: string;
+      readonly providerName: string;
+      readonly transport: "stdio";
+      readonly command: string;
+      readonly args: ReadonlyArray<string>;
+      readonly env: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly name: string;
+      readonly providerName: string;
+      readonly transport: "http";
+      readonly url: string;
+      readonly headers: Readonly<Record<string, string>>;
+    };
 
 export interface LaunchSpec {
   readonly binary?: string | null;
@@ -55,6 +73,8 @@ export interface InitializeParams {
   readonly instanceId?: string | null;
   /** Private file path for instance-scoped stored credentials (e.g. Cursor OAuth). */
   readonly credentialPath?: string | null;
+  /** User-configured external MCP servers resolved by the host for this session. */
+  readonly externalMcpServers?: ReadonlyArray<ExternalMcpServer>;
 }
 
 /** `probe`: install, version, sign-in state and models without a session. */
@@ -114,9 +134,14 @@ export interface AuthMethodsResult {
 
 /**
  * goat2-contracts `ProviderProbeResult` (v1 ServerProvider subset), plus optional capabilities
- * the engine selected (e.g. OpenCode's generation); the factory reports them until the next probe.
+ * the engine selected (e.g. OpenCode's generation) and optional usage-limits update
+ * (`usage` -> Snapshot, `usageClear: true` -> Clear, both absent -> Unchanged).
  */
-export type ProbeResult = ProviderProbeResult & { readonly capabilities?: ProviderCapabilities | null };
+export type ProbeResult = ProviderProbeResult & {
+  readonly capabilities?: ProviderCapabilities | null;
+  readonly usage?: ProviderUsageSnapshot | null;
+  readonly usageClear?: boolean;
+};
 
 export interface EngineInput {
   readonly inputId: string;
@@ -205,6 +230,7 @@ export type EngineEvent =
     }
   | { readonly type: "auth_state"; readonly state: ProviderAuthState }
   | { readonly type: "token_usage"; readonly turnId: string | null; readonly usage: ThreadTokenUsageSnapshot }
+  | { readonly type: "provider_usage"; readonly usage: ProviderUsageSnapshot }
   | {
       readonly type: "subagent_update";
       readonly turnId: string | null;

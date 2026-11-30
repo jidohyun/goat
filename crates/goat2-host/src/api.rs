@@ -184,6 +184,8 @@ pub enum ThreadLive {
     /// Append-only streaming text: `offset` = UTF-16 units already sent for this item.
     Text {
         item_id: ItemId,
+        /// The stream this text belongs to ([StreamingItem::stream]).
+        stream: u64,
         offset: u64,
         stream_kind: goat2_contracts::ContentStreamKind,
         text: String,
@@ -205,11 +207,24 @@ pub enum ThreadLive {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamingItem {
     pub item_id: ItemId,
+    /// The host-unique id of this stream (never reused while the host runs): what
+    /// [WsHost::live_streams] answers about.
+    pub stream: u64,
     pub stream_kind: goat2_contracts::ContentStreamKind,
     /// UTF-16 units of the stream dropped before `text` (a `command_output` item keeps only its
     /// tail, [goat2_contracts::limits::COMMAND_OUTPUT_TAIL_UTF16]); 0 for every other kind.
     pub base: u64,
     pub text: String,
+}
+
+/// One page of the attention feed (C5-22): the lost span right after the asked position, if any,
+/// then events after it, oldest first. The store builds both in one step from its recorded lost
+/// ranges, so a page carries at most one gap and it comes first (the page stops before the next
+/// lost range).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AttentionPage {
+    pub gap: Option<goat2_contracts::AttentionGap>,
+    pub events: Vec<goat2_contracts::ChannelAttentionEvent>,
 }
 
 /// What the WebSocket module needs from the host.
@@ -239,6 +254,13 @@ pub trait WsHost: Send + Sync + 'static {
         &self,
         thread_id: &ThreadId,
     ) -> (broadcast::Receiver<ThreadLive>, Vec<StreamingItem>);
+    /// Which of `streams` (stream ids of the thread) are still live now. A stream leaves the
+    /// live set before the line that ends it (its item.completed, or the run's run.finished) is
+    /// appended, so text sent for a stream found live here always reaches the subscriber before
+    /// that line; text of a stream not found live is never sent. A lookup under the host's live
+    /// lock: callers send their frames after it returns, never while it is held.
+    fn live_streams(&self, thread_id: &ThreadId, streams: &[u64])
+    -> std::collections::HashSet<u64>;
     /// Running items captured after replay under the host's publication fence.
     fn running_items(&self, thread_id: &ThreadId) -> Vec<Arc<goat2_contracts::TurnItem>>;
     /// Whether a queued start still names the currently running item.
@@ -276,10 +298,14 @@ pub trait WsHost: Send + Sync + 'static {
     fn watch_attention(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         None
     }
-    /// One page of attention events after `sequence`, oldest first (empty when caught up). May
-    /// block on disk (call it from spawn_blocking).
-    fn attention_after(&self, _sequence: u64) -> Vec<goat2_contracts::ChannelAttentionEvent> {
-        Vec::new()
+    /// One page of the attention feed after `sequence` ([AttentionPage]; empty when caught up).
+    /// May block on disk (call it from spawn_blocking). Err = the event store cannot be read
+    /// (fixed text, retried on the next call).
+    fn attention_after(
+        &self,
+        _sequence: u64,
+    ) -> Result<AttentionPage, crate::bot::alerts::AlertsError> {
+        Ok(AttentionPage::default())
     }
     /// The live host status (lane C's host_status frame): pressure, disk and admission. None =
     /// this host serves no host status.
@@ -299,6 +325,10 @@ pub trait WsHost: Send + Sync + 'static {
     /// Remote machines' cards (R-D): what a `subscribe_cards` with `includeRemote` gets besides the local
     /// cards. None = this host holds no remote cards (that subscription then gets local cards only).
     fn remote_cards(&self) -> Option<Arc<goat2_mesh::remote::RemoteCards>> {
+        None
+    }
+    /// This machine's paired phones (R-D): the subscribe_phones feed. None = this host serves no phones.
+    fn phones(&self) -> Option<Arc<crate::phones::Phones>> {
         None
     }
     /// This host's test-only overflow trigger (the mesh test switch, debug builds only); None everywhere else.
@@ -393,6 +423,7 @@ pub struct McpGrant {
 pub struct Caller {
     pub thread_id: ThreadId,
     pub run_id: RunId,
+    pub process_generation: u64,
     pub kind: ThreadKind,
 }
 
@@ -776,7 +807,7 @@ pub trait McpHost: Send + Sync + 'static {
     /// The caller for a grant: the thread's active run now. Refuses (no effect) when no run is
     /// active, or when the process or host generation is old.
     async fn caller(&self, grant: &McpGrant) -> Result<Caller, SurfaceError>;
-    /// Admit one screen request from the active caller. The runtime is not available yet.
+    /// Admit one screen request from the active caller.
     async fn screen_run(
         &self,
         caller: &Caller,

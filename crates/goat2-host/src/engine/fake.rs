@@ -124,6 +124,11 @@ struct Shared {
     fork_result: Option<Result<EngineRef, EngineError>>,
     fork_specs: Vec<super::NativeForkSpec>,
     fork_hold: Option<tokio::sync::watch::Receiver<bool>>,
+    /// While set and not yet opened, start_turn waits before it answers
+    /// ([FakeEngine::hold_all_turn_starts]).
+    all_turn_start_hold: Option<tokio::sync::watch::Receiver<bool>>,
+    /// start_turn calls waiting on that hold now.
+    turn_starts_held_by_all: usize,
     calls: Vec<FakeCall>,
     turn_attempts: Vec<(ThreadId, Vec<String>)>,
     turn_results: HashMap<ThreadId, VecDeque<TurnStartResult>>,
@@ -143,6 +148,14 @@ struct Shared {
     hold_interrupts: bool,
     /// When set, every process start waits until [FakeEngine::hold_starts] clears it.
     hold_starts: bool,
+    /// Threads whose start_turn and start_continuation wait until [FakeEngine::hold_turn_starts]
+    /// releases them.
+    held_turn_starts: std::collections::HashSet<ThreadId>,
+    /// start_turn / start_continuation calls waiting in that hold now, per thread.
+    turn_starts_waiting: HashMap<ThreadId, usize>,
+    /// Threads whose TurnStarted is held ([FakeEngine::hold_turn_started]), with the events held
+    /// so far, in order.
+    held_turn_started: HashMap<ThreadId, Vec<(mpsc::UnboundedSender<EngineEvent>, EngineEvent)>>,
     /// What read_item answers per (turn id, item id); unset = Unsupported, as most engines.
     read_items: HashMap<(String, String), TurnItem>,
     held_interrupts: Vec<(ThreadId, String)>,
@@ -183,6 +196,7 @@ struct Shared {
         Result<goat2_contracts::ProviderProbeResult, EngineError>,
     >,
     start_targets: Vec<Option<crate::engine::ProviderTarget>>,
+    start_external_mcp_servers: Vec<Vec<crate::engine::ResolvedExternalMcpServer>>,
     /// Provider sign-in/install: `None` = Unsupported (the trait defaults).
     setup: Option<goat2_contracts::ProviderSetup>,
     auth: Option<(
@@ -211,6 +225,8 @@ pub struct FakeEngine {
     max_starting: Arc<AtomicUsize>,
     /// Wakes held process starts (see [FakeEngine::hold_starts]).
     start_gate: Arc<tokio::sync::Notify>,
+    /// Wakes held turn starts (see [FakeEngine::hold_turn_starts]).
+    turn_start_gate: Arc<tokio::sync::Notify>,
 }
 
 impl FakeEngine {
@@ -230,6 +246,19 @@ impl FakeEngine {
         let (tx, rx) = tokio::sync::watch::channel(false);
         self.shared.lock().expect("fake").fork_hold = Some(rx);
         ProbeHold(tx)
+    }
+
+    /// From now on start_turn waits, before it decides its answer, until the returned hold is
+    /// released (or dropped): a turn start the engine has not accepted yet.
+    pub fn hold_all_turn_starts(&self) -> ProbeHold {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        self.shared.lock().expect("fake").all_turn_start_hold = Some(rx);
+        ProbeHold(tx)
+    }
+
+    /// start_turn calls waiting on [FakeEngine::hold_all_turn_starts] now.
+    pub fn turn_starts_held_by_all(&self) -> usize {
+        self.shared.lock().expect("fake").turn_starts_held_by_all
     }
 
     pub fn new(script: FakeScript) -> Self {
@@ -468,6 +497,49 @@ impl FakeEngine {
         self.starting.load(Ordering::SeqCst)
     }
 
+    /// Hold every later start_turn and start_continuation of a thread (counted by
+    /// [FakeEngine::turn_starts_in_flight]) until called again with false; each held call then
+    /// answers as it would have (a pushed TurnStartResult included). An accepted start_turn has
+    /// recorded its turn and sent its TurnStarted (unless held or delayed) before it waits, like
+    /// Codex reporting turn/started before the turn/start answer.
+    pub fn hold_turn_starts(&self, thread_id: &ThreadId, hold: bool) {
+        let mut shared = self.shared.lock().expect("fake");
+        if hold {
+            shared.held_turn_starts.insert(thread_id.clone());
+        } else {
+            shared.held_turn_starts.remove(thread_id);
+            drop(shared);
+            self.turn_start_gate.notify_waiters();
+        }
+    }
+
+    /// start_turn / start_continuation calls of a thread waiting in [FakeEngine::hold_turn_starts].
+    pub fn turn_starts_in_flight(&self, thread_id: &ThreadId) -> usize {
+        self.shared
+            .lock()
+            .expect("fake")
+            .turn_starts_waiting
+            .get(thread_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Hold the TurnStarted of a thread's later accepted turns until called again with false,
+    /// which sends the held events in order.
+    pub fn hold_turn_started(&self, thread_id: &ThreadId, hold: bool) {
+        let mut shared = self.shared.lock().expect("fake");
+        if hold {
+            shared
+                .held_turn_started
+                .entry(thread_id.clone())
+                .or_default();
+        } else if let Some(held) = shared.held_turn_started.remove(thread_id) {
+            for (tx, event) in held {
+                let _ = tx.send(event);
+            }
+        }
+    }
+
     pub fn hold_interrupts(&self, hold: bool) {
         self.shared.lock().expect("fake").hold_interrupts = hold;
     }
@@ -517,6 +589,15 @@ impl FakeEngine {
     /// The instance each session start was handed, in order.
     pub fn start_targets(&self) -> Vec<Option<crate::engine::ProviderTarget>> {
         self.shared.lock().expect("fake").start_targets.clone()
+    }
+
+    /// The resolved external MCP servers each session start was handed, in order.
+    pub fn start_external_mcp_servers(&self) -> Vec<Vec<crate::engine::ResolvedExternalMcpServer>> {
+        self.shared
+            .lock()
+            .expect("fake")
+            .start_external_mcp_servers
+            .clone()
     }
 
     /// Offer sign-in (`methods`, answering a start with `start`) and install (answering with
@@ -718,6 +799,44 @@ struct FakeSession {
     thread_id: ThreadId,
     engine: FakeEngine,
     tx: mpsc::UnboundedSender<EngineEvent>,
+}
+
+impl FakeSession {
+    /// Waits while [FakeEngine::hold_turn_starts] holds this thread, counted in
+    /// turn_starts_waiting for as long as it waits (also when the caller drops this future).
+    async fn wait_turn_start_hold(&self) {
+        struct Waiting<'a>(&'a FakeSession);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                let mut shared = self.0.engine.shared.lock().expect("fake");
+                if let Some(n) = shared.turn_starts_waiting.get_mut(&self.0.thread_id) {
+                    *n -= 1;
+                    if *n == 0 {
+                        shared.turn_starts_waiting.remove(&self.0.thread_id);
+                    }
+                }
+            }
+        }
+        let mut waiting = None;
+        loop {
+            let released = self.engine.turn_start_gate.notified();
+            {
+                let mut shared = self.engine.shared.lock().expect("fake");
+                if !shared.held_turn_starts.contains(&self.thread_id) {
+                    break;
+                }
+                if waiting.is_none() {
+                    *shared
+                        .turn_starts_waiting
+                        .entry(self.thread_id.clone())
+                        .or_default() += 1;
+                    waiting = Some(Waiting(self));
+                }
+            }
+            released.await;
+        }
+        drop(waiting);
+    }
 }
 
 #[async_trait]
@@ -974,6 +1093,9 @@ impl EngineFactory for FakeEngine {
         {
             let mut shared = self.shared.lock().expect("fake");
             shared.start_targets.push(spec.instance.clone());
+            shared
+                .start_external_mcp_servers
+                .push(spec.external_mcp_servers.clone());
             shared.calls.push(FakeCall::Start {
                 thread_id: spec.thread_id.clone(),
                 resume: spec.resume.as_ref().map(|r| r.id.clone()),
@@ -1016,6 +1138,23 @@ impl EngineSession for FakeSession {
         inputs: Vec<EngineInput>,
         settings: &TurnSettings,
     ) -> TurnStartResult {
+        let hold = {
+            let mut shared = self.engine.shared.lock().expect("fake");
+            // An opened (released or dropped) hold holds nothing and counts nothing.
+            let hold = shared
+                .all_turn_start_hold
+                .clone()
+                .filter(|hold| !*hold.borrow() && hold.has_changed().is_ok());
+            if hold.is_some() {
+                shared.turn_starts_held_by_all += 1;
+            }
+            hold
+        };
+        if hold.is_some() {
+            // Counted down also when this start is dropped while it waits.
+            let _held = HeldTurnStart(self.engine.shared.clone());
+            wait_for_release(hold).await;
+        }
         let (result, script, started) = {
             let mut shared = self.engine.shared.lock().expect("fake");
             shared.turn_attempts.push((
@@ -1064,11 +1203,21 @@ impl EngineSession for FakeSession {
                     .or_default()
                     .push(text);
             }
-            (result, shared.script.clone(), started)
+            let script = shared.script.clone();
+            let started =
+                started.filter(|_| script.reports_turn_started && !script.skip_turn_started);
+            // Held TurnStarted: kept with this session's sender (under the same lock that
+            // recorded the turn) until FakeEngine::hold_turn_started releases it.
+            let started = match (started, shared.held_turn_started.get_mut(&self.thread_id)) {
+                (Some(event), Some(held)) => {
+                    held.push((self.tx.clone(), event));
+                    None
+                }
+                (started, _) => started,
+            };
+            (result, script, started)
         };
-        if let Some(event) =
-            started.filter(|_| script.reports_turn_started && !script.skip_turn_started)
-        {
+        if let Some(event) = started {
             if script.turn_started_ms == 0 {
                 let _ = self.tx.send(event);
             } else {
@@ -1080,6 +1229,7 @@ impl EngineSession for FakeSession {
                 });
             }
         }
+        self.wait_turn_start_hold().await;
         if script.turn_start_ms > 0 {
             tokio::time::sleep(Duration::from_millis(script.turn_start_ms)).await;
         }
@@ -1125,6 +1275,7 @@ impl EngineSession for FakeSession {
         inputs: Vec<EngineInput>,
         _settings: &TurnSettings,
     ) -> TurnStartResult {
+        self.wait_turn_start_hold().await;
         let delay = self.engine.shared.lock().expect("fake").continuation_delay;
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -1312,6 +1463,17 @@ impl EngineSession for FakeSession {
 
 /// Opens the probes held by [FakeEngine::hold_probes].
 pub struct ProbeHold(tokio::sync::watch::Sender<bool>);
+
+/// One start_turn waiting on [FakeEngine::hold_all_turn_starts]; counts it down when it ends.
+struct HeldTurnStart(Arc<Mutex<Shared>>);
+
+impl Drop for HeldTurnStart {
+    fn drop(&mut self) {
+        if let Ok(mut shared) = self.0.lock() {
+            shared.turn_starts_held_by_all -= 1;
+        }
+    }
+}
 
 impl ProbeHold {
     /// Let every held probe (and any later one under this hold) finish.

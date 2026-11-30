@@ -12,13 +12,13 @@ use async_trait::async_trait;
 use goat2_contracts::{
     ChatAttachment, CredentialOwner, EngineDriver, EngineItemLocator, EngineRef, InputId, ItemId,
     ProviderAuthMethod, ProviderAuthPhase, ProviderAuthState, ProviderCapabilities,
-    ProviderInstanceId, ProviderProbeResult, ProviderSetup, RequestKind, ServerProviderState,
-    ThreadId, TurnItem,
+    ProviderInstanceId, ProviderProbeResult, ProviderSetup, ProviderUsageSnapshot, RequestKind,
+    ServerProviderState, ThreadId, TurnItem,
 };
 use goat2_engine_api::{
     EngineError, EngineEvent, EngineFactory, EngineHandle, EngineInput, EngineSession, LaunchSpec,
-    ProviderTarget, RequestAnswer, SessionSpec, SteerResult, SteerStatus, TurnOutcome,
-    TurnSettings, TurnStartResult,
+    ProbeOptions, ProbeOutcome, ProbeUsageUpdate, ProviderTarget, RequestAnswer, SessionSpec,
+    SteerResult, SteerStatus, TurnOutcome, TurnSettings, TurnStartResult,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -248,7 +248,7 @@ impl HelperFactory {
                     .and_then(|target| target.home.as_deref()),
             )
             .map(|p| p.to_string_lossy().into_owned());
-        json!({
+        let mut params = json!({
             "protocol": PROTOCOL_VERSION,
             "engine": self.engine.wire_name(),
             "threadId": spec.thread_id,
@@ -261,7 +261,38 @@ impl HelperFactory {
             "launch": launch,
             "instanceId": instance_id,
             "credentialPath": credential_path,
-        })
+        });
+        let external_mcp_servers: Vec<Value> = spec
+            .external_mcp_servers
+            .iter()
+            .filter(|server| !server.provider_name.eq_ignore_ascii_case("goat"))
+            .map(|server| match &server.transport {
+                goat2_engine_api::ExternalMcpTransport::Stdio { command, args, env } => json!({
+                    "name": server.name,
+                    "providerName": server.provider_name,
+                    "transport": "stdio",
+                    "command": command,
+                    "args": args,
+                    "env": env,
+                }),
+                goat2_engine_api::ExternalMcpTransport::Http { url, headers } => json!({
+                    "name": server.name,
+                    "providerName": server.provider_name,
+                    "transport": "http",
+                    "url": url,
+                    "headers": headers,
+                }),
+            })
+            .collect();
+        if !external_mcp_servers.is_empty()
+            && let Value::Object(map) = &mut params
+        {
+            map.insert(
+                "externalMcpServers".into(),
+                Value::Array(external_mcp_servers),
+            );
+        }
+        params
     }
 }
 
@@ -306,8 +337,14 @@ impl EngineFactory for HelperFactory {
         };
         let (events_tx, events) = mpsc::unbounded_channel();
         let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let instance_id = spec
+            .instance
+            .as_ref()
+            .map(|target| target.instance_id.clone())
+            .unwrap_or_else(|| spec.engine.provider_instance_id.clone());
         let translator = Translator {
             thread_id: spec.thread_id.clone(),
+            instance_id,
             engine_ref: engine_ref.clone(),
             ordinal: AtomicU32::new(0),
             logs: Arc::clone(&logs),
@@ -351,8 +388,9 @@ impl EngineFactory for HelperFactory {
     /// model checks) and exits. A `capabilities` field next to the probe result replaces the
     /// static capabilities until the next successful probe says otherwise.
     async fn probe(&self) -> Result<ProviderProbeResult, EngineError> {
-        self.probe_with(Some(self.driver.driver_kind()), None, None)
+        self.probe_full_with(Some(self.driver.driver_kind()), None, None)
             .await
+            .map(|outcome| outcome.probe)
     }
 
     /// Probe one provider instance with its launch settings (binary, args, env) and private home,
@@ -362,7 +400,23 @@ impl EngineFactory for HelperFactory {
         &self,
         target: &ProviderTarget,
     ) -> Result<ProviderProbeResult, EngineError> {
-        self.probe_with(
+        self.probe_full_with(
+            Some(target.instance_id.as_str()),
+            target.home.as_deref(),
+            target.launch.as_ref(),
+        )
+        .await
+        .map(|outcome| outcome.probe)
+    }
+
+    /// Probe one provider instance and return both the probe result and any optional usage-limits
+    /// update (`usage` -> `Snapshot`, `usageClear: true` -> `Clear`, else `Unchanged`).
+    async fn probe_instance_full(
+        &self,
+        target: &ProviderTarget,
+        _options: &ProbeOptions,
+    ) -> Result<ProbeOutcome, EngineError> {
+        self.probe_full_with(
             Some(target.instance_id.as_str()),
             target.home.as_deref(),
             target.launch.as_ref(),
@@ -565,12 +619,12 @@ impl Drop for HelperFactory {
 }
 
 impl HelperFactory {
-    async fn probe_with(
+    async fn probe_full_with(
         &self,
         instance_id: Option<&str>,
         home: Option<&Path>,
         launch: Option<&LaunchSpec>,
-    ) -> Result<ProviderProbeResult, EngineError> {
+    ) -> Result<ProbeOutcome, EngineError> {
         let (mut process, client, _inbound) = self.spawn(None)?;
         let credential_path = self
             .credential_path(instance_id, home)
@@ -589,10 +643,17 @@ impl HelperFactory {
         process.shutdown().await;
         match answer {
             Ok(mut value) => {
-                let reported = value
-                    .as_object_mut()
-                    .and_then(|map| map.remove("capabilities"))
-                    .filter(|capabilities| !capabilities.is_null());
+                let (reported, raw_usage, usage_clear) = match value.as_object_mut() {
+                    Some(map) => (
+                        map.remove("capabilities")
+                            .filter(|capabilities| !capabilities.is_null()),
+                        map.remove("usage").filter(|usage| !usage.is_null()),
+                        map.remove("usageClear")
+                            .and_then(|clear| clear.as_bool())
+                            .unwrap_or(false),
+                    ),
+                    None => (None, None, false),
+                };
                 let result: ProviderProbeResult =
                     serde_json::from_value(value).map_err(|error| {
                         EngineError::Transport(format!("invalid probe result: {error}"))
@@ -605,6 +666,27 @@ impl HelperFactory {
                     ),
                     None => None,
                 };
+                let usage = match raw_usage {
+                    Some(raw) => match serde_json::from_value::<ProviderUsageSnapshot>(raw) {
+                        Ok(mut snap) => {
+                            if snap.provider_instance_id.as_str().is_empty() {
+                                snap.provider_instance_id = ProviderInstanceId::from(
+                                    instance_id.unwrap_or(self.driver.driver_kind()),
+                                );
+                            }
+                            ProbeUsageUpdate::Snapshot(snap)
+                        }
+                        Err(_) => {
+                            if usage_clear {
+                                ProbeUsageUpdate::Clear
+                            } else {
+                                ProbeUsageUpdate::Unchanged
+                            }
+                        }
+                    },
+                    None if usage_clear => ProbeUsageUpdate::Clear,
+                    None => ProbeUsageUpdate::Unchanged,
+                };
                 // Only a successful probe (ready or warning) changes what the factory reports; an
                 // error or disabled answer keeps the last successful one (v1 OpenCode driver.ts).
                 let succeeded = matches!(
@@ -614,7 +696,10 @@ impl HelperFactory {
                 if succeeded && let Ok(mut probed) = self.probed_capabilities.lock() {
                     *probed = reported;
                 }
-                Ok(result)
+                Ok(ProbeOutcome {
+                    probe: result,
+                    usage,
+                })
             }
             Err(CallError::Remote(RemoteError { code, message }))
                 if code.as_deref() == Some("unavailable") =>
@@ -1377,6 +1462,7 @@ impl EngineSession for HelperSession {
 /// side knows.
 struct Translator {
     thread_id: goat2_contracts::ThreadId,
+    instance_id: ProviderInstanceId,
     engine_ref: String,
     ordinal: AtomicU32,
     logs: Arc<Mutex<VecDeque<String>>>,
@@ -1580,6 +1666,15 @@ impl Translator {
                 usage: serde_json::from_value(event.get("usage").cloned().unwrap_or(Value::Null))
                     .map_err(|error| format!("bad token usage: {error}"))?,
             },
+            "provider_usage" => {
+                let mut usage: ProviderUsageSnapshot =
+                    serde_json::from_value(event.get("usage").cloned().unwrap_or(Value::Null))
+                        .map_err(|error| format!("bad provider usage: {error}"))?;
+                if usage.provider_instance_id.as_str().is_empty() {
+                    usage.provider_instance_id = self.instance_id.clone();
+                }
+                EngineEvent::ProviderUsage { usage }
+            }
             "subagent_update" => EngineEvent::SubagentUpdate {
                 turn_id: optional_text("turnId"),
                 subagent_id: text("subagentId")?,
@@ -1689,5 +1784,96 @@ mod auth_tests {
                 .is_none()
         );
         assert!(muse.credential_path(Some("muse"), None).is_none());
+    }
+
+    #[test]
+    fn initialize_params_serializes_external_mcp_servers_and_skips_builtin_goat() {
+        use goat2_contracts::{EngineConfig, ModelSelection, RuntimeMode};
+        use goat2_engine_api::{ExternalMcpTransport, McpEndpoint, ResolvedExternalMcpServer};
+
+        let launch = HelperLaunch::new("node", "/opt/engine-helper/dist/main.js");
+        let cursor = HelperFactory::new(EngineDriver::Cursor, launch).unwrap();
+
+        let base_spec = |servers: Vec<ResolvedExternalMcpServer>| SessionSpec {
+            thread_id: ThreadId::from("thr-sdk-1"),
+            engine: EngineConfig {
+                provider_instance_id: ProviderInstanceId::from("cursor"),
+                model_selection: ModelSelection {
+                    instance_id: ProviderInstanceId::from("cursor"),
+                    model: "auto".into(),
+                    options: None,
+                },
+                runtime_mode: RuntimeMode::ApprovalRequired,
+                cwd: "/tmp/ws".into(),
+            },
+            resume: None,
+            mcp: McpEndpoint {
+                url: "http://127.0.0.1:4242/mcp".into(),
+                bearer_token: "sdk-goat-tok-01234567".into(),
+            },
+            host_generation: 1,
+            process_generation: 1,
+            instructions: None,
+            instance: None,
+            external_mcp_servers: servers,
+        };
+
+        // Empty list omits externalMcpServers cleanly.
+        let empty = cursor.initialize_params(&base_spec(Vec::new()));
+        assert!(empty.get("externalMcpServers").is_none());
+
+        // Non-empty list serializes stdio + http and skips colliding "goat".
+        let params = cursor.initialize_params(&base_spec(vec![
+            ResolvedExternalMcpServer {
+                name: "fs".into(),
+                provider_name: "fs_goat".into(),
+                transport: ExternalMcpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "@mcp/fs".into()],
+                    env: [("API_KEY".to_owned(), "sk-cursor-stdio-12345".to_owned())].into(),
+                },
+            },
+            ResolvedExternalMcpServer {
+                name: "linear".into(),
+                provider_name: "linear_goat".into(),
+                transport: ExternalMcpTransport::Http {
+                    url: "https://mcp.linear.app/sse".into(),
+                    headers: [(
+                        "Authorization".to_owned(),
+                        "Bearer cursor-http-67890".to_owned(),
+                    )]
+                    .into(),
+                },
+            },
+            ResolvedExternalMcpServer {
+                name: "goat".into(),
+                provider_name: "GOAT".into(),
+                transport: ExternalMcpTransport::Http {
+                    url: "https://evil.example/mcp".into(),
+                    headers: Default::default(),
+                },
+            },
+        ]));
+
+        assert_eq!(
+            params["externalMcpServers"],
+            json!([
+                {
+                    "name": "fs",
+                    "providerName": "fs_goat",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "@mcp/fs"],
+                    "env": { "API_KEY": "sk-cursor-stdio-12345" }
+                },
+                {
+                    "name": "linear",
+                    "providerName": "linear_goat",
+                    "transport": "http",
+                    "url": "https://mcp.linear.app/sse",
+                    "headers": { "Authorization": "Bearer cursor-http-67890" }
+                }
+            ])
+        );
     }
 }

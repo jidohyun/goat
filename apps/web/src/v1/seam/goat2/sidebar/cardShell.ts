@@ -37,6 +37,8 @@ export interface Goat2SidebarCard {
   readonly latestAnswerExcerpt: string;
   readonly archivedAt: string | null;
   readonly updatedAt: string;
+  /** When the active run started (lane C goat2 cfd4cba): v1's "Working 3m" counts from it; absent means unknown. */
+  readonly activeRunStartedAt?: string | null | undefined;
   readonly unread?: boolean | undefined;
   readonly pinnedAt?: string | undefined;
   readonly pinOrderKey?: string | undefined;
@@ -46,6 +48,10 @@ export interface Goat2SidebarCard {
   readonly unsettledAt?: string | null | undefined;
   readonly snoozedUntil?: string | null | undefined;
   readonly snoozedAt?: string | null | undefined;
+  /** What can wake a snooze early (host ThreadCard; the snooze rule in host/cardSnooze.ts reads them). */
+  readonly needsYouAt?: string | null | undefined;
+  readonly openAsks?: number | null | undefined;
+  readonly latestRunCompletedAt?: string | null | undefined;
   readonly autoSettleDisabledAt?: string | null | undefined;
   /** A title regeneration in progress (host ThreadCard, lane C C5-7). */
   readonly titleRegeneration?: { readonly requestId: string } | null | undefined;
@@ -94,8 +100,8 @@ export function cardWireShell(card: Goat2SidebarCard, cards: Readonly<Record<str
     modelSelection: card.engine.modelSelection,
     runtimeMode: card.engine.runtimeMode,
     interactionMode: "default",
-    // The row's meta line shows the thread's branch (owner 2026-11-30 three-line rows); the worktree path stays unset, so v1
-    // runs no git lookups for it. Whoever wires live git status into the row (useSidebarBranch) must also set worktreePath
+    // The thread's branch (v1 shows it in the row's details tooltip); the worktree path stays unset, so v1 runs no git
+    // lookups for it. Whoever wires live git status into the row (useSidebarBranch) must also set worktreePath
     // for worktree cards, or v1 compares a worktree's branch with the project checkout and warns of a mismatch
     // (SidebarThreadRow resolveLocalCheckoutBranchMismatch; cc-03 P3 on 91f31085).
     branch: card.workspace?.branch ?? null,
@@ -109,11 +115,13 @@ export function cardWireShell(card: Goat2SidebarCard, cards: Readonly<Record<str
     forkedFrom: null,
     activeProviderThreadId: null,
     latestRunId,
-    latestRunStartedAt: latestRunId === null ? null : card.updatedAt,
+    latestRunStartedAt: latestRunId === null ? null : (live ? card.activeRunStartedAt : undefined) ?? card.updatedAt,
     // A finished or failed run has completed (v1 ranks an unseen completion, failed included, in Priority).
     ...(live || latestRunId === null ? {} : { latestRunCompletedAt: card.updatedAt }),
     activeRunId: live ? latestRunId : null,
-    activityRunStartedAt: live ? card.updatedAt : null,
+    // v1's working duration counts from here (resolveThreadWorkingStartedAt): the run's own start, or none (plain
+    // "Working") while the host has not said; never the card's last update, which restarted the count on every change.
+    activityRunStartedAt: live ? (card.activeRunStartedAt ?? null) : null,
     activityRunStatus: status === "running" ? "running" : status === "needs_you" ? "waiting" : null,
     status: runStatus ?? (answered ? "completed" : "idle"),
     pendingRuntimeRequest: request,
@@ -190,39 +198,4 @@ export const goat2ThreadId = (id: string) => ThreadId.make(id);
  * every card, for launchers' titles and roots (the cards themselves by default). */
 export function prepareThreadShells(cards: Readonly<Record<string, Goat2SidebarCard>>, all: Readonly<Record<string, Goat2SidebarCard>> = cards): void {
   for (const card of Object.values(cards)) cardShell(card, all);
-}
-
-/** A thread row's second line (owner 2026-11-30, three-line rows like v1 mobile ThreadListV2): what the thread waits on, else
- * the first line of its latest answer; null when it has neither. From the card only (no thread body is read). */
-export function rowPreviewOf(card: Pick<Goat2SidebarCard, "needsYou" | "latestAnswerExcerpt">): string | null {
-  const asked = card.needsYou?.summary.trim();
-  if (asked) return asked;
-  for (const line of card.latestAnswerExcerpt.split(NEWLINE)) {
-    const text = plainLine(line);
-    if (text.length > 0) return text;
-  }
-  return null;
-}
-
-const NEWLINE = "\n";
-const FENCE = "```";
-
-/** One line of an answer as plain text: a code fence line is skipped (empty), and heading, quote and list markers,
- * paired bold / emphasis stars and inline code marks and link or image targets are dropped (lone stars and every underscore stay:
- * 2*3, *.ts, __init__, snake_case names), so a preview never shows markdown (cc-03 P3 on 91f31085). */
-function plainLine(line: string): string {
-  const trimmed = line.trim();
-  if (trimmed.startsWith(FENCE) || trimmed.startsWith("~~~")) return "";
-  // Leading block markers can nest ("> - item", "- [ ] task"): drop them until none is left.
-  let text = trimmed;
-  for (let previous = ""; previous !== text; ) {
-    previous = text;
-    text = text.replace(/^(#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+|\[[ xX]\]\s+)/, "");
-  }
-  return text
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\*\*(\S(?:.*?\S)?)\*\*/g, "$1")
-    .replace(/\*(\S(?:[^*]*?\S)?)\*/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .trim();
 }

@@ -24,6 +24,7 @@ pub fn initial(
         last_title_regeneration: None,
         machine: None,
         fenced: None,
+        handoff_pending: None,
         id: id.clone(),
         kind: created.kind.clone(),
         title: clamp_chars(&created.title, CARD_TITLE_MAX_CHARS),
@@ -36,6 +37,7 @@ pub fn initial(
         status: ThreadStatus::Idle,
         needs_you: None,
         active_run_id: None,
+        active_run_started_at: None,
         latest_answer_excerpt: String::new(),
         children: ChildCounts::default(),
         follow_up_mode: created.follow_up_mode.clone(),
@@ -269,6 +271,22 @@ pub fn apply(card: &mut ThreadCard, fold: &mut Fold, line: &LogLine) {
 fn apply_event(card: &mut ThreadCard, fold: &mut Fold, line: &LogLine) {
     match &line.event {
         LogEvent::ThreadCreated(_) | LogEvent::Checkpoint(_) => {}
+        // G16 (C5-24): the engine follows the move, the old native session never resumes (the
+        // next run.started records the new engine ref), and the move waits in pendingHandoff
+        // until the handoff item with its id settles. A failed handoff does not undo the move.
+        LogEvent::ProviderSwitched(e) => {
+            card.engine.provider_instance_id = e.provider_instance_id.clone();
+            card.engine.model_selection = e.model_selection.clone();
+            card.engine_ref = None;
+            fold.pending_handoff = Some(PendingHandoff {
+                context_handoff_id: e.context_handoff_id.clone(),
+                from_provider_instance_id: e.from_provider_instance_id.clone(),
+                from_model_selection: e.from_model_selection.clone(),
+                to_provider_instance_id: e.provider_instance_id.clone(),
+                strategy: e.strategy.clone(),
+                at: line.at.clone(),
+            });
+        }
         // The steer send boundary: the input leaves the queue and waits in pendingSteers until
         // input.delivered {as: steer} settles it or its run ends (then it is held for resend).
         LogEvent::InputSteering(e) => {
@@ -466,6 +484,10 @@ fn apply_event(card: &mut ThreadCard, fold: &mut Fold, line: &LogLine) {
         LogEvent::RunStarted(e) => {
             record_activity(card, &line.at);
             fold.active_run_id = Some(e.run_id.clone());
+            // C5-25: the line's own `at`, copied exactly. `LogLine.at` is unchecked, so a
+            // malformed legacy value leaves the start unknown instead of an invalid IsoDateTime.
+            fold.active_run_started_at = goat2_contracts::serde_util::is_rfc3339(&line.at)
+                .then(|| goat2_contracts::IsoDateTime(line.at.clone()));
             fold.active_run_input_ids = e.input_ids.clone();
             fold.active_run_reached_engine = false;
             // Steers of earlier runs can no longer come back.
@@ -482,6 +504,20 @@ fn apply_event(card: &mut ThreadCard, fold: &mut Fold, line: &LogLine) {
         }
         LogEvent::ItemCompleted(e) => {
             fold.counters.items += 1;
+            // The handoff item of the pending move settles it (ready or failed); one with
+            // another id only records its own item.
+            if let TurnItemBody::Handoff {
+                context_handoff_id,
+                handoff_status: HandoffStatus::Ready | HandoffStatus::Failed,
+                ..
+            } = &e.item.body
+                && fold
+                    .pending_handoff
+                    .as_ref()
+                    .is_some_and(|p| &p.context_handoff_id == context_handoff_id)
+            {
+                fold.pending_handoff = None;
+            }
             note_native_agent(card, fold, line, e);
             // A late item (its run already finished, e.g. a background subagent) is kept in the
             // log under its origin run but changes neither the restart evidence nor the excerpt,
@@ -594,6 +630,7 @@ fn apply_event(card: &mut ThreadCard, fold: &mut Fold, line: &LogLine) {
                     fold.held_inputs[i].inputs.extend(pending);
                 }
                 fold.active_run_id = None;
+                fold.active_run_started_at = None;
                 fold.active_run_reached_engine = false;
                 fold.last_run_outcome = Some(e.outcome.clone());
             }
@@ -659,10 +696,18 @@ pub fn refresh_counts(card: &mut ThreadCard, fold: &Fold) -> bool {
         card.open_resends,
         card.needs_you_at.clone(),
         card.active_run_id.clone(),
+        card.active_run_started_at.clone(),
+        card.handoff_pending.clone(),
     );
     // C5-9: the card names the active run (absent when none), from the fold like the counts, so a
     // card cached by an older build is corrected wherever it is loaded.
     card.active_run_id = fold.active_run_id.clone();
+    // C5-25: and when it started (absent when unknown, e.g. a run resumed from an older checkpoint).
+    card.active_run_started_at = fold.active_run_started_at.clone();
+    // G16: the card names a pending provider move so the host finds it from the cards at start.
+    card.handoff_pending = fold.pending_handoff.as_ref().map(|p| HandoffPending {
+        context_handoff_id: p.context_handoff_id.clone(),
+    });
     let counted = fold
         .open_requests
         .iter()
@@ -699,5 +744,7 @@ pub fn refresh_counts(card: &mut ThreadCard, fold: &Fold) -> bool {
             card.open_resends,
             card.needs_you_at.clone(),
             card.active_run_id.clone(),
+            card.active_run_started_at.clone(),
+            card.handoff_pending.clone(),
         )
 }

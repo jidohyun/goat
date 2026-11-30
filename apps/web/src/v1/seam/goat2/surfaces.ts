@@ -11,6 +11,7 @@ import { setGoat2Location, setGoat2Navigator } from "../npm/tanstack-react-route
 import { installProviderPort as installPort, type ProviderPort } from "./providerPort";
 import { ProvidersSettingsScreen as ProvidersScreen } from "./ProvidersSettingsScreen";
 import { GeneralSettingsScreen as GeneralScreen } from "./GeneralSettingsScreen";
+import { SkillsMcpSettingsScreen as SkillsMcpScreen } from "./SkillsMcpSettingsScreen";
 import { SettingsNavFrame } from "./SettingsNavFrame";
 import { Goat2ModelPicker } from "./Goat2ModelPicker";
 import { BotModelSettings as BotModel } from "./BotModelSettings";
@@ -32,6 +33,13 @@ import { ThreadSidebarList as SidebarList } from "./sidebar/ThreadSidebarList.ts
 import { ThreadSidebarHeader as SidebarHeader } from "./sidebar/ThreadSidebarHeader.tsx";
 import { NewThreadHero as Hero, useNewThreadTarget as useNewTarget, usePublishHostProjects as usePublishProjects } from "./NewThreadHero.tsx";
 import { V1ThreadComposer as ThreadComposer } from "./composer/V1ThreadComposer.tsx";
+import { ComposerPromptEditor } from "./composer/ComposerPromptEditor.tsx";
+import {
+  ComposerStashBadge as StashBadge,
+  ComposerStashButton as StashButton,
+  ComposerStashMenu as StashMenu,
+} from "./composer/ComposerStashControls.tsx";
+import { useThreadComposerState } from "./composer/useThreadComposerState.ts";
 import { V1BotFaceForCards as BotFaceForCards, BotFaceDrawing } from "./face/BotFaceV1.tsx";
 import { InboxScreen, useInboxSummary } from "./inbox/InboxScreen.tsx";
 import { setGoat2InboxSource as setInboxSource, installGoat2InboxPort as installInboxPort } from "./inbox/source.ts";
@@ -40,6 +48,7 @@ import * as SideChat from "./sideChat/sideChatPort.ts";
 import { joinReviewComments, messageWithReviewComments, removeReviewComments, ReviewCommentChips, reviewCommentsSummary, splitReviewComments, useThreadReviewComments } from "./changes/threadReviewComments.tsx";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 import { V1BotMarkdown as BotMarkdown } from "./BotMarkdown.tsx";
+import { QRCodeSvg } from "../../components/ui/qr-code";
 import { v1Notifications as notificationKit } from "./notifications.ts";
 import { NotificationSettingsScreen as NotificationScreen } from "./NotificationSettingsScreen.tsx";
 import { FleetScreen, FleetSidebar } from "./fleet/FleetScreen.tsx";
@@ -77,6 +86,11 @@ export { useAddProjectRequests } from "./addProject.ts";
 export const usePublishHostProjects: typeof Api.usePublishHostProjects = usePublishProjects;
 export const useNewThreadTarget: typeof Api.useNewThreadTarget = useNewTarget;
 export const V1ThreadComposer: typeof Api.V1ThreadComposer = ThreadComposer;
+export const V1ComposerEditor: typeof Api.V1ComposerEditor = ComposerPromptEditor;
+export const V1ComposerStashBadge: typeof Api.V1ComposerStashBadge = StashBadge;
+export const V1ComposerStashMenu: typeof Api.V1ComposerStashMenu = StashMenu;
+export const V1ComposerStashButton: typeof Api.V1ComposerStashButton = StashButton;
+export const useV1ThreadComposerState: typeof Api.useV1ThreadComposerState = useThreadComposerState;
 export const V1BotFace: typeof Api.V1BotFace = BotFaceForCards;
 export const V1BotFaceAt: typeof Api.V1BotFaceAt = BotFaceDrawing;
 export const V1InboxScreen: typeof Api.V1InboxScreen = InboxScreen;
@@ -102,12 +116,14 @@ export const v1Notifications: typeof Api.v1Notifications = notificationKit;
 export const NotificationSettingsScreen: typeof Api.NotificationSettingsScreen = NotificationScreen;
 export const V1FleetScreen: typeof Api.V1FleetScreen = FleetScreen;
 export const V1FleetSidebar: typeof Api.V1FleetSidebar = FleetSidebar;
+export const V1QRCodeSvg: typeof Api.V1QRCodeSvg = QRCodeSvg;
 
 // The host's entries are validated where they enter v1 (toServerProvider decodes with v1's ServerProvider schema),
 // so the boundary accepts the plain GOAT 2 shape.
 export const installProviderPort: typeof Api.installProviderPort = (port) => installPort(port as ProviderPort | null);
 export const ProvidersSettingsScreen: typeof Api.ProvidersSettingsScreen = ProvidersScreen;
 export const GeneralSettingsScreen: typeof Api.GeneralSettingsScreen = GeneralScreen;
+export const SkillsMcpSettingsScreen: typeof Api.SkillsMcpSettingsScreen = SkillsMcpScreen;
 export const SettingsSidebarNav: typeof Api.SettingsSidebarNav = SettingsNavFrame;
 export const ModelPicker: typeof Api.ModelPicker = Goat2ModelPicker;
 export const BotModelSettings: typeof Api.BotModelSettings = BotModel;

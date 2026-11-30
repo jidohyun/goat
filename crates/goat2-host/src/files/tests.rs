@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::Duration;
 
 use goat2_contracts::{WorkspaceEntry, WorkspaceEntryKind};
@@ -27,6 +27,21 @@ fn git(dir: &Path, args: &[&str]) -> bool {
         .current_dir(dir)
         .output()
         .is_ok_and(|o| o.status.success())
+        && (args.first() != Some(&"init") || args.contains(&"--bare") || no_global_excludes(dir))
+}
+
+/// Hermetic fixtures: a repository-local empty excludes file overrides the machine's global one
+/// (~/.config/git/ignore or core.excludesFile), which would otherwise hide fixture files on a Mac
+/// whose global ignore lists, say, *.png (lane G 2026-11-30).
+fn no_global_excludes(repo: &Path) -> bool {
+    let empty = repo.join(".git/no-global-excludes");
+    std::fs::write(&empty, b"").is_ok()
+        && Command::new("git")
+            .args(["config", "core.excludesFile"])
+            .arg(&empty)
+            .current_dir(repo)
+            .status()
+            .is_ok_and(|s| s.success())
 }
 
 fn has_git() -> bool {
@@ -47,7 +62,7 @@ fn service() -> Arc<FilesService> {
 
 /// Changes arriving within `quiet` of each other, for at most `limit` (a gone folder repeats its
 /// Missing notice every LOST_RETRY, so a plain drain would never end).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn drain(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<Change>,
     quiet: Duration,
@@ -94,6 +109,19 @@ mod search_tests {
         assert!(
             std::process::Command::new("git")
                 .args(["init", "-q"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Hermetic: the machine's global excludes (~/.config/git/ignore, core.excludesFile) must not
+        // hide fixture files; a repository-local empty excludes file overrides them (a Mac whose
+        // global ignore lists *.png failed imageOnly, lane G 2026-11-30).
+        std::fs::write(root.join(".git/no-global-excludes"), b"").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["config", "core.excludesFile"])
+                .arg(root.join(".git/no-global-excludes"))
                 .current_dir(&root)
                 .status()
                 .unwrap()
@@ -885,19 +913,27 @@ fn one_os_watch_per_open_folder_shared_by_tabs_and_none_when_closed() {
     let sink = rec.1.lock().unwrap().clone().unwrap();
     sink(RawEvent::Paths {
         paths: vec![PathBuf::from("/r/src/new.rs")],
-        listing: true,
+        kind: PathChange::Listing,
     });
     assert_eq!(a_rx.try_recv().unwrap(), Change::Dirs(vec!["src".into()]));
     assert_eq!(b_rx.try_recv().unwrap(), Change::Dirs(vec!["src".into()]));
-    // A file's content changing is not a listing change; its .gitignore neighbour is.
+    // A file's content written reaches its folder (an open viewer and the git colours follow, S14);
+    // a metadata-only change does not (reading can touch times), except for an ignore file.
     sink(RawEvent::Paths {
         paths: vec![PathBuf::from("/r/src/new.rs")],
-        listing: false,
+        kind: PathChange::Content,
+    });
+    assert_eq!(a_rx.try_recv().unwrap(), Change::Dirs(vec!["src".into()]));
+    assert_eq!(b_rx.try_recv().unwrap(), Change::Dirs(vec!["src".into()]));
+    sink(RawEvent::Paths {
+        paths: vec![PathBuf::from("/r/src/new.rs")],
+        kind: PathChange::Metadata,
     });
     assert!(a_rx.try_recv().is_err());
+    assert!(b_rx.try_recv().is_err());
     sink(RawEvent::Paths {
         paths: vec![PathBuf::from("/r/.gitignore")],
-        listing: false,
+        kind: PathChange::Metadata,
     });
     // An ignore file changes labels in every open folder below it.
     assert_eq!(
@@ -909,7 +945,7 @@ fn one_os_watch_per_open_folder_shared_by_tabs_and_none_when_closed() {
     // Unwatched folders say nothing.
     sink(RawEvent::Paths {
         paths: vec![PathBuf::from("/r/other/f")],
-        listing: true,
+        kind: PathChange::Listing,
     });
     assert!(a_rx.try_recv().is_err());
 
@@ -1133,7 +1169,7 @@ fn an_ancestor_gitignore_edit_reaches_open_descendants() {
     let sink = rec.1.lock().unwrap().clone().unwrap();
     sink(RawEvent::Paths {
         paths: vec![PathBuf::from("/r/src/.gitignore")],
-        listing: false,
+        kind: PathChange::Metadata,
     });
     assert_eq!(
         rx.try_recv().unwrap(),
@@ -1183,6 +1219,97 @@ async fn a_recreated_folder_is_watched_again() {
         .unwrap()
         .unwrap();
     assert_eq!(change, Change::Dirs(vec!["src".into()]));
+}
+
+/// S14 on 956edd6: an append to a file in an open folder reaches the subscriber (an open viewer rereads,
+/// the tree's git colours follow), with the real OS watcher; reading the file reports nothing.
+/// Ignored by default on macOS (owner ruling 2026-11-30): FSEvents is one queue per Mac, and a busy
+/// fseventsd delivers late or not within any bound (macbookpro2: an append reached a plain FSEventStream
+/// client after 6 s, 19 s, then not within 60 s). Lane G's Dev gate on mac-studio runs it explicitly
+/// (--ignored) every build; the mapping itself is tested on every OS below. Keep this test's path stable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "real FSEvents delivery has no bound on a busy Mac; lane G's Dev gate runs it with --ignored"
+)]
+#[tokio::test]
+async fn an_append_to_a_file_in_an_open_folder_is_reported_and_a_read_is_not() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/notes.md"), "one\n").unwrap();
+    let svc = service();
+    let cwd = root.to_str().unwrap().to_owned();
+    let (mut sub, mut rx) = svc.hub.subscribe();
+    sub.set(svc.resolve_watch(&cwd, &["docs".into()]).0);
+    // Settle first: macOS restarts its stream on a watch-set change and asks for a reread of the open
+    // folders, and FSEvents may still deliver the fixture's own creation, late under load (R-D gate on
+    // macbookpro2): 2 s quiet, at most 15 s.
+    let _ = drain(&mut rx, Duration::from_secs(2), Duration::from_secs(15)).await;
+    // Reading touches nothing a subscriber shows.
+    let _ = std::fs::read_to_string(root.join("docs/notes.md")).unwrap();
+    let quiet = drain(&mut rx, Duration::from_secs(1), Duration::from_secs(2)).await;
+    assert!(quiet.is_empty(), "a read is not a change: {quiet:?}");
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("docs/notes.md"))
+        .unwrap();
+    file.write_all(b"two\n").unwrap();
+    drop(file);
+    let change = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change, Change::Dirs(vec!["docs".into()]));
+    // A size-only change (truncate) is a write too (review on f73186f93: the FSEvents edge).
+    let _ = drain(&mut rx, Duration::from_secs(2), Duration::from_secs(15)).await;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join("docs/notes.md"))
+        .unwrap()
+        .set_len(2)
+        .unwrap();
+    let change = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change, Change::Dirs(vec!["docs".into()]));
+}
+
+/// What notify 8.2 makes of the OS events, on every OS: an append or truncate is a content write
+/// (FSEvents ItemIsFile|ItemModified 0x11000, inotify IN_MODIFY), which reaches the open folder; a
+/// read (Access) and a metadata-only change are not; a rescan flag is Overflow.
+#[test]
+fn os_events_map_writes_to_content_and_reads_to_nothing() {
+    use notify::event::{AccessKind, DataChange, Flag, MetadataKind, ModifyKind};
+    use notify::{Event, EventKind};
+    let p = PathBuf::from("/r/docs/notes.md");
+    let ev = |kind| Event::new(kind).add_path(p.clone());
+    let paths = |e: Event| match watch::classify(e) {
+        RawEvent::Paths { paths, kind } => Some((paths, kind)),
+        RawEvent::Overflow => None,
+    };
+    assert_eq!(
+        paths(ev(EventKind::Modify(ModifyKind::Data(DataChange::Content)))),
+        Some((vec![p.clone()], PathChange::Content))
+    );
+    assert_eq!(
+        paths(ev(EventKind::Modify(ModifyKind::Metadata(
+            MetadataKind::Any
+        )))),
+        Some((vec![p.clone()], PathChange::Metadata))
+    );
+    assert_eq!(
+        paths(ev(EventKind::Access(AccessKind::Read))),
+        Some((Vec::new(), PathChange::Metadata))
+    );
+    assert_eq!(
+        paths(ev(EventKind::Modify(ModifyKind::Any))),
+        Some((vec![p.clone()], PathChange::Listing)),
+        "Windows reports a write as Modify(Any): the folder is reread"
+    );
+    assert_eq!(paths(ev(EventKind::Any).set_flag(Flag::Rescan)), None);
 }
 
 /// Review round 2 probes on c0216a1: a BOM, config includes, and config.worktree without worktreeConfig.
@@ -1802,7 +1929,8 @@ mod file_io_tests {
             results
                 .iter()
                 .filter(|r| r.is_err())
-                .all(|r| *r.as_ref().unwrap_err() == FileFailure::ChangedOnDisk)
+                .all(|r| *r.as_ref().unwrap_err() == FileFailure::ChangedOnDisk),
+            "every loser is told the file now exists: {results:?}"
         );
         assert_eq!(
             std::fs::read_to_string(Path::new(&cwd).join("race.txt")).unwrap(),
@@ -1814,6 +1942,39 @@ mod file_io_tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".goat."))
             .collect();
         assert!(left.is_empty(), "no staging file is left behind");
+    }
+
+    /// P5-S load proof: a create whose target appears between the failed resolve and the dangling-link
+    /// check (another create publishing it) is told the file exists (changed_on_disk), never
+    /// operation_failed; a real dangling link is still refused.
+    #[test]
+    fn a_target_published_mid_resolve_is_changed_on_disk_and_a_dangling_link_still_fails() {
+        let (_d, cwd) = ws();
+        let target = Path::new(&cwd).join("mid.txt");
+        let hook_target = target.clone();
+        file_io::AFTER_MISSING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |candidate: &Path| {
+                if candidate == hook_target && !hook_target.exists() {
+                    std::fs::write(&hook_target, "winner").unwrap();
+                }
+            }));
+        });
+        let raced = file_io::create(&cwd, "mid.txt", "loser", None);
+        file_io::AFTER_MISSING.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(raced.unwrap_err(), FileFailure::ChangedOnDisk);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "winner");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                Path::new(&cwd).join("nowhere"),
+                Path::new(&cwd).join("dangling.txt"),
+            )
+            .unwrap();
+            assert_eq!(
+                file_io::create(&cwd, "dangling.txt", "x", None).unwrap_err(),
+                FileFailure::OperationFailed
+            );
+        }
     }
 
     #[test]

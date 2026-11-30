@@ -78,6 +78,7 @@ async fn a_save_lands_only_in_a_workspace_a_thread_uses_and_honours_its_version(
         side_chat_of: None,
         workspace_strategy: None,
         machine: None,
+        project_id: None,
     })
     .await
     .unwrap();
@@ -352,6 +353,15 @@ async fn a_git_status_key_is_reserved_and_rerun() {
         .status()
         .unwrap();
     assert!(init.success());
+    // Hermetic: the machine's global excludes must not hide a.txt (lane G 2026-11-30).
+    std::fs::write(cwd.join(".git/no-global-excludes"), b"").unwrap();
+    let config = std::process::Command::new("git")
+        .args(["config", "core.excludesFile"])
+        .arg(cwd.join(".git/no-global-excludes"))
+        .current_dir(&cwd)
+        .status()
+        .unwrap();
+    assert!(config.success());
     let cwd = cwd.to_str().unwrap().to_owned();
     let host = Arc::new(host(data.path()).await);
     let router = goat2_host::ws::router(host.clone() as Arc<dyn WsHost>);

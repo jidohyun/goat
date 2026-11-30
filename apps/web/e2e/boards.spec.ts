@@ -352,22 +352,38 @@ test("rows that need you carry the blue dot (approval and question); an unread r
   await expect.poll(() => row.locator("span[dir]").evaluate((el) => getComputedStyle(el).fontWeight)).toBe("600");
 });
 
-test("thread rows are three lines: title and status, a one-line preview, then project · branch · machine with the provider icon (owner 2026-11-30)", async ({ page }) => {
+test("thread rows are GOAT 1 desktop's own two-line card (v1 SidebarThreadRow variant card, owner 2026-11-30)", async ({ page }) => {
   await open(page, "1NEM-1");
-  await addChildCard(page, { id: "t-three", title: "Three line row", parent: null, status: "idle", latestAnswerExcerpt: "Merged the fix." + String.fromCharCode(10) + "Second line stays out.", unread: true,
-    workspace: { mode: "worktree", root: "/Users/you/api-server", worktreePath: "/Users/you/wt/x", branch: "feature/rows", baseRef: "main", managed: true, preparation: "ready" } });
-  await addChildCard(page, { id: "t-asks", title: "Asks a question", parent: null, status: "needs_you", needsYou: { kind: "question", summary: "Which branch should I use?" }, latestAnswerExcerpt: "Earlier answer.", unread: true, cardSeq: 9101 });
-  const row = page.locator('[data-sidebar-row="goat2-local:t-three"]').and(page.getByTestId("sidebar-row-card"));
-  await expect(row.locator("[data-sidebar-row-preview]")).toHaveText("Merged the fix.");
-  await expect(row).toContainText("feature/rows");
-  await expect(page.locator('[data-sidebar-row="goat2-local:t-asks"]').and(page.getByTestId("sidebar-row-card")).locator("[data-sidebar-row-preview]")).toHaveText("Which branch should I use?");
-  // Only Input and Approval are blue: the two needs-you labels share one colour.
-  await addChildCard(page, { id: "t-approve", title: "Wants approval", parent: null, status: "needs_you", needsYou: { kind: "approval", summary: "Run pnpm install?" }, latestAnswerExcerpt: "", unread: true, cardSeq: 9102 });
-  const colorOf = (id: string, label: string) => page.locator('[data-sidebar-row="goat2-local:' + id + '"]').and(page.getByTestId("sidebar-row-card")).getByText(label, { exact: true }).evaluate((el) => getComputedStyle(el).color);
-  expect(await colorOf("t-approve", "Approval")).toBe(await colorOf("t-asks", "Input"));
-  // Three lines: 20 + 16 + 16 px plus gaps and padding (v1's two-line card is 54 px).
+  await addChildCard(page, { id: "t-two", title: "Two line row", parent: null, status: "idle", latestAnswerExcerpt: "Merged the fix.", unread: true });
+  const row = page.locator('[data-sidebar-row="goat2-local:t-two"]').and(page.getByTestId("sidebar-row-card"));
+  await expect(row).toContainText("Two line row");
+  // No preview line: the answer text is not in the row; no project badge on the row (v1 desktop shows the provider icon).
+  await expect(row).not.toContainText("Merged the fix.");
+  await expect(row.locator("[data-project-monogram], [data-thread-card]")).toHaveCount(0);
+  // Line 1: the provider icon leads the title; line 2: the folder name (v1 sidebarFolderName).
+  const lines = row.locator(":scope > div > div");
+  await expect(lines).toHaveCount(2);
+  const first = lines.nth(0);
+  const titleBox = (await first.locator("span[dir]").boundingBox())!;
+  const iconBox = (await first.locator("svg, img").first().boundingBox())!;
+  expect(iconBox.x + iconBox.width).toBeLessThanOrEqual(titleBox.x + 1);
+  await expect(lines.nth(1)).not.toHaveText("");
+  // Two lines: v1's 54 px card.
   const box = await row.boundingBox();
-  expect(box!.height).toBeGreaterThan(70);
+  expect(box!.height).toBeLessThan(60);
+});
+
+test("a working row shows v1 desktop's spinner alone: no visible Working text (v1 SidebarThreadRow.tsx:1288-1345, Jun 2026-11-30)", async ({ page }) => {
+  await open(page, "1NEM-1");
+  await addChildCard(page, { id: "t-run", title: "Long run", parent: null, status: "running", activeRunStartedAt: "2026-11-28T06:30:00Z" });
+  const row = page.locator('[data-sidebar-row="goat2-local:t-run"]').and(page.getByTestId("sidebar-row-card"));
+  await expect(row).toBeVisible();
+  // The spinner is drawn; the status word is for screen readers only (v1 shows only Approval and Input as text).
+  await expect(row.locator("svg.motion-safe\\:visible-animate-sidebar-spin")).toHaveCount(1);
+  const visibleWorking = await row.evaluate((el) => [...el.querySelectorAll("*")].filter((n) => n.childElementCount === 0 && /Working/.test(n.textContent ?? "") && !n.closest(".sr-only")).length);
+  expect(visibleWorking).toBe(0);
+  // Nothing of the mobile card's status label is left (ThreadListV2Card was removed in 03e13d0).
+  await expect(row.locator("[data-card-status], [data-thread-card]")).toHaveCount(0);
 });
 
 test("an unread failed thread ranks in Priority (the Threads fold stays closed)", async ({ page }) => {
@@ -718,9 +734,9 @@ test("thread view: reorder queued with arrow keys; edit state resets when switch
   await page.keyboard.press("ArrowDown");
   await expect(page.locator("[data-timeline] ~ * , body").getByText(/regression test|second queued/).first()).toHaveText("second queued");
   await page.getByLabel("Edit queued message").first().click();
-  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("second queued");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveText("second queued");
   await page.locator("[data-sidebar-row=\"goat2-local:t-auth\"]").click();
-  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveText("");
   await expect(drawer(page)).toContainText("Command approval");
   await expect(drawer(page)).toContainText("bun run test:e2e");
 });
@@ -731,9 +747,9 @@ test("thread mode: start a thread, approve a request, workspace follows the wind
   await page.getByLabel("Message", { exact: true }).fill("Count the TODOs in api-server");
   await page.getByLabel("Message", { exact: true }).press("Enter");
   await expect(page.locator("[data-timeline]")).toContainText("Count the TODOs in api-server");
-  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveText("");
   await page.locator("[data-sidebar-row=\"goat2-local:t-auth\"]").click();
-  await expect(page.getByLabel("Message", { exact: true })).toHaveAttribute("placeholder", "Send a message to decline and redirect the agent");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveAttribute("aria-placeholder", "Send a message to decline and redirect the agent");
   await drawer(page).getByRole("button", { name: "Approve", exact: true }).click();
   await expect(drawer(page)).toHaveCount(0);
   expect(await received(page, "resolve_request")).toEqual([expect.objectContaining({ requestId: "req-e2e", outcome: "accept" })]);
@@ -780,7 +796,7 @@ test("question answers survive resolution exactly (typed text overrides the opti
   await expect(drawer(page)).toContainText("3/3");
   // The delimiter question is choice-only: the composer input is disabled.
   await expect(box).toBeDisabled();
-  await expect(box).toHaveAttribute("placeholder", "Choose an option above");
+  await expect(box).toHaveAttribute("aria-placeholder", "Choose an option above");
   await primary(page, "Previous").click();
   // The composer input is the active question's free-text answer; typing clears the chosen option (v1).
   await box.fill("  report q4.csv");
@@ -788,7 +804,7 @@ test("question answers survive resolution exactly (typed text overrides the opti
   await primary(page, "Next question").click();
   await choice(page, "Semicolon").click();
   await expect(drawer(page)).toHaveCount(0);
-  await expect(box).toHaveValue("");
+  await expect(box).toHaveText("");
   const answers = await page.evaluate(() => (window as unknown as { __goat2FakeAnswers?: unknown }).__goat2FakeAnswers);
   expect(answers).toEqual({ columns: ["Customer"], name: "  report q4.csv", format: "Semicolon" });
 });
@@ -800,15 +816,15 @@ test("paging keeps each question's own answer when two questions in a row take t
   await box.fill("Region");
   await primary(page, "Next question").click();
   await expect(drawer(page)).toContainText("2/3");
-  await expect(box).toHaveValue("");
+  await expect(box).toHaveText("");
   await choice(page, "report.csv").click();
   await expect(drawer(page)).toContainText("3/3");
   await primary(page, "Previous").click();
   await primary(page, "Previous").click();
   await expect(drawer(page)).toContainText("1/3");
-  await expect(box).toHaveValue("Region");
+  await expect(box).toHaveText("Region");
   await primary(page, "Next question").click();
-  await expect(box).toHaveValue("");
+  await expect(box).toHaveText("");
   await expect(choice(page, "report.csv")).toHaveAttribute("aria-pressed", "true");
 });
 
@@ -820,10 +836,10 @@ test("a message typed before a question docks comes back once the question is an
     questions: [{ id: "pick", header: "Branch", question: "Which branch?", options: [{ label: "main", description: "" }, { label: "release", description: "" }] }] }), status: "waiting" } });
   await fakeAppend(page, "t-billing", { type: "request.opened", requestId: "req-pick", runId: "run-b2", itemId: "it-pick", kind: "question", summary: "Which branch?" });
   await expect(drawer(page)).toContainText("Which branch?");
-  await expect(box).toHaveValue("");
+  await expect(box).toHaveText("");
   await choice(page, "release").click();
   await expect(drawer(page)).toHaveCount(0);
-  await expect(box).toHaveValue("my long unsent message");
+  await expect(box).toHaveText("my long unsent message");
   // The timeline keeps the record (v1 system notice).
   await expect(page.locator("[data-timeline]")).toContainText("Asked: Which branch? · Answered: release");
 });
@@ -1037,7 +1053,7 @@ test("a thread id that already shows the new-thread draft keeps it through a car
   await expect(page.getByText("Updating", { exact: true }).first()).toBeVisible();
   await expect(page.locator("[data-thread-opening]")).toHaveCount(0);
   await expect(hero).toHaveCount(1);
-  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("keep this draft");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveText("keep this draft");
 });
 
 test("a started thread whose card came after its start_thread result is blank, not a draft, after a cards_reset (G10 review)", async ({ page }) => {
@@ -1228,6 +1244,7 @@ test("new thread is v1's draft hero: no project, a chosen project as start_threa
   await page.getByLabel("Message", { exact: true }).press("Enter");
   await expect.poll(() => received(page, "start_thread")).toHaveLength(1);
   expect((await received(page, "start_thread"))[0]!.cwd).toBeUndefined();
+  expect((await received(page, "start_thread"))[0]!.projectId).toBeUndefined();
   // With projects: the newest is the default ("What should we build in <project>?"); choosing one makes its folder the
   // thread's cwd and applies its default model.
   await page.evaluate(() => {
@@ -1247,24 +1264,30 @@ test("new thread is v1's draft hero: no project, a chosen project as start_threa
   await expect(page.getByRole("button", { name: "New thread model: gpt-6-luna" })).toBeVisible();
   // The person's own pick survives the host re-sending the same projects (a reconnect sends them again).
   await page.getByRole("button", { name: "New thread model: gpt-6-luna" }).click();
-  await page.getByRole("dialog", { name: "Choose a model" }).getByRole("button", { name: "GPT-6.1 Terra", exact: true }).click();
+  await page.getByRole("dialog", { name: "Choose a model" }).getByRole("group", { name: "Codex · Personal" }).getByRole("button", { name: "GPT-6.1 Terra", exact: true }).click();
   await page.keyboard.press("Escape"); // the panel stays open after a pick (picker v2)
   await expect(page.getByRole("button", { name: "New thread model: gpt-6.1-terra" })).toBeVisible();
   // Re-send the same projects with only the chosen project's title changed, so the re-send is observable on screen.
   await page.evaluate(() => {
-    const fake = (window as unknown as { __goat2Fake: { projectSubs: Set<string>; emit: (f: unknown) => void } }).__goat2Fake;
+    const fake = (window as unknown as { __goat2Fake: { projectSubs: Set<string>; emit: (f: unknown) => void; world: { projects?: unknown[] } } }).__goat2Fake;
     const at = "2026-11-29T00:00:00Z";
     const p = (id: string, title: string, updatedAt: string, defaultModelSelection: unknown) => ({ id, title, workspaceRoot: "/Users/you/" + id, defaultModelSelection, scripts: [], createdAt: at, updatedAt, deletedAt: null });
-    for (const subId of fake.projectSubs) fake.emit({ type: "projects", subId, projects: [p("api-server", "api-server", "2026-11-29T01:00:00Z", { instanceId: "codex", model: "gpt-6.1-terra" }), p("web-dashboard", "web-dashboard (renamed)", "2026-11-29T00:30:00Z", { instanceId: "codex", model: "gpt-6-luna" })] });
+    const projects = [p("api-server", "api-server", "2026-11-29T01:00:00Z", { instanceId: "codex", model: "gpt-6.1-terra" }), p("web-dashboard", "web-dashboard (renamed)", "2026-11-29T00:30:00Z", { instanceId: "codex", model: "gpt-6-luna" })];
+    // The demo host knows them too, so start_thread's projectId is a project it has (it refuses an unknown one).
+    fake.world.projects = projects;
+    for (const subId of fake.projectSubs) fake.emit({ type: "projects", subId, projects });
   });
   await expect(hero.locator("[data-draft-project-trigger]")).toContainText("web-dashboard (renamed)");
   await expect(page.getByRole("button", { name: "New thread model: gpt-6.1-terra" })).toBeVisible();
   await page.getByRole("button", { name: "New thread model: gpt-6.1-terra" }).click();
-  await page.getByRole("dialog", { name: "Choose a model" }).getByRole("button", { name: "GPT-6 Luna", exact: true }).click();
+  await page.getByRole("dialog", { name: "Choose a model" }).getByRole("group", { name: "Codex · Personal" }).getByRole("button", { name: "GPT-6 Luna", exact: true }).click();
   await page.getByLabel("Message", { exact: true }).fill("second");
   await page.getByLabel("Message", { exact: true }).press("Enter");
   await expect.poll(() => received(page, "start_thread")).toHaveLength(2);
-  expect((await received(page, "start_thread"))[1]).toMatchObject({ cwd: "/Users/you/web-dashboard", modelSelection: { instanceId: "codex", model: "gpt-6-luna" } });
+  // start_thread names the project (C5-22, P5-W goat2 0f9c7ad), so the host records it on the thread.
+  expect((await received(page, "start_thread"))[1]).toMatchObject({ cwd: "/Users/you/web-dashboard", projectId: "web-dashboard", modelSelection: { instanceId: "codex", model: "gpt-6-luna" } });
+  await expect.poll(() => page.evaluate(() => Object.values((window as unknown as { __goat2Fake: { world: { threads: Record<string, { card: { title: string; projectId: string | null } }> } } }).__goat2Fake.world.threads)
+    .filter((t) => t.card.title === "second").map((t) => t.card.projectId))).toEqual(["web-dashboard"]);
   // "Add project" (v1 opens its command palette): in a browser without GOAT 2's desktop folder picker, v1's toast says so
   // (e2e/add-project.spec.ts drives the picker).
   await page.locator("[data-thread-sidebar-header]").getByRole("button", { name: "New thread" }).click();
@@ -1279,6 +1302,7 @@ test("new thread is v1's draft hero: no project, a chosen project as start_threa
   await page.getByLabel("Message", { exact: true }).press("Enter");
   await expect.poll(() => received(page, "start_thread")).toHaveLength(3);
   expect((await received(page, "start_thread"))[2]!.cwd).toBeUndefined();
+  expect((await received(page, "start_thread"))[2]!.projectId).toBeUndefined();
 });
 
 test("new thread has v1's BranchToolbar and details card: New worktree goes out as a worktree strategy and the host makes the worktree (P5-W), refs and scripts answer from the host (owner brief 2026-11-29)", async ({ page }) => {
@@ -1356,6 +1380,17 @@ test("the row menu is v1's thread menu: settle flips to un-settle, archive leave
   await page.getByTestId("sidebar-settled-shelf-toggle").click();
   const row = page.locator('[data-sidebar-row="goat2-local:t-copy"]').first();
   await row.click({ button: "right" });
+  // The menu draws with v1's styles (P5-T Dev check on e2a1add82a90: drawn on <body>, outside [data-v1], it had no glass,
+  // 150 px icons and ran off the window): it sits in the v1 portal root, has v1's glass border, icon-sized icons and fits.
+  const menu = page.locator('[data-context-menu="true"]').first();
+  await expect(menu).toBeVisible();
+  expect(await menu.evaluate((el) => getComputedStyle(el).borderTopStyle)).toBe("solid");
+  const icon = (await menu.locator("svg").first().boundingBox())!;
+  expect(icon.width).toBeLessThanOrEqual(20);
+  // The menu clamps itself into the window on the next frame.
+  await expect.poll(async () => { const b = (await menu.boundingBox())!; return b.y + b.height; }).toBeLessThanOrEqual(page.viewportSize()!.height);
+  await expect(page.getByRole("menuitem", { name: /Delete/ })).toBeInViewport();
+  expect(await menu.evaluate((el) => el.closest("[data-v1-portal]") !== null)).toBe(true);
   // Commands without a host yet are shown, disabled, with the later-update note.
   await expect(page.getByRole("menuitem", { name: /Mark unread/ })).toHaveAttribute("aria-disabled", "true");
   await page.getByRole("menuitem", { name: "Settle thread", exact: true }).click();
@@ -1410,7 +1445,7 @@ test("a fenced thread (the host stopped writing it) shows stopped: no Stop, no W
   // The host takes nothing for it: a message stays in the composer with the notice, and nothing is sent.
   await page.getByLabel("Message", { exact: true }).fill("are you there?");
   await page.getByLabel("Message", { exact: true }).press("Enter");
-  await expect(page.getByLabel("Message", { exact: true })).toHaveValue("are you there?");
+  await expect(page.getByLabel("Message", { exact: true })).toHaveText("are you there?");
   await expect(page.getByRole("alert").filter({ hasText: "This thread stopped writing" })).not.toHaveCount(0);
   // Resend does nothing while fenced: the row stays "Not sent" with its Delete.
   await page.locator('[data-outbox="failed"]').getByRole("button", { name: "Resend" }).click();
@@ -1513,8 +1548,17 @@ test("the Now strip shows a running thread with Working when nothing needs you, 
   await setStatus("t-billing");
   await expect(strip.locator("[data-now-item]")).toHaveCount(1);
   const running = strip.locator('[data-now-item="running"]');
-  await expect(running).toContainText("Working");
+  await expect(running.locator("[data-now-working]")).toHaveText("Working");
   await expect(running).toHaveAttribute("data-now-thread", "t-billing");
+  // With the run's start (lane C activeRunStartedAt), the time since it: "Working 3m".
+  await page.evaluate(() => {
+    const fake = (window as unknown as { __goat2Fake: { cardSubs: Set<string>; world: { threads: Record<string, { card: Record<string, unknown> }> }; emit: (f: unknown) => void } }).__goat2Fake;
+    const t = fake.world.threads["t-billing"]!;
+    const card = { ...t.card, status: "running", needsYou: null, activeRunStartedAt: new Date(Date.now() - 3 * 60_000).toISOString(), cardSeq: (t.card.cardSeq as number) + 200 };
+    t.card = card; // the next update below builds on it
+    for (const subId of fake.cardSubs) fake.emit({ type: "card_changed", subId, card });
+  });
+  await expect(running.locator("[data-now-working]")).toHaveText("Working 3m");
   await setStatus(null);
   await expect(strip).toHaveCount(0);
 });

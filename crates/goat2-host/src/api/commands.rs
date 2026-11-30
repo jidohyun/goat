@@ -28,6 +28,7 @@ pub enum Reason {
     ThreadNotFound,
     RequestNotFound,
     RunNotFound,
+    NoActiveRun,
     /// A thread file (asset service) that is missing or gone; create_asset_url (lane C).
     AttachmentNotFound,
     BotNotFound,
@@ -53,14 +54,34 @@ pub enum Reason {
     RestartRequired,
     /// No provider instance of that id (v1 `provider_not_found`).
     ProviderNotFound,
+    /// No external MCP server with that name (W4-3).
+    McpServerNotFound,
+    /// No global skill with that name (W4-3).
+    SkillNotFound,
     /// The provider's driver is not built into this host.
     DriverUnavailable,
     /// No remote machine bound to that device id, or no identity alert for that node (R-D).
     MachineNotFound,
     /// A remote machine's identity changed since the person saw it (trust_machine, R-D).
     IdentityChanged,
+    /// remove_phones revoked, but the phone list could not be saved (R-D).
+    PhonesNotSaved,
+    /// remove_phones dropped the phones here, but the Pen node has not taken the smaller list yet; the host keeps
+    /// sending it and refuses those phones itself meanwhile (R-D).
+    PhonesNotRevokedAtNode,
+    /// This machine lists the most phones it can (8, R-D).
+    PhonesFull,
+    /// A phone pairing was answered already (R-D).
+    AlreadyAnswered,
+    /// No phone pairing of that id waits (R-D).
+    PairingNotFound,
+    /// create_phone_invite resent with the same clientRequestId (R-D; never a replay of the QR).
+    InviteAlreadyCreated,
     /// An external operation may have succeeded, so repeating it is unsafe.
     UnknownOutcome,
+    /// A provider move whose context handoff has not settled yet (G16, C5-24): a second move
+    /// waits for it.
+    HandoffPending,
     Internal,
 }
 
@@ -70,6 +91,7 @@ impl Reason {
             Self::ThreadNotFound => "thread_not_found",
             Self::RequestNotFound => "request_not_found",
             Self::RunNotFound => "run_not_found",
+            Self::NoActiveRun => "no_active_run",
             Self::AttachmentNotFound => "attachment_not_found",
             Self::BotNotFound => "bot_not_found",
             Self::NotAllowed => "not_allowed",
@@ -86,10 +108,19 @@ impl Reason {
             Self::NotAvailable => "not_available",
             Self::RestartRequired => "restart_required",
             Self::ProviderNotFound => "provider_not_found",
+            Self::McpServerNotFound => "mcp_server_not_found",
+            Self::SkillNotFound => "skill_not_found",
             Self::DriverUnavailable => "driver_unavailable",
             Self::MachineNotFound => "machine_not_found",
             Self::IdentityChanged => "identity_changed",
+            Self::PhonesNotSaved => "phones_not_saved",
+            Self::PhonesNotRevokedAtNode => "phones_not_revoked_at_node",
+            Self::PhonesFull => "phones_full",
+            Self::AlreadyAnswered => "already_answered",
+            Self::PairingNotFound => "pairing_not_found",
+            Self::InviteAlreadyCreated => "invite_already_created",
             Self::UnknownOutcome => "unknown_outcome",
+            Self::HandoffPending => "handoff_pending",
             Self::Internal => "internal",
         }
     }
@@ -104,29 +135,38 @@ impl Reason {
             | Self::BotNotFound
             | Self::AttachmentNotFound
             | Self::ProviderNotFound
-            | Self::MachineNotFound => AgentSurfaceErrorCode::NotFound,
+            | Self::McpServerNotFound
+            | Self::SkillNotFound
+            | Self::MachineNotFound
+            | Self::PairingNotFound => AgentSurfaceErrorCode::NotFound,
             Self::NotAllowed => AgentSurfaceErrorCode::PermissionDenied,
-            Self::SteerRefused | Self::RunNotFound => AgentSurfaceErrorCode::FailedPrecondition,
+            Self::SteerRefused | Self::RunNotFound | Self::NoActiveRun => {
+                AgentSurfaceErrorCode::FailedPrecondition
+            }
             Self::ThreadRunning | Self::ResendHeld => AgentSurfaceErrorCode::FailedPrecondition,
             Self::IdempotencyConflict
             | Self::NotQueued
             | Self::StaleRun
             | Self::NotesChanged
-            | Self::IdentityChanged => AgentSurfaceErrorCode::Conflict,
-            Self::ChildBudget => AgentSurfaceErrorCode::ResourceExhausted,
+            | Self::IdentityChanged
+            | Self::HandoffPending
+            | Self::AlreadyAnswered
+            | Self::InviteAlreadyCreated => AgentSurfaceErrorCode::Conflict,
+            Self::ChildBudget | Self::PhonesFull => AgentSurfaceErrorCode::ResourceExhausted,
             Self::PayloadTooLarge | Self::InvalidRequest => AgentSurfaceErrorCode::InvalidRequest,
             Self::NotAvailable => AgentSurfaceErrorCode::Unavailable,
+            Self::PhonesNotRevokedAtNode => AgentSurfaceErrorCode::Unavailable,
             Self::RestartRequired | Self::DriverUnavailable => {
                 AgentSurfaceErrorCode::FailedPrecondition
             }
             Self::UnknownOutcome => AgentSurfaceErrorCode::UnknownOutcome,
-            Self::Internal => AgentSurfaceErrorCode::Internal,
+            Self::Internal | Self::PhonesNotSaved => AgentSurfaceErrorCode::Internal,
         }
     }
 
     /// True only when repeating cannot duplicate an effect and may succeed later.
     pub fn retryable(self) -> bool {
-        matches!(self, Self::ChildBudget)
+        matches!(self, Self::ChildBudget | Self::PhonesNotRevokedAtNode)
     }
 }
 

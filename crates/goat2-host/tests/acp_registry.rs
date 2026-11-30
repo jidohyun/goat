@@ -384,6 +384,7 @@ async fn start_thread(host: &Host, instance: &str, text: &str) -> ThreadId {
             text: Some(text.into()),
             mode: None,
             workspace_strategy: None,
+            project_id: None,
         },
     )
     .await
@@ -1994,6 +1995,7 @@ fn probe_like_spec(cwd: &Path) -> goat2_engine_api::SessionSpec {
         process_generation: 1,
         instructions: None,
         instance: None,
+        external_mcp_servers: Vec::new(),
     }
 }
 

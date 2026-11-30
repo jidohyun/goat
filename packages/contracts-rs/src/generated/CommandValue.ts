@@ -5,10 +5,14 @@ import type { AssetUrl } from "./AssetUrl.ts";
 import type { BotId } from "./BotId.ts";
 import type { BotProfile } from "./BotProfile.ts";
 import type { ChannelListBotNotesResult } from "./ChannelListBotNotesResult.ts";
+import type { DirectoryBrowse } from "./DirectoryBrowse.ts";
+import type { GlobalSkillsInventory } from "./GlobalSkillsInventory.ts";
 import type { InputId } from "./InputId.ts";
 import type { McpAppCallToolResult } from "./McpAppCallToolResult.ts";
 import type { McpAppReadResourceResult } from "./McpAppReadResourceResult.ts";
 import type { McpAppToolInfo } from "./McpAppToolInfo.ts";
+import type { McpServerConfig } from "./McpServerConfig.ts";
+import type { PhoneInvite } from "./PhoneInvite.ts";
 import type { Project } from "./Project.ts";
 import type { ProjectCreateResult } from "./ProjectCreateResult.ts";
 import type { ProjectOpened } from "./ProjectOpened.ts";
@@ -34,7 +38,11 @@ export type CommandValue = {
 /**
  * Result of handoff_worktree.
  */
-worktreeHandoff?: WorktreeMcpHandoffResult, installState?: ProviderInstallState, authState?: ProviderAuthState, accepted?: boolean, registrySearch?: AcpRegistrySearchResult, registryPrepare?: AcpRegistryPrepareResult, notes?: ChannelListBotNotesResult, turnItem?: TurnItem, bot?: BotProfile, threadId?: ThreadId, botId?: BotId, inputId?: InputId, runId?: RunId, requestId?: RequestId,
+worktreeHandoff?: WorktreeMcpHandoffResult, installState?: ProviderInstallState, authState?: ProviderAuthState, accepted?: boolean, registrySearch?: AcpRegistrySearchResult, registryPrepare?: AcpRegistryPrepareResult, notes?: ChannelListBotNotesResult, turnItem?: TurnItem, bot?: BotProfile,
+/**
+ * Result of create_phone_invite (R-D). Holds the invite secret: local UI socket only, never logged. Absent-only.
+ */
+phoneInvite?: PhoneInvite, threadId?: ThreadId, botId?: BotId, inputId?: InputId, runId?: RunId, requestId?: RequestId,
 /**
  * True when this `clientRequestId` was already applied and the earlier result is returned. A
  * refusal of a passing condition is not kept this way: its retry runs again ([ClientFrame]).
@@ -61,6 +69,14 @@ assetUrl?: AssetUrl,
  */
 mcpCallTool?: McpAppCallToolResult,
 /**
+ * Result of `rescan_global_skills` and `remove_global_skill` (W4-3).
+ */
+globalSkills?: GlobalSkillsInventory,
+/**
+ * Redacted external MCP server config saved by `upsert_mcp_server` (W4-3).
+ */
+mcpServer?: McpServerConfig,
+/**
  * `mcp_app_request` `tool_info`.
  */
 mcpToolInfo?: McpAppToolInfo,
@@ -72,6 +88,10 @@ mcpReadResource?: McpAppReadResourceResult,
  * `workspace_list_entries`: the folder's children.
  */
 workspaceListing?: WorkspaceListing,
+/**
+ * `browse_directory`: the folder listed and its matching child folders (C5-23).
+ */
+directoryBrowse?: DirectoryBrowse,
 /**
  * `workspace_read_file`: the file's text (or one page of it).
  */

@@ -108,6 +108,7 @@ mod screen_driver_tests {
 /// A new input for a thread.
 #[derive(Debug, Clone)]
 pub struct NewInput {
+    pub(crate) caller_run: Option<super::commands::CallerRun>,
     pub from: InputSource,
     pub text: String,
     pub attachments: Vec<ChatAttachment>,
@@ -200,6 +201,10 @@ pub enum Msg {
     /// A terminal of this host may have finished, or the hold's fallback re-check is due: queued
     /// work waiting for the session's terminal UI tries again.
     TuiReleased,
+    /// G16: move this started thread to another provider instance through a context handoff
+    /// (the caller checked [super::commands::provider_switch]). Written only while the thread is
+    /// idle; refused while a run is going (see [Actor::switch_provider]).
+    SwitchProvider(goat2_contracts::ModelSelection, Reply<()>),
     /// One run, fenced ([Host::interrupt_thread]): interrupts the active run when it is
     /// `run_id` (or any active run when `run_id` is none), never its wait-mode children; with
     /// `hold` the queue is held as a Stop holds it.
@@ -253,6 +258,9 @@ pub enum Msg {
         /// The instance's usage epoch read before its settings were (rate limits from a
         /// session started under older settings or another account are dropped).
         usage_epoch: u64,
+        /// Approval-redaction guards for resolved external MCP server secrets; transferred into
+        /// [Session] on success and dropped immediately on any failed, cancelled, or fenced start.
+        approval_guards: Vec<crate::secrets::approval_values::ApprovalValueRegistration>,
     },
     Engine {
         pgen: u64,
@@ -291,6 +299,7 @@ impl std::fmt::Debug for Msg {
             Msg::Wake(..) => "wake",
             Msg::OpenTui(..) => "open_tui",
             Msg::TuiReleased => "tui_released",
+            Msg::SwitchProvider(..) => "switch_provider",
             Msg::Stop { .. } => "stop",
             Msg::Interrupt { .. } => "interrupt",
             Msg::ResumeQueue(_) => "resume_queue",
@@ -354,6 +363,37 @@ pub(crate) async fn acquire_fork_head(
         .await
         .map_err(|_| Refusal::new(Reason::NotAvailable, "source actor unavailable"))??;
     Ok(guard)
+}
+
+/// What keeps a started thread from moving to another provider now (the store's
+/// `provider.switched` rules, C5-24 / lane A), as the person reads it; None when it can move.
+/// `runless`: also the open runless engine requests (checked after the old session ended, which
+/// closes its own).
+fn switch_blocker(fold: &goat2_contracts::Fold, runless: bool) -> Option<&'static str> {
+    if fold.active_run_id.is_some()
+        || !fold.pending_steers.is_empty()
+        || !fold.starting_input_ids.is_empty()
+    {
+        return Some("The thread is running; switch providers once it is idle.");
+    }
+    if !fold.held_inputs.is_empty()
+        || fold
+            .open_requests
+            .iter()
+            .any(|r| r.kind == RequestKind::Resend)
+    {
+        return Some("Resend or drop the unconfirmed message before switching providers.");
+    }
+    if runless
+        && fold.open_requests.iter().any(|r| {
+            r.run_id.is_none()
+                && !matches!(r.kind, RequestKind::Resend | RequestKind::UsageLimit)
+                && !matches!(r.origin, Some(goat2_contracts::RequestOrigin::Agent))
+        })
+    {
+        return Some("Answer the open request before switching providers.");
+    }
+    None
 }
 
 fn portable_fork_input(
@@ -439,6 +479,9 @@ struct Session {
     driver: goat2_contracts::EngineDriver,
     /// The instance's usage epoch when this session's settings were read.
     usage_epoch: u64,
+    /// Approval-redaction guards for resolved external MCP server secrets injected into this
+    /// engine process; dropped automatically in [Actor::drop_session].
+    _secret_guards: Vec<crate::secrets::approval_values::ApprovalValueRegistration>,
 }
 
 /// An armed end-of-turn settle (v1 ThreadSettlementAfterRun.ts `make` / `settleAfterRun`).
@@ -1070,6 +1113,7 @@ impl Actor {
     fn sync_runtime(&self) {
         let busy = !matches!(self.phase, Phase::Idle) || !self.pending().is_empty();
         let running = self.active_run_id();
+        let stopping = matches!(&self.phase, Phase::Running(run) if run.stopping);
         let run_slot = match &self.phase {
             Phase::Running(run) => Some(run.permit.slot()),
             _ => None,
@@ -1103,7 +1147,19 @@ impl Actor {
                 rt.last_answer.clear();
             }
             let bound = active.is_some();
+            if let Some(turn) = match &self.phase {
+                Phase::Running(run) if bound && !run.turn_id.is_empty() => {
+                    Some(run.turn_id.clone())
+                }
+                _ => None,
+            } {
+                rt.screen_turn_id = Some(turn);
+            }
+            if !bound {
+                rt.screen_turn_id = None;
+            }
             rt.active_run = active;
+            rt.stopping = stopping;
             rt.run_slot = if bound { run_slot } else { None };
             rt.session_alive = alive;
             rt.process_generation = pgen;
@@ -1121,8 +1177,10 @@ impl Actor {
                     start,
                     result,
                     usage_epoch,
+                    approval_guards,
                 } => {
-                    self.on_started(pgen, start, result, usage_epoch).await;
+                    self.on_started(pgen, start, result, usage_epoch, approval_guards)
+                        .await;
                     self.pending_starts -= 1;
                 }
                 Msg::Forget => self.forgotten = true,
@@ -1216,6 +1274,10 @@ impl Actor {
             Msg::TuiReleased => {
                 self.tui_wait_armed = false;
                 self.maybe_start();
+            }
+            Msg::SwitchProvider(selection, reply) => {
+                let result = self.switch_provider(selection).await;
+                let _ = reply.send(result);
             }
             Msg::OpenTui(size, reply) => {
                 let result = self.open_tui(size).await;
@@ -1321,8 +1383,10 @@ impl Actor {
                 start,
                 result,
                 usage_epoch,
+                approval_guards,
             } => {
-                self.on_started(pgen, start, result, usage_epoch).await;
+                self.on_started(pgen, start, result, usage_epoch, approval_guards)
+                    .await;
                 self.pending_starts -= 1;
             }
             Msg::Engine { pgen, event } => {
@@ -1610,6 +1674,16 @@ impl Actor {
     ) -> Result<InputAck, Refusal> {
         // A fenced thread would never run it: refused, never accepted silently.
         if self.is_fenced() {
+            if input
+                .caller_run
+                .as_ref()
+                .is_some_and(|caller| caller.thread_id == self.id)
+            {
+                return Err(Refusal::passing(
+                    Reason::NoActiveRun,
+                    "the calling run is no longer active, so nothing was written",
+                ));
+            }
             return Err(fenced_refusal());
         }
         let card = self
@@ -1674,12 +1748,29 @@ impl Actor {
             let order = self.host.publish_order(&self.id);
             let _ordered = order.lock().expect("publish order");
             let mut archived = false;
+            let mut caller_ended = false;
             let appended = self
                 .host
                 .inner
                 .store
                 .append_recovery_decided(&self.id, boundary, &mut |card| {
-                    if accepted.kind == Some(InputKind::MergeBack) && card.archived_at.is_some() {
+                    // Store slot -> runtime mutex; runtime_update closures do not take store locks.
+                    // For another thread its run can end after this snapshot and before the append.
+                    let caller_live = input.caller_run.as_ref().is_none_or(|caller| {
+                        let runtime = self.host.runtime_of(&caller.thread_id);
+                        if caller.thread_id == self.id {
+                            !self.is_fenced()
+                                && matches!(&self.phase, Phase::Running(run) if run.run_id == caller.run_id && !run.stopping)
+                                && runtime.is_some_and(|rt| rt.process_generation == caller.process_generation && rt.fenced.is_none())
+                        } else {
+                            runtime.is_some_and(|rt| rt.active_run.as_ref() == Some(&caller.run_id)
+                                && rt.process_generation == caller.process_generation && !rt.stopping && rt.fenced.is_none())
+                        }
+                    });
+                    if !caller_live {
+                        caller_ended = true;
+                        Vec::new()
+                    } else if accepted.kind == Some(InputKind::MergeBack) && card.archived_at.is_some() {
                         archived = true;
                         Vec::new()
                     } else {
@@ -1695,6 +1786,9 @@ impl Actor {
                     )
                 })?
                 .ok_or_else(|| {
+                    if caller_ended {
+                        return Refusal::passing(Reason::NoActiveRun, "the calling run is no longer active, so nothing was written");
+                    }
                     if archived {
                         return Refusal::new(Reason::NotAllowed, "merge target is archived");
                     }
@@ -1754,6 +1848,7 @@ impl Actor {
                 if let Phase::Running(run) = &mut self.phase {
                     run.stopping = true;
                     let (turn, run_id) = (run.turn_id.clone(), run.run_id.clone());
+                    self.host.runtime_update(&self.id, |rt| rt.stopping = true);
                     self.stop_wait_children(&run_id);
                     self.interrupt_or_fence(&turn).await;
                 }
@@ -1808,10 +1903,13 @@ impl Actor {
         let store = &self.host.inner.store;
         let parent = store.card(&self.id).and_then(|card| card.side_chat_of);
         let host = &self.host;
-        let inputs = engine_inputs(store, parent.as_ref(), std::slice::from_ref(q), |parent| {
+        let mut inputs = engine_inputs(store, parent.as_ref(), std::slice::from_ref(q), |parent| {
             live_answers(host, parent)
         })
         .await;
+        if matches!(q.source, InputSource::User) {
+            crate::bot::frame_steer(&self.host, &self.id, &mut inputs);
+        }
         // Bound before the engine can answer for it (the steer window).
         let one = std::slice::from_ref(&q.input_id);
         crate::bot::inputs_bound(&self.host, &run_id, one);
@@ -2164,6 +2262,7 @@ impl Actor {
         match self
             .accept_with(
                 NewInput {
+                    caller_run: None,
                     from: InputSource::System,
                     text,
                     attachments: Vec::new(),
@@ -2470,6 +2569,94 @@ impl Actor {
         self.append(events);
     }
 
+    /// G16 [Msg::SwitchProvider]: refused while an earlier handoff is pending, and while a run is
+    /// going: the store moves a thread only with nothing in flight, and an answer of success for a
+    /// move held until the run ends could not be kept if the end brought a resend hold or an open
+    /// request (or a restart). v1 (ChatView.logic.ts:959, ProviderSwitchWait.ts `916b5ccc1b2)
+    /// applies the selection at the next turn start; here the person switches once it is idle.
+    async fn switch_provider(
+        &mut self,
+        selection: goat2_contracts::ModelSelection,
+    ) -> Result<(), Refusal> {
+        let fold = self
+            .host
+            .inner
+            .store
+            .fold(&self.id)
+            .ok_or_else(|| Refusal::new(Reason::ThreadNotFound, "thread not found"))?;
+        if fold.pending_handoff.is_some() {
+            return Err(Refusal::new(
+                Reason::HandoffPending,
+                "The last provider switch is still being handed off; try again once it finishes.",
+            ));
+        }
+        if !matches!(self.phase, Phase::Idle) {
+            return Err(Refusal::new(
+                Reason::ThreadRunning,
+                "The thread is running; switch providers once it is idle.",
+            ));
+        }
+        if !self.fork_holds.is_empty() {
+            // A fork is copying the head; the source keeps its provider until the copy is done.
+            return Err(Refusal::new(
+                Reason::ThreadRunning,
+                "The thread is being forked; switch providers once the fork is made.",
+            ));
+        }
+        self.write_switch(selection).await
+    }
+
+    /// Write `provider.switched` (C5-24): the old instance's session ends first, so the next run
+    /// starts on the new instance; the handoff stays pending until that run delivers it (H2).
+    async fn write_switch(
+        &mut self,
+        selection: goat2_contracts::ModelSelection,
+    ) -> Result<(), Refusal> {
+        let store = self.host.inner.store.clone();
+        let card = store
+            .card(&self.id)
+            .ok_or_else(|| Refusal::new(Reason::ThreadNotFound, "thread not found"))?;
+        if card.engine.provider_instance_id == selection.instance_id {
+            return Ok(());
+        }
+        if store
+            .fold(&self.id)
+            .is_some_and(|f| f.pending_handoff.is_some())
+        {
+            return Err(Refusal::new(
+                Reason::HandoffPending,
+                "The last provider switch is still being handed off; try again once it finishes.",
+            ));
+        }
+        // The store refuses a move with something in flight (C5-24, lane A); a refused append
+        // would fence the thread, so the same conditions are answered here first: what ending
+        // the session cannot clear before it ends, its runless requests after.
+        if let Some(fold) = store.fold(&self.id)
+            && let Some(why) = switch_blocker(&fold, false)
+        {
+            return Err(Refusal::new(Reason::InvalidRequest, why));
+        }
+        if self.session.is_some() {
+            // Ends the old instance's session; its runless requests close with it.
+            self.stop_session("provider switched").await;
+        }
+        if let Some(fold) = store.fold(&self.id)
+            && let Some(why) = switch_blocker(&fold, true)
+        {
+            return Err(Refusal::new(Reason::InvalidRequest, why));
+        }
+        let switched = goat2_contracts::ProviderSwitched {
+            context_handoff_id: goat2_contracts::ContextHandoffId::new(new_id("handoff")),
+            provider_instance_id: selection.instance_id.clone(),
+            model_selection: selection,
+            from_provider_instance_id: card.engine.provider_instance_id.clone(),
+            from_model_selection: card.engine.model_selection.clone(),
+            strategy: goat2_contracts::HandoffStrategy::FullThreadSummary,
+        };
+        self.write_durable(vec![LogEvent::ProviderSwitched(Box::new(switched))])?;
+        Ok(())
+    }
+
     fn maybe_start(&mut self) {
         if !matches!(self.phase, Phase::Idle)
             || (self.held && self.start_only.is_none())
@@ -2618,6 +2805,7 @@ impl Actor {
             // (launch settings, private home) is filled in when the factory is picked.
             instructions: None,
             instance: None,
+            external_mcp_servers: Vec::new(),
         };
         self.phase = Phase::Starting(permit);
         // The process start waits for a start slot when every one is in use: then the input
@@ -2644,12 +2832,16 @@ impl Actor {
                     pgen,
                     start,
                     result: Err("the host is shutting down".to_owned()),
+                    approval_guards: Vec::new(),
                 });
                 return;
             }
             // Read before the settings: a write in between makes this session's rate limits stale
             // (dropped), never the other way round.
             let usage_epoch = host.inner.providers.usage_epoch(&instance);
+            let mut approval_guards: Vec<
+                crate::secrets::approval_values::ApprovalValueRegistration,
+            > = Vec::new();
             // The thread's provider instance picks the driver (the factory registry).
             let result = match host.inner.providers.factory_for_start(&instance) {
                 Ok((factory, target, driver)) => {
@@ -2657,7 +2849,49 @@ impl Actor {
                     spec.mcp.bearer_token =
                         host.issue_token(&spec.thread_id, pgen, screen_capable_driver(&driver));
                     spec.instance = Some(target);
-                    factory.start(spec).await.map_err(|e| start_failure(&e))
+                    if let Ok(store) = &host.inner.mcp_servers {
+                        let resolved = store
+                            .resolve_for_driver_kind(
+                                &driver,
+                                &host.inner.settings.get(),
+                                host.inner.secret_reader.as_deref(),
+                                &host.inner.approval_values,
+                            )
+                            .await;
+                        for skipped in &resolved.skipped {
+                            match skipped.reason {
+                                crate::mcp_servers::SkipReason::Disabled => {}
+                                crate::mcp_servers::SkipReason::UnsupportedTransport => {
+                                    tracing::debug!(
+                                        thread = %spec.thread_id,
+                                        server = %skipped.name,
+                                        reason = ?skipped.reason,
+                                        "skipping external MCP server with unsupported transport"
+                                    );
+                                }
+                                _ => {
+                                    tracing::warn!(
+                                        thread = %spec.thread_id,
+                                        server = %skipped.name,
+                                        reason = ?skipped.reason,
+                                        "skipping external MCP server for engine session"
+                                    );
+                                }
+                            }
+                        }
+                        spec.external_mcp_servers = resolved.servers;
+                        approval_guards = resolved.approval_guards;
+                    }
+                    if host.is_shutting_down() {
+                        approval_guards.clear();
+                        Err("the host is shutting down".to_owned())
+                    } else {
+                        let started = factory.start(spec).await.map_err(|e| start_failure(&e));
+                        if started.is_err() {
+                            approval_guards.clear();
+                        }
+                        started
+                    }
                 }
                 Err(reason) => Err(format!("engine start failed: {reason}")),
             };
@@ -2669,12 +2903,14 @@ impl Actor {
                 if let Ok(handle) = result {
                     handle.session.shutdown().await;
                 }
+                drop(approval_guards);
                 host.settle_start(start);
                 let _ = tx.send(Msg::Started {
                     usage_epoch,
                     pgen,
                     start,
                     result: Err("the host is shutting down".to_owned()),
+                    approval_guards: Vec::new(),
                 });
                 return;
             }
@@ -2683,6 +2919,7 @@ impl Actor {
                 pgen,
                 start,
                 result,
+                approval_guards,
             });
         });
         self.host.start_task(start, task.abort_handle());
@@ -2694,6 +2931,7 @@ impl Actor {
         start: u64,
         result: Result<EngineHandle, String>,
         usage_epoch: u64,
+        approval_guards: Vec<crate::secrets::approval_values::ApprovalValueRegistration>,
     ) {
         // Every way out settles the start, after any engine shutdown below has finished.
         let _settle = SettleStart(self.host.clone(), start);
@@ -2745,6 +2983,7 @@ impl Actor {
                     session,
                     driver: handle.engine_ref.driver.clone(),
                     usage_epoch,
+                    _secret_guards: approval_guards,
                 });
                 let mut events = handle.events;
                 let tx = self.tx.clone();
@@ -2753,8 +2992,8 @@ impl Actor {
                     let mut exited = false;
                     while let Some(event) = events.recv().await {
                         exited |= matches!(event, EngineEvent::Exited { .. });
-                        if let EngineEvent::TurnStarted { run_id, .. } = &event {
-                            host.bind_start_gate(&thread, pgen, run_id);
+                        if let EngineEvent::TurnStarted { run_id, turn } = &event {
+                            host.bind_start_gate(&thread, pgen, run_id, &turn.id);
                         }
                         if tx.send(Msg::Engine { pgen, event }).is_err() {
                             return;
@@ -3001,6 +3240,8 @@ impl Actor {
                 }
                 rt.busy = true;
                 rt.active_run = Some(run_id.clone());
+                rt.stopping = false;
+                rt.screen_turn_id = None;
                 rt.run_slot = Some(slot);
                 rt.session_alive = true;
                 rt.process_generation = pgen;
@@ -3038,6 +3279,12 @@ impl Actor {
         }
         match result {
             TurnStartResult::Accepted { turn_id } => {
+                // G15, v1 parity (owner 2026-11-30): the turn is accepted, so this run no longer
+                // counts as starting and gives back the critical-pressure slot now; the next
+                // waiting run is admitted at once. v1 frees its critical start lane at this same
+                // point (EffectOutbox.ts:215-219 with RunExecutionService.ts:1900-1906
+                // @916b5ccc1b2, see RunSlot::turn_accepted). The run keeps its run slot.
+                permit.turn_accepted();
                 let mut events = vec![LogEvent::RunAccepted(RunAccepted {
                     run_id: run_id.clone(),
                     engine_turn_ref: EngineTurnRef {
@@ -3305,13 +3552,15 @@ impl Actor {
                     self.host
                         .runtime_update(&self.id, |rt| rt.last_answer = text);
                 }
+                // The stream leaves the live set before its item.completed is appended: a
+                // subscriber never sends its text after that line (core/mod.rs StreamingText).
+                self.host.stream_done(&self.id, &item_id);
                 self.append(vec![LogEvent::ItemCompleted(Box::new(ItemCompleted {
                     run_id,
                     item,
                     engine_locator: locator,
                     blob: None,
                 }))]);
-                self.host.stream_done(&self.id, &item_id);
             }
             EngineEvent::RequestOpened {
                 turn_id,
@@ -3904,14 +4153,19 @@ impl Actor {
         run_id: &RunId,
         events: impl FnOnce(&Self) -> Vec<LogEvent>,
     ) {
+        self.host.runtime_update(&self.id, |rt| {
+            if rt.active_run.as_ref() == Some(run_id) {
+                rt.stopping = true;
+            }
+        });
+        self.host.inner.screen.cancel(self.id.as_str());
         let fence = self.host.fence_lock(&self.id);
         let fenced = fence.lock_owned().await;
-        // Built under the fence: MCP writes for the run in the start window are all in by now.
-        let events = events(self);
-        self.append(events);
+        self.host.inner.screen.cancel(self.id.as_str());
         self.host.runtime_update(&self.id, |rt| {
             if rt.active_run.as_ref() == Some(run_id) {
                 rt.active_run = None;
+                rt.stopping = false;
                 rt.run_slot = None;
             }
             // A late TurnStarted must not republish the ended run.
@@ -3919,6 +4173,9 @@ impl Actor {
                 gate.state.send_if_modified(super::refuse);
             }
         });
+        // Built under the fence: MCP writes for the run in the start window are all in by now.
+        let events = events(self);
+        self.append(events);
         drop(fenced);
         self.stop_wait_children(run_id);
         self.host.forget_wait_mode(run_id);
@@ -3931,11 +4188,23 @@ impl Actor {
         }
         // MCP writes for this run commit under the same fence: one in progress finishes first,
         // later ones see the run ended and write nothing.
+        self.host.runtime_update(&self.id, |rt| rt.stopping = true);
+        self.host.inner.screen.cancel(self.id.as_str());
         let fence = self.host.fence_lock(&self.id);
         let fenced = fence.lock_owned().await;
+        self.host.inner.screen.cancel(self.id.as_str());
         let Phase::Running(run) = std::mem::replace(&mut self.phase, Phase::Idle) else {
             return;
         };
+        // Publish the end alongside the phase change, before any async cleanup.
+        self.host.runtime_update(&self.id, |rt| {
+            rt.active_run = None;
+            rt.stopping = false;
+            rt.run_slot = None;
+            if let Some(gate) = rt.start_gate.take() {
+                gate.state.send_if_modified(super::refuse);
+            }
+        });
         let mut events = Vec::new();
         // A start whose answer was lost (its turn was never accepted): the inputs still queued
         // are held as maybe delivered. Without this, an agent's request in the start window
@@ -4011,8 +4280,25 @@ impl Actor {
             // text is still kept (as interrupted: the item never completed), and the gap shows.
             tracing::warn!(thread = %self.id, run = %run.run_id, items = cut.len(), "a completed run left streamed items without item.completed");
         }
-        self.cut_items
-            .extend(cut.iter().map(|c| (c.item.id.clone(), run.turn_id.clone())));
+        // Only while the run's turn is still tracked (the rule of [Actor::cut_items]): an engine
+        // that exited took its turns with it (drop_session emptied turn_runs before this finish),
+        // so none of its late items can come, and its next session may reuse the ids (an ACP
+        // agent relaunched on its resumed session numbers its turns from 1 again). A kept entry
+        // would drop that later run's own item as "already stored".
+        if self.turn_runs.iter().any(|(turn, _)| *turn == run.turn_id) {
+            self.cut_items
+                .extend(cut.iter().map(|c| (c.item.id.clone(), run.turn_id.clone())));
+        }
+        // A bot run stopped mid-answer reports the cut answer, not the previous one (the run's
+        // report reads last_answer below): the last cut assistant message, as a completed one
+        // would have set it.
+        if let Some(text) = cut.iter().rev().find_map(|c| match &c.item.body {
+            TurnItemBody::AssistantMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        }) {
+            self.host
+                .runtime_update(&self.id, |rt| rt.last_answer = text);
+        }
         events.extend(
             cut.into_iter()
                 .map(|c| LogEvent::ItemCompleted(Box::new(c))),
@@ -4052,6 +4338,11 @@ impl Actor {
                 .checkpoints
                 .after_run(&self.id, &card.engine.cwd, &run.run_id);
         }
+        // Every stream of the run leaves the live set before its cut items and run.finished are
+        // appended (core/mod.rs StreamingText); the run's phase is already Idle, so no delta of
+        // it starts a stream again (on_engine's turn check). Nothing is awaited from here to the
+        // append.
+        self.host.stream_clear(&self.id);
         self.append(events);
         if let Some(rt) = self.host.runtime_of(&self.id)
             && let Some(kind) = rt.kind
@@ -4065,14 +4356,6 @@ impl Actor {
                 &rt.last_answer,
             );
         }
-        self.host.runtime_update(&self.id, |rt| {
-            rt.active_run = None;
-            rt.run_slot = None;
-            // A late TurnStarted must not republish the ended run.
-            if let Some(gate) = rt.start_gate.take() {
-                gate.state.send_if_modified(super::refuse);
-            }
-        });
         drop(fenced);
         if run.no_cascade {
             // Interrupted on its own: the waits on its children end with it, the children run on.
@@ -4084,7 +4367,6 @@ impl Actor {
             self.stop_wait_children(&run.run_id);
         }
         self.host.forget_wait_mode(&run.run_id);
-        self.host.stream_clear(&self.id);
         let run_id = run.run_id.clone();
         let steers = run.steers.clone();
         drop(run);
@@ -4285,6 +4567,13 @@ impl Actor {
         self.host.drop_waiters_of(run_id);
     }
 
+    async fn stop_screen(&self) {
+        let fence = self.host.fence_lock(&self.id);
+        let _guard = fence.lock_owned().await;
+        self.host.runtime_update(&self.id, |rt| rt.stopping = true);
+        self.host.inner.screen.cancel(self.id.as_str());
+    }
+
     /// [Host::interrupt_thread] in the actor, one message, so the fence and the interrupt are
     /// atomic against a new run starting. Only a running run (one with a run id) can match.
     async fn interrupt(
@@ -4317,6 +4606,7 @@ impl Actor {
                 children_stopped: Vec::new(),
             };
         }
+        self.stop_screen().await;
         if hold {
             self.set_held(true);
         }
@@ -4335,6 +4625,7 @@ impl Actor {
         // A run a Stop or an earlier interrupt already reached is not interrupted again: a
         // second engine interrupt that fails would stop the whole session.
         let already = std::mem::replace(&mut run.stopping, true);
+        self.host.runtime_update(&self.id, |rt| rt.stopping = true);
         if !already && turn_id.is_empty() {
             self.finish_run(RunOutcome::Interrupted, reason).await;
         } else if !already {
@@ -4349,6 +4640,9 @@ impl Actor {
     }
 
     async fn stop(&mut self, hold: bool) -> Option<RunId> {
+        if matches!(self.phase, Phase::Running(_)) {
+            self.stop_screen().await;
+        }
         // A queued start not begun yet does not happen: its input stays queued.
         self.start_only = None;
         if hold {
@@ -4360,6 +4654,9 @@ impl Actor {
             Phase::Running(run) => std::mem::replace(&mut run.stopping, true),
             _ => false,
         };
+        if matches!(&self.phase, Phase::Running(_)) {
+            self.host.runtime_update(&self.id, |rt| rt.stopping = true);
+        }
         match &mut self.phase {
             // Preparing a workspace is work that has not started yet either (v1 ChildNeedsStop
             // counts preparing): hold, so the input waits once the preparation ends instead of
@@ -4633,6 +4930,7 @@ impl Actor {
                 expiring,
             );
             Some(NewInput {
+                caller_run: None,
                 from: InputSource::System,
                 text,
                 attachments: Vec::new(),
@@ -4938,6 +5236,7 @@ impl Actor {
     /// the run phase in memory. No `run.finished` is faked: the store settles the run at the
     /// next start like any run cut off by a crash.
     async fn settle_fenced(&mut self) {
+        self.stop_screen().await;
         if self.session.is_some() {
             self.stop_session("the thread log could not be written")
                 .await;
@@ -4953,6 +5252,7 @@ impl Actor {
             self.phase = Phase::Idle;
             self.host.runtime_update(&self.id, |rt| {
                 rt.active_run = None;
+                rt.stopping = false;
                 rt.run_slot = None;
             });
             if let Some(run_id) = run_id {
@@ -5168,6 +5468,7 @@ pub(crate) fn wake_input(outcome: &ChildOutcome, child_title: &str) -> NewInput 
         outcome.child_thread_id, child_title, status, outcome.summary
     );
     NewInput {
+        caller_run: None,
         from: InputSource::Child {
             thread_id: outcome.child_thread_id.clone(),
         },
@@ -5407,6 +5708,7 @@ mod fork_guard_tests {
         actor
             .send(Msg::Input(
                 NewInput {
+                    caller_run: None,
                     from: InputSource::System,
                     text: "merged result".into(),
                     attachments: vec![],
@@ -5437,6 +5739,7 @@ mod fork_guard_tests {
         actor
             .send(Msg::Input(
                 NewInput {
+                    caller_run: None,
                     from: InputSource::System,
                     text: "merged result".into(),
                     attachments: vec![],
@@ -5474,6 +5777,7 @@ mod fork_guard_tests {
         actor
             .send(Msg::Input(
                 NewInput {
+                    caller_run: None,
                     from: InputSource::System,
                     text: "normal send".into(),
                     attachments: vec![],
@@ -5627,5 +5931,337 @@ mod fork_guard_tests {
         .await
         .expect("source must start after failed acquisition reply");
         host.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod external_mcp_session_tests {
+    use super::*;
+    use crate::api::WsHost;
+    use crate::core::HostOptions;
+    use crate::engine::fake::{FakeEngine, FakeScript};
+    use crate::engine::{ExternalMcpTransport, ResolvedExternalMcpServer};
+    use crate::secrets::{ReferenceReader, SecretValue};
+    use crate::stall::StallRecorder;
+    use crate::store::{LaneAStore, ThreadStore};
+    use goat2_contracts::{McpSecretInput, McpServerInput, SecretReference};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct StaticRefReader {
+        provider: String,
+        reference: String,
+        value: String,
+    }
+
+    #[async_trait::async_trait]
+    impl ReferenceReader for StaticRefReader {
+        async fn read(&self, reference: &SecretReference) -> Result<SecretValue, ()> {
+            if reference.provider == self.provider && reference.reference == self.reference {
+                Ok(SecretValue::new(self.value.clone()))
+            } else {
+                Err(())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn actor_injects_external_mcp_servers_and_binds_approval_guards_to_session_lifetime() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = LaneAStore::open(dir.path()).unwrap();
+        let store = Arc::new(store);
+        let thread_id = ThreadId::new("mcp-session-thread");
+        let card: goat2_contracts::ThreadCard = serde_json::from_str(include_str!(
+            "../../../goat2-contracts/tests/fixtures/thread_card/example.json"
+        ))
+        .unwrap();
+        store
+            .create(
+                &thread_id,
+                goat2_contracts::ThreadCreated {
+                    kind: goat2_contracts::ThreadKind::User,
+                    title: "external mcp test".into(),
+                    project_id: None,
+                    bot_id: None,
+                    parent: None,
+                    side_chat_of: None,
+                    forked_from: None,
+                    engine_ref: None,
+                    workspace: None,
+                    client_request_id: None,
+                    request_hash: None,
+                    engine: card.engine,
+                    follow_up_mode: FollowUpMode::Followup,
+                },
+            )
+            .unwrap();
+
+        let stored_secret = "sk-actor-stored-canary-44444";
+        let ref_secret = "Bearer op-actor-ref-canary-55555";
+        let fake = FakeEngine::new(FakeScript {
+            auto_finish: false,
+            ..FakeScript::default()
+        });
+        let mut options =
+            HostOptions::new(dir.path().to_path_buf(), 1, "token".into(), "/tmp".into());
+        options.secret_reader = Some(Arc::new(StaticRefReader {
+            provider: "1password".into(),
+            reference: "op://Vault/Mcp/actor-token".into(),
+            value: ref_secret.into(),
+        }));
+        let host = Host::open(
+            options,
+            store,
+            Arc::new(fake.clone()),
+            StallRecorder::open(dir.path()).unwrap(),
+        )
+        .unwrap();
+        host.start(&[]).await.unwrap();
+
+        // Configure one stored-secret stdio server and one reference-backed HTTP server.
+        let mcp_store = host.inner.mcp_servers.as_ref().unwrap();
+        mcp_store
+            .upsert(
+                &host.inner.settings,
+                "filesystem",
+                McpServerInput::Stdio {
+                    enabled: true,
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "fs-server".into()],
+                    env: BTreeMap::from([(
+                        "API_KEY".into(),
+                        McpSecretInput::Value {
+                            value: stored_secret.into(),
+                        },
+                    )]),
+                },
+            )
+            .unwrap();
+        mcp_store
+            .upsert(
+                &host.inner.settings,
+                "linear",
+                McpServerInput::Http {
+                    enabled: true,
+                    url: "https://mcp.linear.app/sse".into(),
+                    headers: BTreeMap::from([(
+                        "Authorization".into(),
+                        McpSecretInput::Reference {
+                            reference: SecretReference {
+                                provider: "1password".into(),
+                                reference: "op://Vault/Mcp/actor-token".into(),
+                            },
+                        },
+                    )]),
+                },
+            )
+            .unwrap();
+
+        // Before session start, neither secret is registered in ApprovalValues.
+        assert_eq!(
+            host.inner.approval_values.redact(stored_secret),
+            stored_secret
+        );
+        assert_eq!(host.inner.approval_values.redact(ref_secret), ref_secret);
+
+        // Send an input so the actor starts an engine session.
+        host.command(goat2_contracts::ClientFrame::SendInput {
+            req_id: "mcp-send-1".into(),
+            client_request_id: "mcp-input-1".into(),
+            thread_id: thread_id.clone(),
+            text: "hello".into(),
+            mode: InputMode::Followup,
+            attachments: None,
+            workspace_strategy: None,
+        })
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !fake.turn_attempts().iter().any(|(id, _)| id == &thread_id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("engine session should start and accept turn");
+
+        // FakeEngine received both resolved external MCP servers in SessionSpec.
+        let starts = fake.start_external_mcp_servers();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            starts[0],
+            vec![
+                ResolvedExternalMcpServer {
+                    name: "filesystem".into(),
+                    provider_name: "filesystem_goat".into(),
+                    transport: ExternalMcpTransport::Stdio {
+                        command: "npx".into(),
+                        args: vec!["-y".into(), "fs-server".into()],
+                        env: BTreeMap::from([("API_KEY".into(), stored_secret.into())]),
+                    },
+                },
+                ResolvedExternalMcpServer {
+                    name: "linear".into(),
+                    provider_name: "linear_goat".into(),
+                    transport: ExternalMcpTransport::Http {
+                        url: "https://mcp.linear.app/sse".into(),
+                        headers: BTreeMap::from([("Authorization".into(), ref_secret.into())]),
+                    },
+                },
+            ]
+        );
+
+        // While the session is alive, ApprovalValues scrubs both resolved secrets.
+        assert_eq!(
+            host.inner
+                .approval_values
+                .redact(&format!("env={stored_secret} hdr={ref_secret}")),
+            "env=[REDACTED] hdr=[REDACTED]"
+        );
+
+        // Finish the running turn cleanly, then stop the engine session (simulated engine exit ->
+        // drop_session) and verify the guards drop immediately.
+        assert!(fake.finish_turn(&thread_id, "done"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host
+                .runtime_of(&thread_id)
+                .is_some_and(|rt| rt.active_run.is_some())
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("first turn should finish cleanly");
+        assert!(fake.crash(&thread_id, "process ended"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while host
+                .runtime_of(&thread_id)
+                .is_some_and(|rt| rt.session_alive)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session should drop after engine exit");
+
+        assert_eq!(
+            host.inner.approval_values.redact(stored_secret),
+            stored_secret,
+            "stored secret guard must drop when session stops"
+        );
+        assert_eq!(
+            host.inner.approval_values.redact(ref_secret),
+            ref_secret,
+            "reference secret guard must drop when session stops"
+        );
+
+        // A failed engine start must also release guards immediately (never leak registrations).
+        fake.set_script(FakeScript {
+            auto_finish: false,
+            fail_start: Some("boom".into()),
+            ..FakeScript::default()
+        });
+        host.command(goat2_contracts::ClientFrame::SendInput {
+            req_id: "mcp-send-2".into(),
+            client_request_id: "mcp-input-2".into(),
+            thread_id: thread_id.clone(),
+            text: "trigger failed start".into(),
+            mode: InputMode::Followup,
+            attachments: None,
+            workspace_strategy: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(card) = host.store().card(&thread_id)
+                    && card.status == goat2_contracts::ThreadStatus::NeedsYou
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed start should settle with a resend request");
+
+        assert_eq!(
+            host.inner.approval_values.redact(stored_secret),
+            stored_secret,
+            "failed start must not retain approval secret guards"
+        );
+        assert_eq!(
+            host.inner.approval_values.redact(ref_secret),
+            ref_secret,
+            "failed start must not retain reference secret guards"
+        );
+
+        host.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod switch_blocker_tests {
+    use super::*;
+
+    fn request(kind: RequestKind, run: Option<&str>, agent: bool) -> RequestOpened {
+        RequestOpened {
+            opened_at: None,
+            request_id: RequestId::new("req"),
+            run_id: run.map(RunId::new),
+            item_id: None,
+            kind,
+            summary: "s".into(),
+            context: None,
+            options: None,
+            recommended: None,
+            item: None,
+            origin: agent.then_some(goat2_contracts::RequestOrigin::Agent),
+            expires_at: None,
+            secret: None,
+            handoff: None,
+        }
+    }
+
+    /// G16: the host answers the store's provider.switched in-flight rules (lane A) before
+    /// writing, so a refused move never fences the thread.
+    #[test]
+    fn the_switch_waits_for_what_the_store_would_refuse() {
+        let idle = goat2_contracts::Fold::default();
+        assert_eq!(switch_blocker(&idle, true), None);
+        let mut running = idle.clone();
+        running.active_run_id = Some(RunId::new("run"));
+        assert!(switch_blocker(&running, true).unwrap().contains("running"));
+        let mut resend = idle.clone();
+        resend
+            .open_requests
+            .push(request(RequestKind::Resend, Some("run"), false));
+        assert!(
+            switch_blocker(&resend, false)
+                .unwrap()
+                .contains("Resend or drop")
+        );
+        let mut signin = idle.clone();
+        signin
+            .open_requests
+            .push(request(RequestKind::Signin, None, false));
+        assert!(
+            switch_blocker(&signin, true)
+                .unwrap()
+                .contains("open request")
+        );
+        // Before the old session ends, its own runless requests are not counted (ending it
+        // closes them).
+        assert_eq!(switch_blocker(&signin, false), None);
+        // A usage limit and an agent's own runless ask do not hold the move (the store's rule).
+        let mut others = idle.clone();
+        others
+            .open_requests
+            .push(request(RequestKind::UsageLimit, None, false));
+        others
+            .open_requests
+            .push(request(RequestKind::Question, None, true));
+        assert_eq!(switch_blocker(&others, true), None);
     }
 }

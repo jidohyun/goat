@@ -2,7 +2,9 @@
 import type { FoldCounters } from "./FoldCounters.ts";
 import type { HeldInputs } from "./HeldInputs.ts";
 import type { InputId } from "./InputId.ts";
+import type { IsoDateTime } from "./IsoDateTime.ts";
 import type { NativeAgentSummary } from "./NativeAgentSummary.ts";
+import type { PendingHandoff } from "./PendingHandoff.ts";
 import type { QueuedInput } from "./QueuedInput.ts";
 import type { RequestOpened } from "./RequestOpened.ts";
 import type { RunId } from "./RunId.ts";
@@ -45,6 +47,12 @@ export type Fold = {
  */
 activeRunId: RunId | null,
 /**
+ * The active run's `run.started` `at` (C5-25): set with `activeRunId` and cleared with it
+ * (`run.finished`, restart settlement). Absent-only; null is invalid; checkpoints written
+ * before this field read as absent, which means unknown while a run is active.
+ */
+activeRunStartedAt?: IsoDateTime,
+/**
  * Inputs carried by the active run's `run.started`.
  */
 activeRunInputIds: Array<InputId>,
@@ -73,6 +81,11 @@ steeredInputs?: Array<QueuedInput>,
  * above). Omitted when empty; checkpoints written before this field read as empty.
  */
 pendingSteers?: Array<QueuedInput>,
+/**
+ * The provider move waiting for its handoff item (see [PendingHandoff]). Absent when none;
+ * null is invalid; checkpoints written before this field read as none.
+ */
+pendingHandoff?: PendingHandoff,
 /**
  * Queued inputs the host admitted to start the next run right away (`input.accepted`
  * `startsRun`), in acceptance order. Invariant: always a subset of `queuedInputs`; an id

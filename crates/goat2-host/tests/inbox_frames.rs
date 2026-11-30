@@ -377,6 +377,10 @@ async fn inbox_frames_answer_or_refuse_and_never_echo_a_secret() {
             "remote-start",
             json!({"type":"start_thread","reqId":"remote-start","clientRequestId":"rc2-start","kind":"user","machine":{"nodeId":"remote","name":"Remote"}}),
         ),
+        (
+            "project-start",
+            json!({"type":"start_thread","reqId":"project-start","clientRequestId":"c522-project","kind":"user","modelSelection":{"instanceId":"codex","model":"example"},"projectId":"proj-1"}),
+        ),
     ] {
         ws.send(Message::text(frame.to_string())).await.unwrap();
         let res = until(&mut ws, &mut all, |f| {
@@ -384,7 +388,13 @@ async fn inbox_frames_answer_or_refuse_and_never_echo_a_secret() {
         })
         .await;
         assert_eq!(res["ok"], false, "{res}");
-        assert_eq!(res["error"]["reason"], "not_available", "{res}");
+        // P5-W wired start_thread projectId: an unknown project is project_not_found (C5-22).
+        let expected = if req == "project-start" {
+            "project_not_found"
+        } else {
+            "not_available"
+        };
+        assert_eq!(res["error"]["reason"], expected, "{res}");
         assert!(!res.to_string().contains("Remote"), "{res}");
         let mut same = frame.clone();
         same["reqId"] = json!(format!("{req}-same"));
@@ -397,7 +407,11 @@ async fn inbox_frames_answer_or_refuse_and_never_echo_a_secret() {
         assert!(replay.get("value").is_none());
         let mut different = frame;
         different["reqId"] = json!(format!("{req}-different"));
-        different["machine"]["name"] = json!("sentinel-secret-arguments");
+        if different.get("machine").is_some() {
+            different["machine"]["name"] = json!("sentinel-secret-arguments");
+        } else {
+            different["projectId"] = json!("sentinel-secret-arguments");
+        }
         ws.send(Message::text(different.to_string())).await.unwrap();
         let conflict = until(&mut ws, &mut all, |f| {
             f["type"] == "command_result" && f["reqId"] == format!("{req}-different")
@@ -427,6 +441,15 @@ async fn inbox_frames_answer_or_refuse_and_never_echo_a_secret() {
             "trust-same",
             json!({"type":"trust_machine","reqId":"trust-same","clientRequestId":"rd-trust","penNodeId":"bbbbbbbbbbbbbbbbbbbbbbbbbb","deviceId":"device-a"}),
         ),
+        // R-D phones: a test host has no Pen registration, so an invite passes (not_available), the same on a resend
+        (
+            "invite",
+            json!({"type":"create_phone_invite","reqId":"invite","clientRequestId":"rd-invite"}),
+        ),
+        (
+            "invite-same",
+            json!({"type":"create_phone_invite","reqId":"invite-same","clientRequestId":"rd-invite"}),
+        ),
     ] {
         ws.send(Message::text(frame.to_string())).await.unwrap();
         let res = until(&mut ws, &mut all, |f| {
@@ -435,6 +458,36 @@ async fn inbox_frames_answer_or_refuse_and_never_echo_a_secret() {
         .await;
         assert_eq!(res["error"]["reason"], "not_available", "{res}");
     }
+    // R-D phones slice 3b: an answer for a pairing that does not wait is pairing_not_found, replayed on a resend
+    for req in ["answer", "answer-same"] {
+        let frame = json!({"type":"answer_phone_pairing","reqId":req,"clientRequestId":"rd-answer","pairingId":"cccccccccccccccccccccccccc","accept":false});
+        ws.send(Message::text(frame.to_string())).await.unwrap();
+        let res = until(&mut ws, &mut all, |f| {
+            f["type"] == "command_result" && f["reqId"] == req
+        })
+        .await;
+        assert_eq!(res["error"]["reason"], "pairing_not_found", "{res}");
+    }
+    // R-D phones slice 3b: this host keeps a phone list, so remove_phones is served (an id not listed is ignored)
+    // and a resend with the same clientRequestId gets the same answer.
+    for req in ["remove", "remove-same"] {
+        let frame = json!({"type":"remove_phones","reqId":req,"clientRequestId":"rd-remove","phoneIds":["aaaaaaaaaaaaaaaaaaaaaaaaaa"]});
+        ws.send(Message::text(frame.to_string())).await.unwrap();
+        let res = until(&mut ws, &mut all, |f| {
+            f["type"] == "command_result" && f["reqId"] == req
+        })
+        .await;
+        assert_eq!(res["ok"], true, "{res}");
+    }
+    // and the local UI's phone feed: the whole list (none on a fresh host)
+    ws.send(Message::text(
+        json!({"type":"subscribe_phones","subId":"phones"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    let phones = until(&mut ws, &mut all, |f| f["type"] == "phones").await;
+    assert_eq!(phones["subId"], "phones");
+    assert_eq!(phones["phones"], json!([]));
 
     // Lane E's inbox feed: the host's open items at once (none on a fresh host).
     ws.send(Message::text(
@@ -658,5 +711,80 @@ async fn an_invalid_device_id_turns_the_fleet_feed_off_with_its_reason() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join("environment-id")).unwrap(),
         "not a valid id\n"
+    );
+}
+
+/// C5-23 served by P3-F: browse_directory lists a folder through the real host; a missing folder
+/// refuses without echoing the path; the key is reserved like a workspace read (an identical repeat
+/// runs again, other arguments on it are a conflict).
+#[tokio::test]
+async fn browse_directory_lists_a_folder_and_never_echoes_a_missing_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeEngine::new(FakeScript::default());
+    let cfg = HostConfig {
+        data_dir: dir.path().to_path_buf(),
+        port: 0,
+        ui_token: Some("ui-secret".into()),
+        engine: EngineChoice::Fake,
+        codex_bin: None,
+        claude_bin: None,
+        grok_bin: None,
+        fx_bin: None,
+        antigravity_bin: None,
+        exit_on_stdin_close: false,
+        owner: Default::default(),
+        owner_id: None,
+    };
+    let running = goat2_host::server::start_with_engine(cfg, Some(Arc::new(fake)))
+        .await
+        .unwrap();
+    let ready = running.ready.clone();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}?token=ui-secret", ready.ws_url))
+        .await
+        .unwrap();
+    let mut all = Vec::new();
+    let work = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(work.path()).unwrap();
+    std::fs::create_dir(root.join("alpha")).unwrap();
+    std::fs::create_dir(root.join("beta")).unwrap();
+    let root = root.to_str().unwrap().to_owned();
+    let mut ask = async |req: &str, key: &str, partial: &str| {
+        let frame = json!({"type":"browse_directory","reqId":req,"clientRequestId":key,"partialPath":partial});
+        ws.send(Message::text(frame.to_string())).await.unwrap();
+        until(&mut ws, &mut all, |f| {
+            f["type"] == "command_result" && f["reqId"] == req
+        })
+        .await
+    };
+    let listed = ask("browse-1", "c523-browse", &format!("{root}/")).await;
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(
+        listed["value"]["directoryBrowse"]["parentPath"],
+        root.as_str()
+    );
+    let names: Vec<_> = listed["value"]["directoryBrowse"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].clone())
+        .collect();
+    assert_eq!(names, [json!("alpha"), json!("beta")]);
+    std::fs::create_dir(std::path::Path::new(&root).join("gamma")).unwrap();
+    let again = ask("browse-2", "c523-browse", &format!("{root}/")).await;
+    assert_eq!(
+        again["value"]["directoryBrowse"]["entries"]
+            .as_array()
+            .map(Vec::len),
+        Some(3),
+        "{again}"
+    );
+    let other = ask("browse-3", "c523-browse", "~/").await;
+    assert_eq!(other["error"]["reason"], "idempotency_conflict", "{other}");
+    let missing = ask("browse-4", "c523-missing", "~/sentinel-secret-folder/").await;
+    assert_eq!(missing["ok"], false, "{missing}");
+    assert_eq!(missing["error"]["reason"], "path_missing", "{missing}");
+    assert!(
+        !missing.to_string().contains("sentinel-secret-folder"),
+        "{missing}"
     );
 }

@@ -76,6 +76,7 @@ pub(crate) fn create_bot(
         host,
         None,
         NewThread {
+            project_id: None,
             kind: ThreadKind::Bot,
             title: name.clone(),
             bot_id: Some(bot_id.clone()),
@@ -161,6 +162,17 @@ pub(crate) fn bot_of_thread(host: &Host, thread: &goat2_contracts::ThreadId) -> 
         .iter()
         .find(|b| &b.session_thread_id == thread)
         .cloned()
+}
+
+/// Whether `thread` is a bot's own session thread (memory only, nothing cloned: called for
+/// every append in Host::publish).
+pub(crate) fn is_bot_thread(host: &Host, thread: &goat2_contracts::ThreadId) -> bool {
+    host.inner
+        .bots
+        .lock()
+        .expect("bots")
+        .iter()
+        .any(|b| &b.session_thread_id == thread)
 }
 
 /// Load `bots/*.json`; create the main bot GOAT on first start.

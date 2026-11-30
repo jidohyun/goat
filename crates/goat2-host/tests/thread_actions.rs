@@ -368,6 +368,7 @@ async fn start_thread(t: &T, key: &str, text: Option<&str>) -> ThreadId {
             mode: None,
             side_chat_of: None,
             workspace_strategy: None,
+            project_id: None,
         })
         .await
         .unwrap()
@@ -1683,6 +1684,7 @@ fn active_run(t: &T, id: &ThreadId) -> goat2_contracts::RunId {
 
 fn caller(t: &T, id: &ThreadId) -> goat2_host::api::Caller {
     goat2_host::api::Caller {
+        process_generation: 1,
         thread_id: id.clone(),
         run_id: active_run(t, id),
         kind: ThreadKind::User,

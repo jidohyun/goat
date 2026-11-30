@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -32,6 +32,66 @@ fn fixture(name: &str) -> PathBuf {
         .join("../../apps/forge-helper/test/fixtures")
         .join(name)
 }
+/// Loader hook for fixtures that import the lifted v1 sources.
+fn v1_hooks() -> PathBuf {
+    helper_dependencies();
+    fixture("../support/v1Hooks.ts")
+}
+/// The Node fixtures import the helper's dependencies (`effect` and the
+/// workspace contracts). A fresh checkout has none, so install them once with
+/// the repository's frozen lockfile, then reuse them: a stamp of the lockfile
+/// and the helper manifest skips the install until either changes.
+fn helper_dependencies() {
+    static READY: OnceLock<()> = OnceLock::new();
+    READY.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let helper = root.join("apps/forge-helper");
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for input in [root.join("pnpm-lock.yaml"), helper.join("package.json")] {
+            std::hash::Hash::hash(
+                &std::fs::read(&input)
+                    .unwrap_or_else(|error| panic!("read {}: {error}", input.display())),
+                &mut hasher,
+            );
+        }
+        let key = format!("{:016x}\n", std::hash::Hasher::finish(&hasher));
+        let stamp = helper.join("node_modules/.goat2-test-install");
+        let installed = || helper.join("node_modules/effect").is_dir();
+        if installed() && std::fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let preflight = std::process::Command::new(root.join("scripts/disk-preflight.sh"))
+            .current_dir(&root)
+            .output()
+            .expect("run scripts/disk-preflight.sh before installing forge-helper dependencies");
+        assert!(
+            preflight.status.success(),
+            "forge-helper dependencies need installing and scripts/disk-preflight.sh refused the install:\n{}{}",
+            String::from_utf8_lossy(&preflight.stdout),
+            String::from_utf8_lossy(&preflight.stderr)
+        );
+        let install = std::process::Command::new("pnpm")
+            .current_dir(&root)
+            .args([
+                "install",
+                "--frozen-lockfile",
+                "--filter",
+                "@goat2/forge-helper...",
+                "--config.confirmModulesPurge=false",
+            ])
+            .output()
+            .unwrap_or_else(|error| {
+                panic!("forge-helper dependencies need installing and `pnpm` could not start: {error}")
+            });
+        assert!(
+            install.status.success() && installed(),
+            "`pnpm install --frozen-lockfile --filter @goat2/forge-helper...` failed:\n{}{}",
+            String::from_utf8_lossy(&install.stdout),
+            String::from_utf8_lossy(&install.stderr)
+        );
+        std::fs::write(&stamp, key).expect("write the forge-helper install stamp");
+    });
+}
 fn key(number: u32) -> PullRequestRef {
     PullRequestRef {
         cwd: "/repo".into(),
@@ -43,11 +103,29 @@ fn key(number: u32) -> PullRequestRef {
 fn summary(number: u32) -> Value {
     json!({"host":"github.com", "repository":"owner/repo", "number": number, "url":"https://example.test/pr", "state":"open", "title":format!("PR {number}"), "headBranch":"feature", "baseBranch":"main", "isDraft":false, "updatedAt":null, "syncedAt":"now"})
 }
+fn node_executable() -> &'static Path {
+    static NODE: OnceLock<PathBuf> = OnceLock::new();
+    NODE.get_or_init(|| {
+        helper_dependencies();
+        let output = std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .expect("resolve the Node executable from PATH");
+        assert!(output.status.success(), "Node executable lookup failed");
+        let stdout = String::from_utf8(output.stdout).expect("Node executable path is UTF-8");
+        let path = PathBuf::from(stdout.trim_end_matches(['\r', '\n']));
+        assert!(
+            path.is_absolute() && path.is_file(),
+            "invalid Node executable path"
+        );
+        path
+    })
+}
 fn config(entry: &str, args: Vec<OsString>, timeout: Duration) -> HelperConfig {
     let mut all = vec![fixture(entry).into_os_string()];
     all.extend(args);
     HelperConfig {
-        program: "node".into(),
+        program: node_executable().into(),
         args: all,
         initialize: json!({"protocol":1,"driver":"fake","fake":{"pullRequests":[summary(1), summary(2)]}}),
         timeout,
@@ -170,9 +248,9 @@ async fn provider_tree_dies_on_helper_sigkill_and_generation_retirement() {
         let descendant_file = dir.path().join("descendant");
         let retire_file = dir.path().join("retire");
         let group_file = dir.path().join("group");
-        let hook = fixture("../support/v1Hooks.ts");
+        let hook = v1_hooks();
         let backend = Arc::new(HelperBackend::new(HelperConfig {
-            program: "node".into(),
+            program: node_executable().into(),
             args: vec![
                 "--import".into(),
                 hook.into_os_string(),
@@ -236,7 +314,7 @@ async fn obsolete_group_announcement_retires_helper() {
     let descendant_file = dir.path().join("descendant");
     let announcement_file = dir.path().join("announced");
     let backend = Arc::new(HelperBackend::new(HelperConfig {
-        program: "node".into(),
+        program: node_executable().into(),
         args: vec![
             fixture("raw-group-main.ts").into_os_string(),
             helper_file.as_os_str().into(),
@@ -291,10 +369,10 @@ async fn helper_death_before_handoff_never_launches_credentialed_child() {
     let descendant_file = dir.path().join("descendant");
     let group_file = dir.path().join("group");
     let backend = Arc::new(HelperBackend::new(HelperConfig {
-        program: "node".into(),
+        program: node_executable().into(),
         args: vec![
             "--import".into(),
-            fixture("../support/v1Hooks.ts").into_os_string(),
+            v1_hooks().into_os_string(),
             fixture("provider-tree-main.ts").into_os_string(),
             helper_file.as_os_str().into(),
             child_file.as_os_str().into(),

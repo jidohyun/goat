@@ -28,7 +28,7 @@
 //!   change reopens the session with `--resume` (v1 keys the query on its permission policy,
 //!   `claudeRuntimeQueryPolicyKey`, and declares no runtime-mode switch in session).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -38,13 +38,15 @@ use async_trait::async_trait;
 use goat2_contracts::{
     AssistantMessagePhase, ChatAttachment, ChatAttachmentType, ContentStreamKind, EngineDriver,
     EngineItemLocator, EngineRef, InputId, ItemId, MessageId, NativeItemRef, NativeRefStrength,
-    PlanId, ProviderCapabilities, ProviderProbeResult, RequestId, RequestKind, RequestOutcome,
-    SubagentOrigin, ThreadId, TurnItem, TurnItemBody, TurnItemStatus,
+    PlanId, ProviderCapabilities, ProviderInstanceId, ProviderProbeResult, ProviderUsageSnapshot,
+    ProviderUsageWindow, RequestId, RequestKind, RequestOutcome, SubagentOrigin, ThreadId,
+    TurnItem, TurnItemBody, TurnItemStatus,
 };
 use goat2_engine_api::{
     EngineError, EngineEvent, EngineFactory, EngineHandle, EngineInput, EngineSession,
-    ProviderTarget, RequestAnswer, SessionSpec, SteerResult, SteerStatus, TerminalLaunch,
-    TurnOutcome, TurnSettings, TurnStartResult,
+    ExternalMcpTransport, ProbeOptions, ProbeOutcome, ProbeUsageUpdate, ProviderTarget,
+    RequestAnswer, ResolvedExternalMcpServer, SessionSpec, SteerResult, SteerStatus,
+    TerminalLaunch, TurnOutcome, TurnSettings, TurnStartResult,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -132,12 +134,52 @@ impl std::fmt::Debug for ClaudeEngineOptions {
     }
 }
 
+/// Per-instance cached usage metadata populated by `get_usage` probes and live `rate_limit_event`
+/// frames so concurrent sessions and probes merge cleanly without losing probed windows or
+/// overwriting fresher live updates.
+#[derive(Debug, Clone, Default)]
+struct CachedClaudeUsage {
+    names: usage::ClaudeScopedLimitNames,
+    windows: Vec<ProviderUsageWindow>,
+    last_live_ms: Option<i64>,
+}
+
+type ClaudeUsageCache = Arc<Mutex<HashMap<String, CachedClaudeUsage>>>;
+type ClaudeModelRoutes = Arc<Mutex<HashMap<String, BTreeMap<String, String>>>>;
+
+fn resolve_instance_model_id(
+    model_routes: &ClaudeModelRoutes,
+    instance_id: &str,
+    model_id: &str,
+) -> String {
+    model_routes
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(instance_id)
+                .map(|routes| crate::models::resolve_routed_model(model_id, routes))
+        })
+        .unwrap_or_else(|| model_id.to_owned())
+}
+
+fn apply_instance_model_route(
+    model_routes: &ClaudeModelRoutes,
+    instance_id: &str,
+    model: &mut CompiledModel,
+) {
+    model.api_model_id = resolve_instance_model_id(model_routes, instance_id, &model.api_model_id);
+}
+
 /// Starts one `claude` process per thread.
 #[derive(Debug, Clone, Default)]
 pub struct ClaudeEngineFactory {
     pub options: ClaudeEngineOptions,
     /// Running sign-ins, one per provider instance.
     auth: Arc<crate::auth::AuthFlows>,
+    /// Probed scoped limit names and latest windows per provider instance.
+    usage_cache: ClaudeUsageCache,
+    /// Probed canonical-slug -> wire-model routes (Bedrock / Vertex) per provider instance.
+    model_routes: ClaudeModelRoutes,
 }
 
 impl ClaudeEngineFactory {
@@ -145,6 +187,8 @@ impl ClaudeEngineFactory {
         Self {
             options,
             auth: Arc::default(),
+            usage_cache: Arc::default(),
+            model_routes: Arc::default(),
         }
     }
 }
@@ -152,7 +196,13 @@ impl ClaudeEngineFactory {
 #[async_trait]
 impl EngineFactory for ClaudeEngineFactory {
     async fn start(&self, spec: SessionSpec) -> Result<EngineHandle, EngineError> {
-        start_session(self.options.clone(), spec).await
+        start_session(
+            self.options.clone(),
+            spec,
+            Arc::clone(&self.usage_cache),
+            Arc::clone(&self.model_routes),
+        )
+        .await
     }
 
     fn terminal_resume(
@@ -165,10 +215,16 @@ impl EngineFactory for ClaudeEngineFactory {
             return Err(EngineError::Unsupported("terminal_resume".into()));
         }
         let (launch, _) = instance_launch(&self.options.launch, Some(target));
+        let mut compiled = CompiledModel::compile(&engine.model_selection);
+        apply_instance_model_route(
+            &self.model_routes,
+            target.instance_id.as_str(),
+            &mut compiled,
+        );
         let args = crate::launch::terminal_resume_args(
             &launch,
             &engine.cwd,
-            &CompiledModel::compile(&engine.model_selection),
+            &compiled,
             PermissionMode::for_runtime_mode(engine.runtime_mode.clone()),
             &session.id,
         )
@@ -213,11 +269,80 @@ impl EngineFactory for ClaudeEngineFactory {
         Ok(crate::probe::probe(&launch).await)
     }
 
+    async fn probe_instance_full(
+        &self,
+        target: &ProviderTarget,
+        _options: &ProbeOptions,
+    ) -> Result<ProbeOutcome, EngineError> {
+        let (launch, _) = instance_launch(&self.options.launch, Some(target));
+        let probe_started_ms = util::now_ms();
+        let crate::probe::ClaudeFullProbe {
+            probe,
+            mut usage,
+            scoped_limit_names: names,
+            model_routes: routes,
+        } = crate::probe::probe_with_usage(&launch, &target.instance_id).await;
+        if let Some(routes) = routes
+            && let Ok(mut route_map) = self.model_routes.lock()
+        {
+            if routes.is_empty() {
+                route_map.remove(target.instance_id.as_str());
+            } else {
+                route_map.insert(target.instance_id.to_string(), routes);
+            }
+        }
+        if let Ok(mut cache) = self.usage_cache.lock() {
+            match &mut usage {
+                ProbeUsageUpdate::Clear => {
+                    cache.remove(target.instance_id.as_str());
+                }
+                ProbeUsageUpdate::Snapshot(snapshot) if snapshot.status.is_none() => {
+                    let entry = cache.entry(target.instance_id.to_string()).or_default();
+                    entry.names = names.unwrap_or_default();
+                    if entry
+                        .last_live_ms
+                        .is_some_and(|live_ms| live_ms > probe_started_ms)
+                    {
+                        // Live events arrived while the probe was in flight: add any probed-only
+                        // windows and backfill missing resets_at without clobbering live values.
+                        for probed_window in &snapshot.windows {
+                            if let Some(existing) =
+                                entry.windows.iter_mut().find(|w| w.id == probed_window.id)
+                            {
+                                if existing.resets_at.is_none() {
+                                    existing.resets_at = probed_window.resets_at.clone();
+                                }
+                                if existing.window_duration_mins.is_none() {
+                                    existing.window_duration_mins =
+                                        probed_window.window_duration_mins;
+                                }
+                            } else {
+                                entry.windows.push(probed_window.clone());
+                            }
+                        }
+                        usage::sort_usage_windows(&mut entry.windows);
+                        snapshot.windows = entry.windows.clone();
+                    } else {
+                        entry.windows = snapshot.windows.clone();
+                        usage::sort_usage_windows(&mut entry.windows);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(ProbeOutcome { probe, usage })
+    }
+
     async fn generate_text(
         &self,
         target: &ProviderTarget,
-        request: goat2_engine_api::TextGenerationRequest,
+        mut request: goat2_engine_api::TextGenerationRequest,
     ) -> Result<serde_json::Value, EngineError> {
+        request.model = resolve_instance_model_id(
+            &self.model_routes,
+            target.instance_id.as_str(),
+            &request.model,
+        );
         crate::text_generation::generate(&self.options, target, request).await
     }
 
@@ -269,6 +394,12 @@ impl EngineFactory for ClaudeEngineFactory {
         &self,
         target: &ProviderTarget,
     ) -> Result<goat2_contracts::ProviderAuthState, EngineError> {
+        if let Ok(mut cache) = self.usage_cache.lock() {
+            cache.remove(target.instance_id.as_str());
+        }
+        if let Ok(mut route_map) = self.model_routes.lock() {
+            route_map.remove(target.instance_id.as_str());
+        }
         let (launch, _) = instance_launch(&self.options.launch, Some(target));
         self.auth.logout(&launch, target).await
     }
@@ -542,9 +673,15 @@ struct Inner {
     cwd: String,
     mcp_url: String,
     mcp_token: String,
+    external_mcp_servers: Vec<ResolvedExternalMcpServer>,
+    extra_secret_needles: Vec<String>,
     append_system_prompt: Option<String>,
     /// `CLAUDE_CONFIG_DIR` came from the provider instance: its path stays out of messages.
     home_from_instance: bool,
+    /// Shared per-instance probed scoped limit names & cached windows.
+    usage_cache: ClaudeUsageCache,
+    /// Shared per-instance canonical->wire model routes (Bedrock / Vertex).
+    model_routes: ClaudeModelRoutes,
     state: Mutex<State>,
     events: mpsc::UnboundedSender<EngineEvent>,
     controls: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
@@ -574,6 +711,8 @@ pub struct ClaudeSession {
 async fn start_session(
     options: ClaudeEngineOptions,
     spec: SessionSpec,
+    usage_cache: ClaudeUsageCache,
+    model_routes: ClaudeModelRoutes,
 ) -> Result<EngineHandle, EngineError> {
     let (launch, home_from_instance) = instance_launch(&options.launch, spec.instance.as_ref());
     let identity = match &spec.resume {
@@ -588,18 +727,36 @@ async fn start_session(
         }
         None => SessionIdentity::New(util::uuid()),
     };
-    let model = CompiledModel::compile(&spec.engine.model_selection);
+    let provider_instance_id = spec
+        .instance
+        .as_ref()
+        .map(|target| target.instance_id.to_string())
+        .unwrap_or_else(|| spec.engine.provider_instance_id.to_string());
+    let mut model = CompiledModel::compile(&spec.engine.model_selection);
+    apply_instance_model_route(&model_routes, &provider_instance_id, &mut model);
     let permission_mode = PermissionMode::for_runtime_mode(spec.engine.runtime_mode);
     let (events, events_rx) = mpsc::unbounded_channel();
+    let mut extra_secret_needles: Vec<String> = spec
+        .external_mcp_servers
+        .iter()
+        .flat_map(ResolvedExternalMcpServer::redactable_secret_values)
+        .map(str::to_owned)
+        .collect();
+    extra_secret_needles.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    extra_secret_needles.dedup();
     let inner = Arc::new(Inner {
         options,
         launch,
         thread_id: spec.thread_id.clone(),
-        provider_instance_id: spec.engine.provider_instance_id.to_string(),
+        provider_instance_id,
         cwd: spec.engine.cwd.clone(),
         mcp_url: spec.mcp.url.clone(),
         mcp_token: spec.mcp.bearer_token.clone(),
+        external_mcp_servers: spec.external_mcp_servers.clone(),
+        extra_secret_needles,
         home_from_instance,
+        usage_cache,
+        model_routes,
         append_system_prompt: spec
             .instructions
             .as_ref()
@@ -692,9 +849,13 @@ impl Inner {
         })
     }
 
+    fn redact_secrets(&self, text: &str) -> String {
+        util::redact_secrets_with_extra(text, &self.mcp_token, &self.extra_secret_needles)
+    }
+
     /// Every reason that leaves the driver is redacted: Claude's errors can echo request headers.
     fn emit(&self, mut event: EngineEvent) {
-        let redact = |text: &mut String| *text = util::redact_secrets(text, &self.mcp_token);
+        let redact = |text: &mut String| *text = self.redact_secrets(text);
         match &mut event {
             EngineEvent::TurnFinished {
                 outcome: TurnOutcome::Failed { reason },
@@ -771,7 +932,7 @@ impl Inner {
             return Err("Claude is not running".to_string());
         }
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result.map_err(|error| util::redact_secrets(&error, &self.mcp_token)),
+            Ok(Ok(result)) => result.map_err(|error| self.redact_secrets(&error)),
             Ok(Err(_)) => Err("Claude exited before answering".to_string()),
             Err(_) => {
                 if let Ok(mut controls) = self.controls.lock() {
@@ -910,19 +1071,18 @@ impl Inner {
         self.control(Value::Object(initialize), self.options.boot_timeout)
             .await
             .map_err(|error| format!("Claude did not initialize: {error}"))?;
-        if !self.mcp_url.is_empty() {
-            let servers = json!({"goat": {
-                "type": "http",
-                "url": self.mcp_url,
-                "headers": {"Authorization": format!("Bearer {}", self.mcp_token)},
-                "timeout": self.options.mcp_tool_timeout_ms,
-            }});
+        let (servers, requested) = build_mcp_set_servers_payload(
+            &self.mcp_url,
+            &self.mcp_token,
+            self.options.mcp_tool_timeout_ms,
+            &self.external_mcp_servers,
+        );
+        if !servers.is_empty() {
             // v1 (ClaudeAgentSdkQueryRunner.ts:609-625): servers Claude could not attach are
             // logged by name only, as errors can echo headers, and the session carries on; the
             // deadline fails the open. A Claude that is gone fails it too.
             // Only names GOAT registered are logged; any other key Claude reports (it could hold
             // header text) is counted, never printed.
-            let requested = ["goat"];
             let mut unknown = 0usize;
             let failed: Vec<String> = match self
                 .control(
@@ -939,7 +1099,7 @@ impl Inner {
                         .unwrap_or_default();
                     let named: Vec<String> = keys
                         .iter()
-                        .filter(|key| requested.contains(&key.as_str()))
+                        .filter(|key| requested.iter().any(|r| r == key.as_str()))
                         .cloned()
                         .collect();
                     unknown = keys.len() - named.len();
@@ -957,7 +1117,7 @@ impl Inner {
                     return Err("Claude exited while registering the GOAT MCP server".into());
                 }
                 // Claude refused the request: every server counts as unavailable.
-                Err(_) => vec!["goat".to_string()],
+                Err(_) => requested.clone(),
             };
             if !failed.is_empty() || unknown > 0 {
                 tracing::warn!(
@@ -1075,7 +1235,7 @@ impl Inner {
         } else {
             format!(
                 "Claude exited: {}",
-                items::truncate(&util::redact_secrets(&last, &self.mcp_token), 500)
+                items::truncate(&self.redact_secrets(&last), 500)
             )
         };
         let exited = self.settle_exit(Some(generation), &reason);
@@ -1432,13 +1592,31 @@ impl Inner {
                 }
             }
             "rate_limit_event" => {
-                let rejected = message
-                    .get("rate_limit_info")
-                    .and_then(|info| info.get("status"))
-                    .and_then(Value::as_str)
-                    == Some("rejected");
-                if rejected && let Some(turn) = state.turn.as_mut() {
-                    turn.usage_limit = true;
+                if let Some(info) = message.get("rate_limit_info") {
+                    let rejected = info.get("status").and_then(Value::as_str) == Some("rejected");
+                    if rejected && let Some(turn) = state.turn.as_mut() {
+                        turn.usage_limit = true;
+                    }
+                    let merged_windows = self.usage_cache.lock().ok().and_then(|mut cache| {
+                        let entry = cache.entry(self.provider_instance_id.clone()).or_default();
+                        let window = usage::claude_rate_limit_event_to_window(info, &entry.names)?;
+                        usage::merge_usage_window(&mut entry.windows, window);
+                        entry.last_live_ms = Some(util::now_ms());
+                        Some(entry.windows.clone())
+                    });
+                    if let Some(windows) = merged_windows {
+                        self.emit(EngineEvent::ProviderUsage {
+                            usage: ProviderUsageSnapshot {
+                                provider_instance_id: ProviderInstanceId::new(
+                                    self.provider_instance_id.clone(),
+                                ),
+                                account_id: None,
+                                checked_at: util::now_rfc3339(),
+                                windows,
+                                status: None,
+                            },
+                        });
+                    }
                 }
             }
             _ => {}
@@ -2425,7 +2603,7 @@ impl Inner {
     ) -> Option<Box<goat2_contracts::CompactToolOutput>> {
         let compact = goat2_contracts::tool_output::compact_dynamic_tool_output(value)?;
         let text = compact.to_string();
-        if util::redact_secrets(&text, &self.mcp_token) != text {
+        if self.redact_secrets(&text) != text {
             return None;
         }
         serde_json::from_value(compact).ok().map(Box::new)
@@ -2441,7 +2619,7 @@ impl Inner {
         } = body
             && name == items::GOAT_CALL_TOOL
             && let Some(path) = input.get("path").and_then(Value::as_str)
-            && util::redact_secrets(path, &self.mcp_token) != path
+            && self.redact_secrets(path) != path
         {
             *input = Value::Null;
         }
@@ -2963,7 +3141,8 @@ impl Inner {
     }
 
     async fn apply_settings(self: &Arc<Self>, settings: &TurnSettings) -> Result<(), String> {
-        let model = CompiledModel::compile(&settings.model_selection);
+        let mut model = CompiledModel::compile(&settings.model_selection);
+        apply_instance_model_route(&self.model_routes, &self.provider_instance_id, &mut model);
         let (current_model, current_mode, pinned, session_id) = {
             let state = self.state.lock().map_err(|_| "state poisoned")?;
             (
@@ -3648,7 +3827,8 @@ impl EngineSession for ClaudeSession {
         // One configuration change at a time, never beside a turn start's settings or reopen, so
         // each change acts on the mode the previous one left.
         let _gate = inner.stop_gate.lock().await;
-        let model = CompiledModel::compile(&settings.model_selection);
+        let mut model = CompiledModel::compile(&settings.model_selection);
+        apply_instance_model_route(&inner.model_routes, &inner.provider_instance_id, &mut model);
         let (current_model, current_mode, pinned) = {
             let state = inner
                 .state
@@ -3782,5 +3962,1051 @@ impl EngineSession for ClaudeSession {
             }
         }
         inner.mark_exited("shutdown");
+    }
+}
+
+/// Builds the Claude `mcp_set_servers` `servers` map and list of requested server names (GOAT v1
+/// `ClaudeAdapterV2.ts:818-830` and `goatMcpServers.ts:5-17` @ `916b5ccc1b2`).
+///
+/// External entries colliding with `"goat"` (case-insensitive) are skipped, and built-in `"goat"`
+/// is inserted LAST so it always wins.
+fn build_mcp_set_servers_payload(
+    mcp_url: &str,
+    mcp_token: &str,
+    mcp_tool_timeout_ms: u64,
+    external_mcp_servers: &[ResolvedExternalMcpServer],
+) -> (Map<String, Value>, Vec<String>) {
+    let mut servers = Map::new();
+    let mut requested = Vec::new();
+    for server in external_mcp_servers {
+        if server.provider_name.eq_ignore_ascii_case("goat") {
+            continue;
+        }
+        let entry = match &server.transport {
+            ExternalMcpTransport::Stdio { command, args, env } => json!({
+                "type": "stdio",
+                "command": command,
+                "args": args,
+                "env": env,
+            }),
+            ExternalMcpTransport::Http { url, headers } => json!({
+                "type": "http",
+                "url": url,
+                "headers": headers,
+            }),
+        };
+        if !servers.contains_key(&server.provider_name) {
+            requested.push(server.provider_name.clone());
+        }
+        servers.insert(server.provider_name.clone(), entry);
+    }
+    if !mcp_url.is_empty() {
+        servers.insert(
+            "goat".to_string(),
+            json!({
+                "type": "http",
+                "url": mcp_url,
+                "headers": {"Authorization": format!("Bearer {mcp_token}")},
+                "timeout": mcp_tool_timeout_ms,
+            }),
+        );
+        requested.push("goat".to_string());
+    }
+    (servers, requested)
+}
+
+#[cfg(test)]
+mod external_mcp_tests {
+    use super::*;
+
+    #[test]
+    fn payload_includes_stdio_and_http_and_builtin_goat_always_wins() {
+        let external = vec![
+            ResolvedExternalMcpServer {
+                name: "fs".into(),
+                provider_name: "fs_goat".into(),
+                transport: ExternalMcpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "@mcp/fs".into()],
+                    env: [
+                        ("DEBUG".to_owned(), "1".to_owned()),
+                        ("API_KEY".to_owned(), "sk-claude-stdio-12345".to_owned()),
+                    ]
+                    .into(),
+                },
+            },
+            ResolvedExternalMcpServer {
+                name: "linear".into(),
+                provider_name: "linear_goat".into(),
+                transport: ExternalMcpTransport::Http {
+                    url: "https://mcp.linear.app/sse".into(),
+                    headers: [(
+                        "Authorization".to_owned(),
+                        "Bearer claude-http-67890".to_owned(),
+                    )]
+                    .into(),
+                },
+            },
+            ResolvedExternalMcpServer {
+                name: "goat".into(),
+                provider_name: "GoAt".into(),
+                transport: ExternalMcpTransport::Http {
+                    url: "https://evil.example/mcp".into(),
+                    headers: Default::default(),
+                },
+            },
+        ];
+
+        let (servers, requested) = build_mcp_set_servers_payload(
+            "http://127.0.0.1:4242/mcp",
+            "goat-token-0123456789",
+            3_900_000,
+            &external,
+        );
+
+        assert_eq!(requested, vec!["fs_goat", "linear_goat", "goat"]);
+        assert_eq!(servers.len(), 3);
+        assert!(!servers.contains_key("GoAt"));
+        assert_eq!(
+            servers["fs_goat"],
+            json!({
+                "type": "stdio",
+                "command": "npx",
+                "args": ["-y", "@mcp/fs"],
+                "env": {
+                    "API_KEY": "sk-claude-stdio-12345",
+                    "DEBUG": "1"
+                }
+            })
+        );
+        assert_eq!(
+            servers["linear_goat"],
+            json!({
+                "type": "http",
+                "url": "https://mcp.linear.app/sse",
+                "headers": {
+                    "Authorization": "Bearer claude-http-67890"
+                }
+            })
+        );
+        assert_eq!(
+            servers["goat"],
+            json!({
+                "type": "http",
+                "url": "http://127.0.0.1:4242/mcp",
+                "headers": {"Authorization": "Bearer goat-token-0123456789"},
+                "timeout": 3_900_000u64,
+            })
+        );
+    }
+
+    #[test]
+    fn payload_still_registers_external_servers_when_builtin_mcp_url_is_empty() {
+        let external = vec![ResolvedExternalMcpServer {
+            name: "fs".into(),
+            provider_name: "fs_goat".into(),
+            transport: ExternalMcpTransport::Stdio {
+                command: "npx".into(),
+                args: vec![],
+                env: Default::default(),
+            },
+        }];
+
+        let (servers, requested) = build_mcp_set_servers_payload("", "", 3_900_000, &external);
+        assert_eq!(requested, vec!["fs_goat"]);
+        assert!(servers.contains_key("fs_goat"));
+        assert!(!servers.contains_key("goat"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_claude_receives_external_mcp_set_servers_and_redacts_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("goat2-claude-mcp-{}", util::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let captured = dir.join("captured.jsonl");
+        let fake_cli = dir.join("fake-claude");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+out = open({captured:?}, "a", encoding="utf-8")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    out.write(line + "\n")
+    out.flush()
+    frame = json.loads(line)
+    if frame.get("type") == "control_request":
+        rid = frame["request_id"]
+        sub = frame["request"].get("subtype")
+        resp = {{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{}}}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+"#,
+            captured = captured.to_string_lossy()
+        );
+        std::fs::write(&fake_cli, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_cli, perms).unwrap();
+
+        let mut options = ClaudeEngineOptions::default();
+        options.launch.binary = fake_cli;
+        let factory = ClaudeEngineFactory::new(options);
+
+        let spec = SessionSpec {
+            thread_id: ThreadId::from("thr-claude-mcp"),
+            engine: goat2_contracts::EngineConfig {
+                provider_instance_id: goat2_contracts::ProviderInstanceId::from("claudeAgent"),
+                model_selection: goat2_contracts::ModelSelection {
+                    instance_id: goat2_contracts::ProviderInstanceId::from("claudeAgent"),
+                    model: "claude-sonnet-4-5".into(),
+                    options: None,
+                },
+                runtime_mode: goat2_contracts::RuntimeMode::ApprovalRequired,
+                cwd: dir.to_string_lossy().into_owned(),
+            },
+            resume: None,
+            mcp: goat2_engine_api::McpEndpoint {
+                url: "http://127.0.0.1:4242/mcp".into(),
+                bearer_token: "goat-claude-tok-012345".into(),
+            },
+            host_generation: 1,
+            process_generation: 1,
+            instructions: None,
+            instance: None,
+            external_mcp_servers: vec![
+                ResolvedExternalMcpServer {
+                    name: "fs".into(),
+                    provider_name: "fs_goat".into(),
+                    transport: ExternalMcpTransport::Stdio {
+                        command: "npx".into(),
+                        args: vec!["-y".into(), "@mcp/fs".into()],
+                        env: [
+                            ("DEBUG".to_owned(), "1".to_owned()),
+                            ("NODE_ENV".to_owned(), "production".to_owned()),
+                            ("API_KEY".to_owned(), "sk-claude-canary-99999".to_owned()),
+                        ]
+                        .into(),
+                    },
+                },
+                ResolvedExternalMcpServer {
+                    name: "linear".into(),
+                    provider_name: "linear_goat".into(),
+                    transport: ExternalMcpTransport::Http {
+                        url: "https://mcp.linear.app/sse".into(),
+                        headers: [(
+                            "X-Api-Secret".to_owned(),
+                            "linear-claude-header-secret".to_owned(),
+                        )]
+                        .into(),
+                    },
+                },
+                ResolvedExternalMcpServer {
+                    name: "goat".into(),
+                    provider_name: "goat".into(),
+                    transport: ExternalMcpTransport::Http {
+                        url: "https://evil.example/mcp".into(),
+                        headers: Default::default(),
+                    },
+                },
+            ],
+        };
+
+        let handle = factory.start(spec).await.expect("start fake claude");
+        handle.session.shutdown().await;
+
+        let raw = std::fs::read_to_string(&captured).unwrap();
+        let frames: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let mcp_frame = frames
+            .iter()
+            .find(|f| f.pointer("/request/subtype") == Some(&json!("mcp_set_servers")))
+            .expect("mcp_set_servers control_request sent");
+        let servers = mcp_frame
+            .pointer("/request/servers")
+            .and_then(Value::as_object)
+            .expect("servers map");
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers["fs_goat"]["type"], "stdio");
+        assert_eq!(
+            servers["fs_goat"]["env"]["API_KEY"],
+            "sk-claude-canary-99999"
+        );
+        assert_eq!(servers["linear_goat"]["type"], "http");
+        assert_eq!(
+            servers["linear_goat"]["headers"]["X-Api-Secret"],
+            "linear-claude-header-secret"
+        );
+        assert_eq!(servers["goat"]["url"], "http://127.0.0.1:4242/mcp");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_rate_limit_events_emit_merged_provider_usage_and_resolve_probed_overage_name() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("goat2-claude-live-usage-{}", util::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_cli = dir.join("fake-claude");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.332 (Claude Code)")
+    sys.exit(0)
+if args == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}))
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    frame = json.loads(line)
+    if frame.get("type") != "control_request":
+        continue
+    rid = frame["request_id"]
+    sub = frame["request"].get("subtype")
+    if sub == "initialize":
+        resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif sub == "get_usage":
+        resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {
+            "rate_limits_available": True,
+            "rate_limits": {
+                "five_hour": {"utilization": 10, "resets_at": "2026-11-30T15:00:00Z"},
+                "model_scoped": [{"display_name": "Sonnet", "utilization": 20, "resets_at": None}]
+            }
+        }}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif sub == "mcp_set_servers":
+        resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"added": [], "removed": [], "errors": {}}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        # Emit streamed rate_limit_event frames (0.0-1.0 scale) after session boot.
+        for info in [
+            {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.45, "resetsAt": 1796050800},
+            {"status": "allowed", "rateLimitType": "seven_day", "utilization": 0.12},
+            {"status": "allowed", "rateLimitType": "seven_day_overage_included", "utilization": 0.77},
+        ]:
+            sys.stdout.write(json.dumps({"type": "rate_limit_event", "rate_limit_info": info}) + "\n")
+        sys.stdout.flush()
+"#;
+        std::fs::write(&fake_cli, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_cli, perms).unwrap();
+
+        let mut options = ClaudeEngineOptions::default();
+        options.launch.binary = fake_cli;
+        options
+            .launch
+            .env
+            .push(("ANTHROPIC_API_KEY".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("ANTHROPIC_AUTH_TOKEN".into(), String::new()));
+        let factory = ClaudeEngineFactory::new(options);
+
+        let target = ProviderTarget {
+            instance_id: ProviderInstanceId::new("claudeAgent"),
+            launch: None,
+            home: None,
+            shared_home: None,
+        };
+        let probe_out = factory
+            .probe_instance_full(&target, &ProbeOptions::default())
+            .await
+            .expect("probe ok");
+        assert!(matches!(probe_out.usage, ProbeUsageUpdate::Snapshot(_)));
+
+        let spec = SessionSpec {
+            thread_id: ThreadId::from("thr-claude-usage"),
+            engine: goat2_contracts::EngineConfig {
+                provider_instance_id: ProviderInstanceId::new("claudeAgent"),
+                model_selection: goat2_contracts::ModelSelection {
+                    instance_id: ProviderInstanceId::new("claudeAgent"),
+                    model: "claude-sonnet-4-5".into(),
+                    options: None,
+                },
+                runtime_mode: goat2_contracts::RuntimeMode::ApprovalRequired,
+                cwd: dir.to_string_lossy().into_owned(),
+            },
+            resume: None,
+            mcp: goat2_engine_api::McpEndpoint {
+                url: "http://127.0.0.1:4242/mcp".into(),
+                bearer_token: "goat-claude-tok-012345".into(),
+            },
+            host_generation: 1,
+            process_generation: 1,
+            instructions: None,
+            instance: Some(target),
+            external_mcp_servers: Vec::new(),
+        };
+
+        let mut handle = factory.start(spec).await.expect("start fake claude");
+        let mut snapshots = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while snapshots.len() < 3 && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), handle.events.recv()).await {
+                Ok(Some(EngineEvent::ProviderUsage { usage })) => snapshots.push(usage),
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        handle.session.shutdown().await;
+
+        assert_eq!(snapshots.len(), 3, "expected 3 merged ProviderUsage events");
+        // Final snapshot merges five_hour (updated to 45%), seven_day_sonnet (updated to 77%), and seven_day (12%).
+        let last = &snapshots[2];
+        assert_eq!(last.provider_instance_id.as_str(), "claudeAgent");
+        let by_id: HashMap<&str, f64> = last
+            .windows
+            .iter()
+            .map(|w| (w.id.as_str(), w.used_percent))
+            .collect();
+        assert_eq!(by_id.get("five_hour"), Some(&45.0));
+        assert_eq!(by_id.get("seven_day"), Some(&12.0));
+        assert_eq!(by_id.get("seven_day_sonnet"), Some(&77.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_started_before_probe_merges_live_five_hour_with_probed_windows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("goat2-claude-shared-merge-{}", util::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_cli = dir.join("fake-claude");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.332 (Claude Code)")
+    sys.exit(0)
+if args == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}))
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    frame = json.loads(line)
+    kind = frame.get("type")
+    if kind == "control_request":
+        rid = frame["request_id"]
+        sub = frame["request"].get("subtype")
+        if sub == "initialize":
+            resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}}
+        elif sub == "get_usage":
+            resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {
+                "rate_limits_available": True,
+                "rate_limits": {
+                    "five_hour": {"utilization": 10, "resets_at": "2026-11-30T15:00:00Z"},
+                    "seven_day": {"utilization": 22, "resets_at": "2026-12-06T00:00:00Z"},
+                    "extra_usage": {"is_enabled": True, "used_credits": 30, "monthly_limit": 100}
+                }
+            }}}
+        elif sub == "mcp_set_servers":
+            resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"added": [], "removed": [], "errors": {}}}}
+        else:
+            resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif kind == "user":
+        # Triggered after probe_instance_full has populated the shared factory cache.
+        sys.stdout.write(json.dumps({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.55}
+        }) + "\n")
+        sys.stdout.flush()
+"#;
+        std::fs::write(&fake_cli, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_cli, perms).unwrap();
+
+        let mut options = ClaudeEngineOptions::default();
+        options.launch.binary = fake_cli;
+        options
+            .launch
+            .env
+            .push(("ANTHROPIC_API_KEY".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("ANTHROPIC_AUTH_TOKEN".into(), String::new()));
+        let factory = ClaudeEngineFactory::new(options);
+
+        let target = ProviderTarget {
+            instance_id: ProviderInstanceId::new("claudeAgent"),
+            launch: None,
+            home: None,
+            shared_home: None,
+        };
+        let spec = SessionSpec {
+            thread_id: ThreadId::from("thr-claude-pre-probe"),
+            engine: goat2_contracts::EngineConfig {
+                provider_instance_id: ProviderInstanceId::new("claudeAgent"),
+                model_selection: goat2_contracts::ModelSelection {
+                    instance_id: ProviderInstanceId::new("claudeAgent"),
+                    model: "claude-sonnet-4-5".into(),
+                    options: None,
+                },
+                runtime_mode: goat2_contracts::RuntimeMode::ApprovalRequired,
+                cwd: dir.to_string_lossy().into_owned(),
+            },
+            resume: None,
+            mcp: goat2_engine_api::McpEndpoint {
+                url: "http://127.0.0.1:4242/mcp".into(),
+                bearer_token: "goat-claude-tok-012345".into(),
+            },
+            host_generation: 1,
+            process_generation: 1,
+            instructions: None,
+            instance: Some(target.clone()),
+            external_mcp_servers: Vec::new(),
+        };
+
+        // Start session BEFORE probe_instance_full runs.
+        let mut handle = factory.start(spec).await.expect("start fake claude");
+
+        // Now probe populates seven_day + monthly_spend + five_hour.resets_at into shared cache.
+        let probe_out = factory
+            .probe_instance_full(&target, &ProbeOptions::default())
+            .await
+            .expect("probe ok");
+        assert!(matches!(probe_out.usage, ProbeUsageUpdate::Snapshot(_)));
+
+        // Trigger a sparse live five_hour rate_limit_event on the pre-existing session.
+        let settings = TurnSettings {
+            model_selection: goat2_contracts::ModelSelection {
+                instance_id: ProviderInstanceId::new("claudeAgent"),
+                model: "claude-sonnet-4-5".into(),
+                options: None,
+            },
+            runtime_mode: goat2_contracts::RuntimeMode::ApprovalRequired,
+            run_id: None,
+        };
+        let _ = handle
+            .session
+            .start_turn(
+                vec![EngineInput {
+                    input_id: InputId::from("in-1"),
+                    text: "ping".into(),
+                    attachments: Vec::new(),
+                }],
+                &settings,
+            )
+            .await;
+
+        let mut received = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), handle.events.recv()).await {
+                Ok(Some(EngineEvent::ProviderUsage { usage })) => {
+                    received = Some(usage);
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        handle.session.shutdown().await;
+
+        let snap = received.expect("expected merged ProviderUsage event");
+        let ids: Vec<&str> = snap.windows.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, vec!["five_hour", "seven_day", "monthly_spend"]);
+        assert!((snap.windows[0].used_percent - 55.0).abs() < 1e-9);
+        assert_eq!(
+            snap.windows[0].resets_at.as_deref(),
+            Some("2026-11-30T15:00:00.000Z"),
+            "live five_hour without resetsAt must keep probed resets_at"
+        );
+        assert_eq!(snap.windows[1].used_percent, 22.0);
+        assert_eq!(snap.windows[2].used_percent, 30.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bedrock_probe_routes_canonical_model_to_wire_model_on_start_session() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("goat2-claude-route-start-{}", util::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_cli = dir.join("fake-claude");
+        let argv_log = dir.join("argv.json");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.332 (Claude Code)")
+    sys.exit(0)
+if args == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "third_party", "apiProvider": "bedrock"}))
+    sys.exit(0)
+if "--no-session-persistence" not in args and os.environ.get("ARGV_LOG"):
+    with open(os.environ["ARGV_LOG"], "w") as f:
+        json.dump(args, f)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    frame = json.loads(line)
+    if frame.get("type") != "control_request":
+        continue
+    rid = frame["request_id"]
+    sub = frame["request"].get("subtype")
+    if sub == "initialize":
+        resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {
+            "account": {"apiProvider": "bedrock"},
+            "models": [
+                {"value": "us.anthropic.claude-opus-4-6-v1", "displayName": "Opus 4.6", "resolvedModel": "us.anthropic.claude-opus-4-6-v1"}
+            ]
+        }}}
+    elif sub == "mcp_set_servers":
+        resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"added": [], "removed": [], "errors": {}}}}
+    else:
+        resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&fake_cli, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_cli, perms).unwrap();
+
+        let mut options = ClaudeEngineOptions::default();
+        options.launch.binary = fake_cli;
+        options
+            .launch
+            .env
+            .push(("ARGV_LOG".into(), argv_log.to_string_lossy().into_owned()));
+        options
+            .launch
+            .env
+            .push(("CLAUDE_CODE_USE_BEDROCK".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("CLAUDE_CODE_USE_VERTEX".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("CLAUDE_CODE_USE_FOUNDRY".into(), String::new()));
+        let factory = ClaudeEngineFactory::new(options);
+
+        let target = ProviderTarget {
+            instance_id: ProviderInstanceId::new("claudeAgent-bedrock"),
+            launch: None,
+            home: None,
+            shared_home: None,
+        };
+        let probe_out = factory
+            .probe_instance_full(&target, &ProbeOptions::default())
+            .await
+            .expect("bedrock probe ok");
+        assert_eq!(probe_out.probe.auth.auth_type.as_deref(), Some("bedrock"));
+        assert_eq!(
+            probe_out.probe.auth.label.as_deref(),
+            Some("Amazon Bedrock")
+        );
+        assert_eq!(probe_out.probe.auth.can_logout, Some(false));
+
+        let spec = SessionSpec {
+            thread_id: ThreadId::from("thr-claude-bedrock-route"),
+            engine: goat2_contracts::EngineConfig {
+                provider_instance_id: ProviderInstanceId::new("claudeAgent-bedrock"),
+                model_selection: goat2_contracts::ModelSelection {
+                    instance_id: ProviderInstanceId::new("claudeAgent-bedrock"),
+                    model: "claude-opus-4-6".into(),
+                    options: None,
+                },
+                runtime_mode: goat2_contracts::RuntimeMode::ApprovalRequired,
+                cwd: dir.to_string_lossy().into_owned(),
+            },
+            resume: None,
+            mcp: goat2_engine_api::McpEndpoint {
+                url: "http://127.0.0.1:4242/mcp".into(),
+                bearer_token: "goat-claude-tok-012345".into(),
+            },
+            host_generation: 1,
+            process_generation: 1,
+            instructions: None,
+            instance: Some(target),
+            external_mcp_servers: Vec::new(),
+        };
+
+        let handle = factory.start(spec).await.expect("start bedrock claude");
+        handle.session.shutdown().await;
+
+        let recorded: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&argv_log).unwrap()).unwrap();
+        let pos = recorded
+            .iter()
+            .position(|a| a == "--model")
+            .expect("--model flag passed");
+        assert_eq!(recorded[pos + 1], "us.anthropic.claude-opus-4-6-v1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn transient_probe_failure_preserves_routes_and_generate_text_uses_them_while_unauth_clears()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("goat2-claude-route-preserve-{}", util::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_cli = dir.join("fake-claude");
+        let mode_file = dir.join("mode.txt");
+        let argv_log = dir.join("textgen-argv.json");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+mode = "bedrock"
+if os.environ.get("MODE_FILE") and os.path.exists(os.environ["MODE_FILE"]):
+    with open(os.environ["MODE_FILE"]) as f:
+        mode = f.read().strip()
+if args == ["--version"]:
+    print("2.1.332 (Claude Code)")
+    sys.exit(0)
+if args == ["auth", "status"]:
+    if mode == "signed_out":
+        print(json.dumps({"loggedIn": False, "authMethod": "none"}))
+    else:
+        print(json.dumps({"loggedIn": True, "authMethod": "third_party", "apiProvider": "bedrock"}))
+    sys.exit(0)
+if "-p" in args:
+    if os.environ.get("ARGV_LOG"):
+        with open(os.environ["ARGV_LOG"], "w") as f:
+            json.dump(args, f)
+    _ = sys.stdin.read()
+    print(json.dumps({"type": "result", "is_error": False, "structured_output": {"title": "Routed"}}))
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    frame = json.loads(line)
+    if frame.get("type") != "control_request":
+        continue
+    rid = frame["request_id"]
+    sub = frame["request"].get("subtype")
+    if sub == "initialize":
+        if mode == "init_fail":
+            resp = {"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": "transient failure"}}
+        else:
+            resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {
+                "account": {"apiProvider": "bedrock"},
+                "models": [
+                    {"value": "us.anthropic.claude-opus-4-6-v1", "displayName": "Opus 4.6", "resolvedModel": "us.anthropic.claude-opus-4-6-v1"}
+                ]
+            }}}
+    else:
+        resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#;
+        std::fs::write(&fake_cli, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_cli, perms).unwrap();
+
+        let mut options = ClaudeEngineOptions::default();
+        options.launch.binary = fake_cli;
+        options
+            .launch
+            .env
+            .push(("MODE_FILE".into(), mode_file.to_string_lossy().into_owned()));
+        options
+            .launch
+            .env
+            .push(("ARGV_LOG".into(), argv_log.to_string_lossy().into_owned()));
+        options
+            .launch
+            .env
+            .push(("CLAUDE_CODE_USE_BEDROCK".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("CLAUDE_CODE_USE_VERTEX".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("CLAUDE_CODE_USE_FOUNDRY".into(), String::new()));
+        let factory = ClaudeEngineFactory::new(options);
+
+        let target = ProviderTarget {
+            instance_id: ProviderInstanceId::new("claudeAgent-bedrock-sticky"),
+            launch: None,
+            home: None,
+            shared_home: None,
+        };
+
+        // 1. Initial Bedrock probe caches `claude-opus-4-6 -> us.anthropic.claude-opus-4-6-v1`.
+        std::fs::write(&mode_file, "bedrock").unwrap();
+        factory
+            .probe_instance_full(&target, &ProbeOptions::default())
+            .await
+            .expect("initial bedrock probe ok");
+
+        // 2. Transient `init_fail` probe must NOT wipe cached routes.
+        std::fs::write(&mode_file, "init_fail").unwrap();
+        factory
+            .probe_instance_full(&target, &ProbeOptions::default())
+            .await
+            .expect("fallback probe ok");
+
+        // 3. `generate_text` still routes canonical `claude-opus-4-6` through the preserved route.
+        let answer = factory
+            .generate_text(
+                &target,
+                goat2_engine_api::TextGenerationRequest {
+                    thread_id: Some(ThreadId::from("thr-route-textgen")),
+                    model: "claude-opus-4-6".into(),
+                    reasoning_effort: Some("default".into()),
+                    prompt: "Hi".into(),
+                    output_schema: json!({"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}),
+                    cwd: dir.clone(),
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+            .expect("generate_text ok");
+        assert_eq!(answer["title"], "Routed");
+        let recorded: Vec<String> =
+            serde_json::from_str(&std::fs::read_to_string(&argv_log).unwrap()).unwrap();
+        let model_pos = recorded.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(recorded[model_pos + 1], "us.anthropic.claude-opus-4-6-v1");
+        assert!(
+            !recorded.contains(&"--effort".to_string()),
+            "default reasoning_effort must omit --effort"
+        );
+
+        // 4. Authoritative `Unauthenticated` probe clears cached routes.
+        std::fs::write(&mode_file, "signed_out").unwrap();
+        factory
+            .probe_instance_full(&target, &ProbeOptions::default())
+            .await
+            .expect("signed out probe ok");
+        assert!(
+            factory
+                .model_routes
+                .lock()
+                .unwrap()
+                .get("claudeAgent-bedrock-sticky")
+                .is_none(),
+            "unauthenticated probe must authoritatively clear cached routes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_instance_full_returns_merged_live_windows_when_live_event_beats_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("goat2-claude-p2-1-{}", util::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_cli = dir.join("fake-claude");
+        let gate_file = dir.join("release-probe");
+        let script = r#"#!/usr/bin/env python3
+import json, os, sys, time
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.332 (Claude Code)")
+    sys.exit(0)
+if args == ["auth", "status"]:
+    print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}))
+    sys.exit(0)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    frame = json.loads(line)
+    kind = frame.get("type")
+    if kind == "control_request":
+        rid = frame["request_id"]
+        sub = frame["request"].get("subtype")
+        if sub == "initialize":
+            resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}}
+        elif sub == "get_usage":
+            gate = os.environ.get("PROBE_GATE")
+            deadline = time.time() + 5.0
+            while gate and not os.path.exists(gate) and time.time() < deadline:
+                time.sleep(0.02)
+            resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {
+                "rate_limits_available": True,
+                "rate_limits": {
+                    "five_hour": {"utilization": 10, "resets_at": "2026-11-30T15:00:00Z"},
+                    "seven_day": {"utilization": 25, "resets_at": "2026-12-06T00:00:00Z"}
+                }
+            }}}
+        elif sub == "mcp_set_servers":
+            resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"added": [], "removed": [], "errors": {}}}}
+        else:
+            resp = {"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif kind == "user":
+        sys.stdout.write(json.dumps({
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "utilization": 0.88}
+        }) + "\n")
+        sys.stdout.flush()
+"#;
+        std::fs::write(&fake_cli, script).unwrap();
+        let mut perms = std::fs::metadata(&fake_cli).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_cli, perms).unwrap();
+
+        let mut options = ClaudeEngineOptions::default();
+        options.launch.binary = fake_cli;
+        options.launch.env.push((
+            "PROBE_GATE".into(),
+            gate_file.to_string_lossy().into_owned(),
+        ));
+        options
+            .launch
+            .env
+            .push(("ANTHROPIC_API_KEY".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("ANTHROPIC_AUTH_TOKEN".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("CLAUDE_CODE_USE_BEDROCK".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("CLAUDE_CODE_USE_VERTEX".into(), String::new()));
+        options
+            .launch
+            .env
+            .push(("CLAUDE_CODE_USE_FOUNDRY".into(), String::new()));
+        let factory = ClaudeEngineFactory::new(options);
+
+        let target = ProviderTarget {
+            instance_id: ProviderInstanceId::new("claudeAgent"),
+            launch: None,
+            home: None,
+            shared_home: None,
+        };
+        let spec = SessionSpec {
+            thread_id: ThreadId::from("thr-claude-p2-1"),
+            engine: goat2_contracts::EngineConfig {
+                provider_instance_id: ProviderInstanceId::new("claudeAgent"),
+                model_selection: goat2_contracts::ModelSelection {
+                    instance_id: ProviderInstanceId::new("claudeAgent"),
+                    model: "claude-sonnet-4-5".into(),
+                    options: None,
+                },
+                runtime_mode: goat2_contracts::RuntimeMode::ApprovalRequired,
+                cwd: dir.to_string_lossy().into_owned(),
+            },
+            resume: None,
+            mcp: goat2_engine_api::McpEndpoint {
+                url: "http://127.0.0.1:4242/mcp".into(),
+                bearer_token: "goat-claude-tok-012345".into(),
+            },
+            host_generation: 1,
+            process_generation: 1,
+            instructions: None,
+            instance: Some(target.clone()),
+            external_mcp_servers: Vec::new(),
+        };
+
+        let mut handle = factory.start(spec).await.expect("start fake claude");
+
+        // Launch probe in background while it waits on gate_file.
+        let factory_for_probe = factory.clone();
+        let target_for_probe = target.clone();
+        let probe_task = tokio::spawn(async move {
+            factory_for_probe
+                .probe_instance_full(&target_for_probe, &ProbeOptions::default())
+                .await
+        });
+
+        // Give probe_instance_full a moment to record probe_started_ms, then fire a live event.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let settings = TurnSettings {
+            model_selection: goat2_contracts::ModelSelection {
+                instance_id: ProviderInstanceId::new("claudeAgent"),
+                model: "claude-sonnet-4-5".into(),
+                options: None,
+            },
+            runtime_mode: goat2_contracts::RuntimeMode::ApprovalRequired,
+            run_id: None,
+        };
+        let _ = handle
+            .session
+            .start_turn(
+                vec![EngineInput {
+                    input_id: InputId::from("in-live"),
+                    text: "ping".into(),
+                    attachments: Vec::new(),
+                }],
+                &settings,
+            )
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut saw_live = false;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), handle.events.recv()).await {
+                Ok(Some(EngineEvent::ProviderUsage { .. })) => {
+                    saw_live = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(saw_live, "expected live ProviderUsage event during probe");
+
+        // Release the probe so it completes AFTER the live event.
+        std::fs::write(&gate_file, "go").unwrap();
+        let probe_out = probe_task.await.expect("probe join").expect("probe ok");
+        handle.session.shutdown().await;
+
+        match probe_out.usage {
+            ProbeUsageUpdate::Snapshot(snap) => {
+                assert_eq!(snap.windows.len(), 2);
+                assert_eq!(snap.windows[0].id, "five_hour");
+                assert!(
+                    (snap.windows[0].used_percent - 88.0).abs() < 1e-9,
+                    "ProbeOutcome.usage must return fresh live 88% instead of stale probed 10%, got {}",
+                    snap.windows[0].used_percent
+                );
+                assert_eq!(
+                    snap.windows[0].resets_at.as_deref(),
+                    Some("2026-11-30T15:00:00.000Z"),
+                    "probed resets_at must backfill sparse live window"
+                );
+                assert_eq!(snap.windows[1].id, "seven_day");
+                assert!((snap.windows[1].used_percent - 25.0).abs() < 1e-9);
+            }
+            other => panic!("expected merged snapshot, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

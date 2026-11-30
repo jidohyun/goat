@@ -211,7 +211,10 @@ impl Tx {
             dropped.store(true, Ordering::SeqCst);
         }
     }
-    /// A frame of this subscription was dropped over the cap.
+    /// A frame of this subscription was dropped over the cap (or the overflow trigger marked it). Every later frame
+    /// on this sender is dropped too until the recovery ([Tx::wait_drained], then an answer over the unbounded
+    /// sender), so a caller must not record anything as delivered (a cursor above all) for a frame sent while this
+    /// is true: check it after the send.
     fn behind(&self) -> bool {
         self.dropped
             .as_ref()
@@ -260,6 +263,9 @@ fn send_whole_if_large(tx: &Tx, full: &Tx, frame: impl serde::Serialize) {
 }
 
 fn send_text(tx: &Tx, text: String) {
+    // C5-28: a frame over the cap becomes its refusal before the queue sees it, so the
+    // subscription queue's overflow drop below never swallows it (and the queue never holds it).
+    let text = within_frame_cap(text);
     if let Some(dropped) = &tx.dropped
         && (dropped.load(Ordering::SeqCst)
             || tx.queued.load(Ordering::SeqCst) + text.len()
@@ -274,6 +280,107 @@ fn send_text(tx: &Tx, text: String) {
     if tx.inner.send(text).is_err() {
         tx.queued.fetch_sub(len, Ordering::SeqCst);
         tx.sent.fetch_add(len as u64, Ordering::SeqCst);
+    }
+}
+
+/// `code` of the `error` frame, and `reason` of the `command_result`, that replace a frame over
+/// [limits::HOST_FRAME_MAX_BYTES] (C5-28).
+const PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+/// Fixed text of a refused subscription or connection frame (never its size or content).
+const FRAME_TOO_LARGE: &str = "this frame was larger than the host sends and was not sent";
+/// Fixed text of a refused answer to a request.
+const ANSWER_TOO_LARGE: &str =
+    "the answer was larger than the host sends and was not sent; narrow the request";
+
+/// The ids of an outgoing frame, read from its text only when it is over the cap: every other
+/// field is skipped without being kept.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct FrameIds {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    sub_id: Option<String>,
+    req_id: Option<String>,
+}
+
+/// C5-28 backstop on each frame's text where it enters a host socket's outgoing path, so every
+/// producer is covered and nothing is serialized twice: [send_text], which every queued frame of
+/// the UI connection and of the peer router ([peer]) goes through, before its queue's overflow
+/// decision; and the UI connection's writer for the terminal and terminal/files channels, which
+/// do not use that queue. A frame within [limits::HOST_FRAME_MAX_BYTES] goes on as it is; a
+/// larger one is never cut and goes on as its refusal ([over_cap_refusal]). Inbox parts never
+/// reach this over the cap: their producer applies the same refusal first and ends the
+/// subscription (C5-28 rule 4, [inbox]).
+fn within_frame_cap(text: String) -> String {
+    if text.len() <= limits::HOST_FRAME_MAX_BYTES {
+        return text;
+    }
+    let bytes = text.len();
+    // A host frame is always a JSON object with string ids; anything else is refused without ids.
+    let ids: FrameIds = serde_json::from_str(&text).unwrap_or_default();
+    drop(text);
+    let refusal = over_cap_refusal(ids.kind.as_deref(), bytes, ids.sub_id, ids.req_id);
+    serde_json::to_string(&refusal).expect("a refusal frame serializes")
+}
+
+/// The frame that replaces one of `bytes` over [limits::HOST_FRAME_MAX_BYTES] (C5-28), logged at
+/// warn with the frame type, its size and its ids only:
+/// - `command_result`: the same `reqId` answered `resource_exhausted` / `payload_too_large`;
+/// - a subscription frame: `error` `payload_too_large` for its `subId`; the subscription stays
+///   open and its next frames go out;
+/// - another answer to a request (`page`, `vcs_diff`, ...): `error` `payload_too_large` with its
+///   `reqId`, as those requests are refused today;
+/// - a frame with neither id: `error` `payload_too_large` without ids; the connection stays open.
+fn over_cap_refusal(
+    kind: Option<&str>,
+    bytes: usize,
+    sub_id: Option<String>,
+    req_id: Option<String>,
+) -> HostFrame {
+    let frame_type = kind
+        .filter(|t| {
+            !t.is_empty() && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+        .unwrap_or("unknown");
+    #[cfg(test)]
+    tests::OVER_CAP_WARNINGS.with(|n| n.set(n.get() + 1));
+    tracing::warn!(
+        frame_type = %frame_type,
+        bytes,
+        cap = limits::HOST_FRAME_MAX_BYTES,
+        sub_id = ?sub_id.as_deref(),
+        req_id = ?req_id.as_deref(),
+        "a frame over the host frame cap was not sent (C5-28)"
+    );
+    match (frame_type, sub_id, req_id) {
+        ("command_result", _, Some(req_id)) => HostFrame::command_err(
+            req_id,
+            goat2_contracts::CommandError {
+                code: goat2_contracts::AgentSurfaceErrorCode::ResourceExhausted,
+                reason: PAYLOAD_TOO_LARGE.into(),
+                message: ANSWER_TOO_LARGE.into(),
+                retryable: false,
+                details: None,
+            },
+        ),
+        (_, Some(sub_id), _) => HostFrame::Error {
+            sub_id: Some(sub_id),
+            req_id: None,
+            code: PAYLOAD_TOO_LARGE.into(),
+            message: FRAME_TOO_LARGE.into(),
+        },
+        (_, None, Some(req_id)) => HostFrame::Error {
+            sub_id: None,
+            req_id: Some(req_id),
+            code: PAYLOAD_TOO_LARGE.into(),
+            message: ANSWER_TOO_LARGE.into(),
+        },
+        (_, None, None) => HostFrame::Error {
+            sub_id: None,
+            req_id: None,
+            code: PAYLOAD_TOO_LARGE.into(),
+            message: FRAME_TOO_LARGE.into(),
+        },
     }
 }
 fn error(
@@ -430,10 +537,13 @@ async fn connection(socket: WebSocket, app: App) {
                                 let rx=app.host.watch_providers(); let tx=tx.for_subscription(); let id=sub_id.clone();
                                 let handle=tokio::spawn(async move { providers(rx,tx,id,flush_rx).await }); subs.insert(sub_id,(handle,None));
                             }
-                            ClientFrame::SubscribeInbox { sub_id, .. } => {
+                            ClientFrame::SubscribeInbox { sub_id, accept_parts } => {
                                 if let Some((handle,_)) = subs.remove(&sub_id) { handle.abort(); }
                                 match app.host.watch_inbox() {
-                                    Some(rx) => { let tx=tx.for_subscription(); let id=sub_id.clone(); let handle=tokio::spawn(async move { inbox(rx,tx,id).await }); subs.insert(sub_id,(handle,None)); }
+                                    Some(rx) => {
+                                        let tx=tx.for_subscription(); let id=sub_id.clone(); let accept = accept_parts == Some(true);
+                                        let handle=tokio::spawn(async move { inbox(rx,tx,id,accept).await }); subs.insert(sub_id,(handle,None));
+                                    }
                                     None => error(&tx,Some(sub_id),None,"not_available","this feed is not available yet"),
                                 }
                             }
@@ -481,6 +591,17 @@ async fn connection(socket: WebSocket, app: App) {
                                     None => error(&tx,Some(sub_id),None,"not_available","this feed is not available yet"),
                                 }
                             }
+                            // R-D phones: the feed exists once this host serves phones (slices 3-4)
+                            ClientFrame::SubscribePhones { sub_id } => {
+                                if let Some((handle,_)) = subs.remove(&sub_id) { handle.abort(); }
+                                match app.host.phones() {
+                                    Some(phones) => {
+                                        let tx=tx.clone(); let id=sub_id.clone();
+                                        let handle=tokio::spawn(async move { phones_feed(phones,tx,id).await }); subs.insert(sub_id,(handle,None));
+                                    }
+                                    None => error(&tx,Some(sub_id),None,"not_available","this feed is not available yet"),
+                                }
+                            }
                             _ => error(&tx,None,None,"bad_frame","unsupported frame"),
                         }
                     }
@@ -494,8 +615,8 @@ async fn connection(socket: WebSocket, app: App) {
                 if text == AFTER_CARDS_SENT { app.host.cards_caught_up(); continue; }
                 let len=text.len(); let sent=sink.send(Message::Text(text.into())).await; tx.queued.fetch_sub(len, Ordering::SeqCst); tx.sent.fetch_add(len as u64, Ordering::SeqCst); if sent.is_err() { break; }
             }
-            Some(value) = terminal_rx.recv() => { if sink.send(Message::Text(value.to_string().into())).await.is_err() { break; } }
-            Some(value) = terminal_ctrl_rx.recv() => { if sink.send(Message::Text(value.to_string().into())).await.is_err() { break; } }
+            Some(value) = terminal_rx.recv() => { if sink.send(Message::Text(within_frame_cap(value.to_string()).into())).await.is_err() { break; } }
+            Some(value) = terminal_ctrl_rx.recv() => { if sink.send(Message::Text(within_frame_cap(value.to_string()).into())).await.is_err() { break; } }
             _ = timer.tick() => {
                 let silence=last_seen.elapsed().saturating_sub(Duration::from_millis(app.host.stalled_ms_since(last_seen)));
                 if silence >= app.options.ping_interval.saturating_mul(3) { break; }
@@ -521,6 +642,7 @@ async fn settings_feed(
             HostFrame::Settings {
                 sub_id: sub_id.clone(),
                 settings,
+                external_mcp_injection_enabled: Some(true),
             },
         );
         if rx.changed().await.is_err() {
@@ -529,30 +651,67 @@ async fn settings_feed(
     }
 }
 
-/// Largest inbox frame sent: the largest WebSocket message a client of this host is held to.
+/// Largest inbox frame sent whole: the largest WebSocket message a client of this host is held to.
 const INBOX_FRAME_MAX_BYTES: usize = limits::WS_MAX_CLIENT_MESSAGE_BYTES;
 
-/// `subscribe_inbox` (structure/71 I-1, v1 DecisionFeed): every open item at once, then the
-/// whole list again after each change the host publishes ([crate::core::inbox_feed]).
+/// Partition `items` into non-empty chunks whose serialized `items` JSON array is at most
+/// `max_items_bytes` bytes (C5-20). Never cuts a single item: an item whose JSON alone exceeds
+/// `max_items_bytes` travels alone in its own chunk.
+fn split_inbox_chunks(
+    items: &[goat2_contracts::DecisionItem],
+    max_items_bytes: usize,
+) -> Result<Vec<Vec<goat2_contracts::DecisionItem>>, serde_json::Error> {
+    if items.is_empty() {
+        return Ok(vec![Vec::new()]);
+    }
+    let mut chunks: Vec<Vec<goat2_contracts::DecisionItem>> = Vec::new();
+    let mut current: Vec<goat2_contracts::DecisionItem> = Vec::new();
+    // JSON array brackets `[]` take 2 bytes.
+    let mut current_bytes: usize = 2;
+    for item in items {
+        let item_bytes = serde_json::to_string(item)?.len();
+        let added = if current.is_empty() {
+            item_bytes
+        } else {
+            // Leading comma `,` between array elements.
+            1 + item_bytes
+        };
+        if !current.is_empty() && current_bytes + added > max_items_bytes {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 2 + item_bytes;
+            current.push(item.clone());
+        } else {
+            current_bytes += added;
+            current.push(item.clone());
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    Ok(chunks)
+}
+
+/// `subscribe_inbox` (structure/71 I-1, v1 DecisionFeed; C5-20 `acceptParts`): every open item at
+/// once, then the whole list again after each change the host publishes ([crate::core::inbox_feed]).
 ///
-/// Each frame is the whole list, so a client that reads slowly needs no catch-up: while the
-/// connection's queue is over half its cap this task waits for it to drain, then sends only the
-/// newest list (the lists published meanwhile are skipped). A list goes out whole once there is
-/// room, like the providers list and a replay (one frame never splits), and counts as a burst,
-/// so a large inbox does not push the connection's other subscriptions over the cap. The queue
-/// thus holds at most half the cap plus one inbox frame for this feed.
-///
-/// A list whose frame is larger than a WebSocket message may be ([INBOX_FRAME_MAX_BYTES]) is
-/// never sent (the client could not read it) and never cut: the subscription gets not_available
-/// "the inbox is too large to send in one frame" once, until a list fits again (lane E decision
-/// until lane C's chunked inbox contract), and the host logs it once per subscription.
+/// Without `accept_parts`: each frame is the whole list; a list larger than
+/// [INBOX_FRAME_MAX_BYTES] is refused once with `not_available` until a list fits again.
+/// With `accept_parts`: lists larger than [limits::INBOX_PART_MAX_BYTES] are split back-to-back
+/// into `inbox` frames carrying `part: { snapshotId, index, last }` bounded at
+/// [limits::INBOX_PART_MAX_BYTES] bytes of `items` JSON per part (single oversized items travel
+/// alone without being cut). A part over [limits::HOST_FRAME_MAX_BYTES] (C5-28 rule 4) is never
+/// sent: the parts before it go out, then the `payload_too_large` error frame for this `subId`
+/// ([over_cap_refusal]), and the subscription ends (no later part, no later list); the client
+/// subscribes again with a new `subId`.
 async fn inbox(
     mut rx: tokio::sync::watch::Receiver<crate::core::inbox_feed::InboxItems>,
     tx: Tx,
     sub_id: String,
+    accept_parts: bool,
 ) {
     let full = tx.unbounded();
     let mut last: Option<crate::core::inbox_feed::InboxItems> = None;
+    let mut snapshot_seq: u64 = 0;
     // The client was told the current list is too large (until one fits); the host logged it.
     let (mut refused, mut warned) = (false, false);
     loop {
@@ -569,7 +728,75 @@ async fn inbox(
                 items: items.as_ref().clone(),
                 part: None,
             };
+            let single_limit = if accept_parts {
+                limits::INBOX_PART_MAX_BYTES
+            } else {
+                INBOX_FRAME_MAX_BYTES
+            };
             match serde_json::to_string(&frame) {
+                Ok(text) if text.len() > single_limit && accept_parts => {
+                    match split_inbox_chunks(items.as_ref(), limits::INBOX_PART_MAX_BYTES) {
+                        Ok(chunks) => {
+                            snapshot_seq += 1;
+                            let snapshot_id = format!("s-{snapshot_seq}");
+                            let total = chunks.len();
+                            let mut serialized = Vec::with_capacity(total);
+                            // C5-28 rule 4: the first part over the cap ends this snapshot.
+                            let mut over_cap: Option<usize> = None;
+                            let mut ok = true;
+                            for (idx, chunk) in chunks.into_iter().enumerate() {
+                                let part_frame = HostFrame::Inbox {
+                                    sub_id: sub_id.clone(),
+                                    items: chunk,
+                                    part: Some(goat2_contracts::InboxPart {
+                                        snapshot_id: snapshot_id.clone(),
+                                        index: u32::try_from(idx).unwrap_or(u32::MAX),
+                                        last: idx + 1 == total,
+                                    }),
+                                };
+                                match serde_json::to_string(&part_frame) {
+                                    Ok(part_text)
+                                        if part_text.len() > limits::HOST_FRAME_MAX_BYTES =>
+                                    {
+                                        over_cap = Some(part_text.len());
+                                        break;
+                                    }
+                                    Ok(part_text) => serialized.push(part_text),
+                                    Err(_) => {
+                                        tracing::error!(
+                                            "a chunked inbox frame failed to serialize and was not sent"
+                                        );
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok {
+                                for part_text in serialized {
+                                    send_text(&full, part_text);
+                                }
+                                if let Some(bytes) = over_cap {
+                                    send(
+                                        &full,
+                                        over_cap_refusal(
+                                            Some("inbox"),
+                                            bytes,
+                                            Some(sub_id.clone()),
+                                            None,
+                                        ),
+                                    );
+                                    tx.burst_done();
+                                    return;
+                                }
+                                tx.burst_done();
+                                refused = false;
+                            }
+                        }
+                        Err(_) => {
+                            tracing::error!("an inbox frame failed to split and was not sent")
+                        }
+                    }
+                }
                 Ok(text) if text.len() > INBOX_FRAME_MAX_BYTES => {
                     if !warned {
                         tracing::warn!(
@@ -617,12 +844,12 @@ async fn inbox(
 /// read in spawn_blocking (the host's first read loads its event file); a read that fails ends
 /// the subscription with a store_error for its subId.
 ///
-/// Known limits, accepted by lane E for this slice: the host keeps the newest 500 events for 7
-/// days, so a client that stays behind past that misses the pruned events with no gap marker in
-/// the frame (as v1's cursor walk; the host logs the gap at warn with the subId; lane C follow-up
-/// for a contract signal); and, as for every feed here, frames a replaced or unsubscribed task
-/// had already queued still go out under its subId (lane E follow-up: a per-subscription
-/// generation at the writer), so a client ignores sequences at or below its cursor.
+/// The host keeps the newest 500 events for 7 days; events a client was behind on when they were
+/// pruned are reported on the next frame as `gap {from, to}` (C5-22), measured from the
+/// client's afterSequence (0 included) or its last sent event (a first page without
+/// afterSequence has no gap), and logged at warn. Known limit (lane E follow-up): as for every
+/// feed here, frames a replaced or unsubscribed task had already queued still go out under its
+/// subId, so a client ignores sequences at or below its cursor.
 async fn attention(
     host: Arc<dyn WsHost>,
     mut rx: tokio::sync::watch::Receiver<u64>,
@@ -643,11 +870,11 @@ async fn attention(
             }
             let h = host.clone();
             let from = last;
-            let Ok(page) = tokio::task::spawn_blocking(move || h.attention_after(from)).await
+            let Ok(Ok(page)) = tokio::task::spawn_blocking(move || h.attention_after(from)).await
             else {
                 // The subscription ends; the client is told, so it never takes the silence for
                 // an idle feed (it may subscribe again from its last sequence).
-                tracing::error!("an attention page read failed; the subscription ends");
+                tracing::error!("an attention read failed; the subscription ends");
                 error(
                     &full,
                     Some(sub_id),
@@ -657,23 +884,41 @@ async fn attention(
                 );
                 return;
             };
-            // Only what follows the last sent event (a page never goes back).
-            let events: Vec<_> = page.into_iter().filter(|e| e.sequence > last).collect();
-            let Some(newest) = events.last().map(|e| e.sequence) else {
+            // C5-22 (C5-29 wording): the store names the lost span right after the position in
+            // the same step as the page (from its recorded lost ranges; numbers that never had an
+            // event are no loss), so the feed only forwards it. A gap counts only from a position
+            // the client has: its afterSequence (0 included) or the last sent event; a first
+            // page without afterSequence asked for every kept event and carries none.
+            let lost = page.gap.filter(|gap| gap.to > last);
+            let gap = lost
+                .filter(|_| cursor)
+                .map(|gap| goat2_contracts::AttentionGap {
+                    from: gap.from.max(last + 1),
+                    to: gap.to,
+                });
+            // Past the lost span either way (also when the gap is not the client's to hear).
+            let floor = lost.map_or(last, |gap| gap.to);
+            // Only what follows the position and the gap (a page never goes back).
+            let events: Vec<_> = page
+                .events
+                .into_iter()
+                .filter(|e| e.sequence > floor)
+                .collect();
+            let Some(newest) = events.last().map(|e| e.sequence).or(lost.map(|g| g.to)) else {
                 break;
             };
-            // Sequences are contiguous, so a jump past the last one this client has means the
-            // host pruned events it never got; the contract has no gap signal yet (lane C
-            // follow-up), so the host at least says so.
-            if let Some(first) = events.first().map(|e| e.sequence)
-                && cursor
-                && first > last + 1
-            {
+            if events.is_empty() && gap.is_none() {
+                // A lost span this subscription has no position for: move past it quietly and
+                // read on, never stall on it.
+                last = newest;
+                continue;
+            }
+            if let Some(gap) = gap {
                 tracing::warn!(
                     sub_id = %sub_id,
-                    after = last,
-                    missed = first - last - 1,
-                    "attention events were pruned before this subscription sent them"
+                    from = gap.from,
+                    to = gap.to,
+                    "attention events were lost before this subscription got them"
                 );
             }
             last = newest;
@@ -683,6 +928,7 @@ async fn attention(
                 HostFrame::Attention {
                     sub_id: sub_id.clone(),
                     events,
+                    gap,
                 },
             );
             tx.burst_done();
@@ -735,6 +981,7 @@ async fn providers(
                 HostFrame::Providers {
                     sub_id: sub_id.clone(),
                     providers,
+                    provider_handoff: false,
                 },
             );
         }
@@ -853,12 +1100,93 @@ async fn host_status(
                     pressure: value.pressure.clone(),
                     disk: value.disk.clone(),
                     admission: value.admission.clone(),
+                    // R-D phones: set once this host serves phones (slices 3-4); until then R-E's controls stay Planned
+                    phones: None,
                 },
             );
             last = Some(value);
         }
         if rx.changed().await.is_err() {
             return;
+        }
+    }
+}
+
+/// This machine's phones (R-D phones slice 3b): the whole list on subscribe and on every change, then a
+/// phone_pairing for every pairing still waiting (so a reconnect mid-pairing shows it again, R-E), then each
+/// pairing as it starts and ends. Local UI socket only (the peer router refuses the frame; the phone router never
+/// allows it).
+async fn phones_feed(phones: Arc<crate::phones::Phones>, tx: Tx, sub_id: String) {
+    use crate::phones::{PairingEvent, PairingView};
+    let pairing = |v: PairingView| HostFrame::PhonePairing {
+        sub_id: sub_id.clone(),
+        pairing_id: v.pairing_id,
+        invite_id: v.invite_id,
+        code: v.code,
+        name: v.name,
+        platform: v.platform,
+        expires_at: v.expires_at,
+    };
+    let mut rx = phones.subscribe();
+    // before the snapshot of the waiting pairings, so none starts or ends unseen in between
+    let mut events = phones.pairing_events();
+    let mut shown = std::collections::BTreeSet::new();
+    let rows = rx.borrow_and_update().clone();
+    send(
+        &tx,
+        HostFrame::Phones {
+            sub_id: sub_id.clone(),
+            phones: rows,
+        },
+    );
+    for view in phones.waiting() {
+        shown.insert(view.pairing_id.clone());
+        send(&tx, pairing(view));
+    }
+    loop {
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let rows = rx.borrow_and_update().clone();
+                send(&tx, HostFrame::Phones { sub_id: sub_id.clone(), phones: rows });
+            }
+            event = events.recv() => match event {
+                Ok(PairingEvent::Started(view)) => {
+                    if shown.insert(view.pairing_id.clone()) {
+                        send(&tx, pairing(view));
+                    }
+                }
+                Ok(PairingEvent::Ended { pairing_id, outcome }) => {
+                    shown.remove(&pairing_id);
+                    send(&tx, HostFrame::PhonePairingEnded { sub_id: sub_id.clone(), pairing_id, outcome });
+                }
+                // fell behind: show what waits now; one shown that no longer waits has ended (how is not known
+                // any more, and the list feed shows an accepted phone)
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let waiting = phones.waiting();
+                    let gone: Vec<String> = shown
+                        .iter()
+                        .filter(|id| !waiting.iter().any(|v| &v.pairing_id == *id))
+                        .cloned()
+                        .collect();
+                    for pairing_id in gone {
+                        shown.remove(&pairing_id);
+                        send(&tx, HostFrame::PhonePairingEnded {
+                            sub_id: sub_id.clone(),
+                            pairing_id,
+                            outcome: goat2_contracts::PhonePairingOutcome::Expired,
+                        });
+                    }
+                    for view in waiting {
+                        if shown.insert(view.pairing_id.clone()) {
+                            send(&tx, pairing(view));
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            },
         }
     }
 }
@@ -1910,7 +2238,7 @@ async fn thread(
     // subscription has seen (sent or dropped), which skips live lines the replay already carried.
     let mut last = sent.seq;
     let mut streams = Streams::default();
-    streams.load(&full, &sub, &id, snapshot);
+    streams.load(host.as_ref(), &full, &sub, &id, snapshot);
     send_running(&full, &sub, &id, host.running_items(&id));
     // The agent cursor (P3-K): after the snapshot and in the same burst, the latest snapshot of each
     // live target; then the host's coalesced snapshots. Ephemeral: never part of the replayed log.
@@ -1931,10 +2259,10 @@ async fn thread(
         }
         if again.is_none() {
             tokio::select! {
-                _ = tick.tick(), if !streams.pending.is_empty() => streams.flush(&tx, &full, &sub, &id),
+                _ = tick.tick(), if !streams.pending.is_empty() => streams.flush(host.as_ref(), &tx, &full, &sub, &id),
                 cursor = cursor_rx.recv(), if cursor_open => match cursor {
                     Some(snapshot) => {
-                        streams.flush(&tx, &full, &sub, &id);
+                        streams.flush(host.as_ref(), &tx, &full, &sub, &id);
                         let noted = snapshot.clone();
                         send(&tx, HostFrame::AgentCursor { machine: None,
                             sub_id: sub.clone(),
@@ -1946,9 +2274,11 @@ async fn thread(
                     None => cursor_open = false,
                 },
                 requested = resync.recv() => {
-                    streams.flush(&tx, &full, &sub, &id);
+                    streams.flush(host.as_ref(), &tx, &full, &sub, &id);
+                    // Only a stream still live now: an ended one's text is never sent again (its
+                    // ending line reached or reaches the client after what was sent).
                     if let Some(item_id) = requested
-                        && let Some(stream) = streams.texts.get(&item_id)
+                        && let Some(stream) = streams.live(host.as_ref(), &id, &item_id)
                     {
                         // The whole item, asked for by the client: a burst like a snapshot while
                         // the queue has room; otherwise the subscription resumes once the client
@@ -1973,7 +2303,8 @@ async fn thread(
                 }
                 update = rx.recv() => match update {
                     Ok(ThreadLive::Line(line)) if line.seq > last => {
-                        streams.flush(&tx, &full, &sub, &id);
+                        streams.flush(host.as_ref(), &tx, &full, &sub, &id);
+                        streams.past_replay = true;
                         last = line.seq;
                         send_whole_if_large(&tx, &full, HostFrame::ThreadEvent { machine: None,
                             sub_id: sub.clone(),
@@ -1986,24 +2317,24 @@ async fn thread(
                             sent.seq = line.seq;
                         }
                     }
-                    Ok(ThreadLive::Text { item_id, offset, stream_kind, text }) => {
-                        if !streams.append(item_id, offset, stream_kind, text) {
+                    Ok(ThreadLive::Text { item_id, stream, offset, stream_kind, text }) => {
+                        if !streams.append(item_id, stream, offset, stream_kind, text) {
                             // Refresh rather than retain an incomplete or divergent buffer: the
                             // resume's snapshot (offset 0) replaces the client's text of the item.
                             again = Some(Again::Resume);
                         } else if streams.pending_bytes >= coalesce.bytes {
-                            streams.flush(&tx, &full, &sub, &id);
+                            streams.flush(host.as_ref(), &tx, &full, &sub, &id);
                         }
                     }
                     Ok(ThreadLive::ItemStarted(item)) => {
                         if host.item_is_running(&id, &item) {
-                            streams.flush(&tx, &full, &sub, &id);
+                            streams.flush(host.as_ref(), &tx, &full, &sub, &id);
                             // A large start (e.g. a Write carrying a whole file) goes whole, as log lines do.
                             send_whole_if_large(&tx, &full, started_frame(&sub, &id, &item));
                         }
                     }
                     Ok(ThreadLive::Usage { usage, updated_at }) => {
-                        streams.flush(&tx, &full, &sub, &id);
+                        streams.flush(host.as_ref(), &tx, &full, &sub, &id);
                         send(&tx, HostFrame::ThreadUsage { machine: None,
                             sub_id: sub.clone(),
                             thread_id: id.clone(),
@@ -2012,7 +2343,7 @@ async fn thread(
                         });
                     }
                     Ok(ThreadLive::TextDone { item_id }) => {
-                        streams.flush(&tx, &full, &sub, &id);
+                        streams.flush(host.as_ref(), &tx, &full, &sub, &id);
                         streams.texts.remove(&item_id);
                     }
                     Ok(ThreadLive::Reset { reason, .. }) => again = Some(Again::Reset(reason)),
@@ -2042,7 +2373,7 @@ async fn thread(
             };
             last = cursor.seq;
             sent = cursor;
-            streams.load(&full, &sub, &id, items);
+            streams.load(host.as_ref(), &full, &sub, &id, items);
             // The items still running, checked now: an item that completed while the client was
             // away is not started again (P3-R running tool rows, after a resume or a reset).
             send_running(&full, &sub, &id, host.running_items(&id));
@@ -2152,11 +2483,21 @@ struct Coalesce {
 #[derive(Default)]
 struct Streams {
     texts: HashMap<ItemId, Stream>,
+    /// A live line newer than the subscription's replay came (set after the flush that precedes
+    /// it). Lines reach the feed in seq order, so every delta taken after it was sent after the
+    /// replay's read, while its stream was live: a stream of such text that ended since ended
+    /// with a line newer than the replay, which follows on the feed (the host ends a stream
+    /// before it appends that line), so its text may go out first. Until then a flush sends only
+    /// streams the host still has live ([WsHost::live_streams]): a delta queued before the
+    /// replay's read may belong to a stream that ended in the replayed range.
+    past_replay: bool,
     /// Items with unsent text, in the order their first unsent delta came.
     pending: Vec<ItemId>,
     pending_bytes: usize,
 }
 struct Stream {
+    /// The host's stream id ([crate::api::StreamingItem::stream]).
+    stream: u64,
     kind: goat2_contracts::ContentStreamKind,
     /// The stream from `base` on (a `command_output` item: its tail).
     text: String,
@@ -2192,8 +2533,41 @@ impl Stream {
     }
 }
 impl Streams {
-    fn load(&mut self, tx: &Tx, sub: &str, id: &ThreadId, items: Vec<StreamingItem>) {
-        for item in items {
+    /// The item's stream if the host still has it live; an ended one is forgotten.
+    fn live(&mut self, host: &dyn WsHost, id: &ThreadId, item_id: &ItemId) -> Option<&Stream> {
+        let stream = self.texts.get(item_id)?.stream;
+        if host.live_streams(id, &[stream]).contains(&stream) {
+            self.texts.get(item_id)
+        } else {
+            self.forget(item_id);
+            None
+        }
+    }
+
+    /// Drop an item's stream and its unsent text.
+    fn forget(&mut self, item_id: &ItemId) {
+        if let Some(stream) = self.texts.remove(item_id) {
+            if let Some((_, unsent)) = stream.unsent {
+                self.pending_bytes = self.pending_bytes.saturating_sub(unsent.len());
+            }
+            self.pending.retain(|id| id != item_id);
+        }
+    }
+
+    /// The captured snapshot, only the streams still live now ([WsHost::live_streams]): a stream
+    /// that ended since it was captured (its ending line may be in the replay just sent) is
+    /// never sent as text still being written.
+    fn load(
+        &mut self,
+        host: &dyn WsHost,
+        tx: &Tx,
+        sub: &str,
+        id: &ThreadId,
+        items: Vec<StreamingItem>,
+    ) {
+        let ids: Vec<u64> = items.iter().map(|item| item.stream).collect();
+        let live = host.live_streams(id, &ids);
+        for item in items.into_iter().filter(|item| live.contains(&item.stream)) {
             send(
                 tx,
                 HostFrame::TextAppend {
@@ -2211,6 +2585,7 @@ impl Streams {
             self.texts.insert(
                 item.item_id,
                 Stream {
+                    stream: item.stream,
                     kind: item.stream_kind,
                     text: item.text,
                     units,
@@ -2226,11 +2601,21 @@ impl Streams {
     fn append(
         &mut self,
         item_id: ItemId,
+        stream_id: u64,
         offset: u64,
         kind: goat2_contracts::ContentStreamKind,
         text: String,
     ) -> bool {
+        // Another stream under the same item id (an earlier one ended): start over with it.
+        if self
+            .texts
+            .get(&item_id)
+            .is_some_and(|stream| stream.stream != stream_id)
+        {
+            self.forget(&item_id);
+        }
         let stream = self.texts.entry(item_id.clone()).or_insert_with(|| Stream {
+            stream: stream_id,
             kind,
             text: String::new(),
             units: 0,
@@ -2295,9 +2680,33 @@ impl Streams {
     /// up. Over half the cap it goes through the capped sender like any frame, and a client that
     /// stopped reading gets the normal reset (review round 4 P1: large deltas grew the queue
     /// without bound). A replace sends the item's tail, its first piece marked `replace`.
-    fn flush(&mut self, tx: &Tx, full: &Tx, sub: &str, id: &ThreadId) {
+    ///
+    /// Until [Streams::past_replay], only streams still live now are sent ([WsHost::live_streams],
+    /// one lookup per flush, no frame sent while the host's lock is held): the others are
+    /// forgotten with their unsent text, whatever was queued before the subscription's replay.
+    fn flush(&mut self, host: &dyn WsHost, tx: &Tx, full: &Tx, sub: &str, id: &ThreadId) {
         let mut burst = false;
+        let ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter_map(|item_id| self.texts.get(item_id).map(|stream| stream.stream))
+            .collect();
+        let live = if self.past_replay {
+            ids.iter().copied().collect()
+        } else if ids.is_empty() {
+            HashSet::new()
+        } else {
+            host.live_streams(id, &ids)
+        };
         for item_id in std::mem::take(&mut self.pending) {
+            if self
+                .texts
+                .get(&item_id)
+                .is_some_and(|stream| !live.contains(&stream.stream))
+            {
+                self.texts.remove(&item_id);
+                continue;
+            }
             let Some(stream) = self.texts.get_mut(&item_id) else {
                 continue;
             };
@@ -2423,6 +2832,9 @@ mod tests {
     mod peer_router {
         include!("peer_tests.rs");
     }
+    mod phones_feed {
+        include!("phones_feed_tests.rs");
+    }
     use super::*;
 
     fn test_selection() -> goat2_contracts::ModelSelection {
@@ -2447,6 +2859,7 @@ mod tests {
         MaybeTlsStream, WebSocketStream, tungstenite::Message as ClientMessage,
     };
     type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+    type OnWatch = std::sync::Mutex<Option<Box<dyn FnOnce(&Fake) + Send>>>;
     struct Fake {
         store: Arc<LaneAStore>,
         cards: broadcast::Sender<CardUpdate>,
@@ -2462,6 +2875,10 @@ mod tests {
         providers: tokio::sync::watch::Sender<crate::providers::ProviderList>,
         /// What [WsHost::running_items] answers, in order; [WsHost::item_is_running] checks it.
         running: std::sync::Mutex<Vec<Arc<TurnItem>>>,
+        /// Streams [WsHost::live_streams] answers as ended (every other one is live).
+        ended_streams: std::sync::Mutex<HashSet<u64>>,
+        /// Run once right after [WsHost::watch_thread] subscribes (before the replay reads).
+        on_watch: OnWatch,
         /// What [WsHost::remote_cards] answers (R-D).
         remote: std::sync::Mutex<Option<Arc<RemoteCards>>>,
         /// The inbox list; served by [WsHost::watch_inbox] only while `serves_inbox` is set.
@@ -2475,9 +2892,20 @@ mod tests {
         attention_seq: tokio::sync::watch::Sender<u64>,
         attention_served: std::sync::atomic::AtomicU64,
         serves_attention: std::sync::atomic::AtomicBool,
-        /// [WsHost::attention_after] panics (a poisoned lock in the real host).
+        /// [WsHost::attention_after] fails (an unreadable event store in the real host).
         attention_fails: std::sync::atomic::AtomicBool,
+        /// Lost ranges (inclusive) the store recorded, oldest first, as P2-E's store keeps them,
+        /// and how many pages were read.
+        attention_lost: std::sync::Mutex<Vec<(u64, u64)>>,
+        attention_reads: std::sync::atomic::AtomicUsize,
+        /// Non-zero: stop_thread answers a thread id of this many bytes starting with
+        /// [ANSWER_MARK] (C5-28 frame cap tests); zero: "t".
+        answer_bytes: std::sync::atomic::AtomicUsize,
+        /// What [WsHost::store] answers instead of `store` while set.
+        store_override: std::sync::Mutex<Option<Arc<dyn ThreadStore>>>,
     }
+    /// The start of the large answers the fake host gives, so a test can tell content in a log.
+    const ANSWER_MARK: &str = "ANSWER-CONTENT-";
     #[async_trait]
     impl WsHost for Fake {
         fn remote_cards(&self) -> Option<Arc<RemoteCards>> {
@@ -2507,7 +2935,10 @@ mod tests {
             "secret".into()
         }
         fn store(&self) -> Arc<dyn ThreadStore> {
-            self.store.clone()
+            match self.store_override.lock().unwrap().clone() {
+                Some(store) => store,
+                None => self.store.clone(),
+            }
         }
         fn bots(&self) -> Vec<BotProfile> {
             vec![]
@@ -2515,11 +2946,23 @@ mod tests {
         fn watch_cards(&self) -> broadcast::Receiver<CardUpdate> {
             self.cards.subscribe()
         }
+        fn live_streams(&self, _: &ThreadId, streams: &[u64]) -> HashSet<u64> {
+            let ended = self.ended_streams.lock().unwrap();
+            streams
+                .iter()
+                .copied()
+                .filter(|s| !ended.contains(s))
+                .collect()
+        }
         fn watch_thread(
             &self,
             _: &ThreadId,
         ) -> (broadcast::Receiver<ThreadLive>, Vec<StreamingItem>) {
             let rx = self.lines.subscribe();
+            let hook = self.on_watch.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(self);
+            }
             if self
                 .inject_line
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -2536,6 +2979,7 @@ mod tests {
                 rx,
                 vec![StreamingItem {
                     item_id: ItemId::from("item"),
+                    stream: 1,
                     stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                     base: 0,
                     text: "hello".into(),
@@ -2569,19 +3013,48 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst)
                 .then(|| self.attention_seq.subscribe())
         }
-        fn attention_after(&self, sequence: u64) -> Vec<goat2_contracts::ChannelAttentionEvent> {
-            assert!(
-                !self
-                    .attention_fails
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                "attention store failed"
-            );
-            let page: Vec<_> = self
-                .attention
-                .lock()
-                .unwrap()
+        fn attention_after(
+            &self,
+            sequence: u64,
+        ) -> Result<crate::api::AttentionPage, crate::bot::alerts::AlertsError> {
+            if self
+                .attention_fails
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(crate::bot::alerts::AlertsError::Read);
+            }
+            // As P2-E's store builds a page (alerts::page_of): the next lost range is the gap when
+            // nothing deliverable lies before it; then the kept events after it, up to the
+            // following range. Otherwise the kept events up to the next range, gap next time.
+            let events = self.attention.lock().unwrap();
+            let ranges = self.attention_lost.lock().unwrap();
+            self.attention_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let next = ranges.iter().find(|r| r.1 > sequence).copied();
+            let gap_next = next.filter(|&(start, _)| {
+                start <= sequence + 1
+                    || !events
+                        .iter()
+                        .any(|e| e.sequence > sequence && e.sequence < start)
+            });
+            let (gap, from, until) = match (gap_next, next) {
+                (Some((start, end)), _) => {
+                    let after = ranges.iter().find(|r| r.0 > end).map(|r| r.0);
+                    (
+                        Some(goat2_contracts::AttentionGap {
+                            from: start.max(sequence + 1),
+                            to: end,
+                        }),
+                        end,
+                        after,
+                    )
+                }
+                (None, Some((start, _))) => (None, sequence, Some(start)),
+                (None, None) => (None, sequence, None),
+            };
+            let page: Vec<_> = events
                 .iter()
-                .filter(|e| e.sequence > sequence)
+                .filter(|e| e.sequence > from && until.is_none_or(|u| e.sequence < u))
                 .take(crate::bot::alerts::PAGE_SIZE)
                 .cloned()
                 .collect();
@@ -2589,17 +3062,28 @@ mod tests {
                 self.attention_served
                     .fetch_max(last.sequence, std::sync::atomic::Ordering::SeqCst);
             }
-            page
+            Ok(crate::api::AttentionPage { gap, events: page })
         }
         async fn command(&self, command: Command) -> CommandReply {
             if matches!(command, Command::RenameThread { .. }) {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             match command {
-                Command::StopThread { .. } => Ok(CommandValue {
-                    thread_id: Some("t".into()),
-                    ..Default::default()
-                }),
+                Command::StopThread { .. } => {
+                    let bytes = self.answer_bytes.load(std::sync::atomic::Ordering::SeqCst);
+                    let thread_id = if bytes == 0 {
+                        "t".to_owned()
+                    } else {
+                        format!(
+                            "{ANSWER_MARK}{}",
+                            "x".repeat(bytes.saturating_sub(ANSWER_MARK.len()))
+                        )
+                    };
+                    Ok(CommandValue {
+                        thread_id: Some(ThreadId::new(thread_id)),
+                        ..Default::default()
+                    })
+                }
                 Command::RefreshProviders { .. } => {
                     // Only the first refresh changes the list; later ones find it unchanged
                     // and must still put a providers frame before their answer.
@@ -2659,6 +3143,8 @@ mod tests {
             caught_up_signal: tokio::sync::Notify::new(),
             providers: tokio::sync::watch::channel(None).0,
             running: Default::default(),
+            ended_streams: Default::default(),
+            on_watch: Default::default(),
             remote: Default::default(),
             overflow: Default::default(),
             inbox: tokio::sync::watch::channel(Arc::default()).0,
@@ -2668,6 +3154,10 @@ mod tests {
             attention_served: std::sync::atomic::AtomicU64::new(0),
             serves_attention: std::sync::atomic::AtomicBool::new(false),
             attention_fails: std::sync::atomic::AtomicBool::new(false),
+            attention_lost: Default::default(),
+            attention_reads: Default::default(),
+            answer_bytes: std::sync::atomic::AtomicUsize::new(0),
+            store_override: std::sync::Mutex::new(None),
         });
         tokio::spawn(host.cursor.clone().run());
         let listener = super::test_listener();
@@ -3242,6 +3732,7 @@ mod tests {
         assert_eq!(read(&mut ws).await["text"], "hello");
         host.lines
             .send(ThreadLive::Text {
+                stream: 1,
                 item_id: ItemId::from("item"),
                 stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                 offset: 5,
@@ -3312,6 +3803,9 @@ mod tests {
         then: std::sync::Mutex<Option<Vec<LogEvent>>>,
         /// Epochs to answer first, in order (a recreate seen between reads), then the real one.
         epochs: std::sync::Mutex<Vec<Epoch>>,
+        /// What the next read_page answers instead of the store, once (a page the real store
+        /// cannot hold: one line over the host frame cap).
+        page: std::sync::Mutex<Option<(Vec<LogLine>, bool)>>,
     }
 
     impl crate::store::ThreadStore for Racing {
@@ -3382,6 +3876,9 @@ mod tests {
             before: u64,
             limit: usize,
         ) -> crate::store::StoreResult<(Vec<LogLine>, bool)> {
+            if let Some(page) = self.page.lock().unwrap().take() {
+                return Ok(page);
+            }
             self.inner.read_page(id, before, limit)
         }
         fn read_blob(
@@ -3457,6 +3954,7 @@ mod tests {
                 json!({"type": "run.finished", "runId": "r2", "outcome": "completed"}),
             )])),
             epochs: std::sync::Mutex::new(Vec::new()),
+            page: std::sync::Mutex::new(None),
         };
         let replay = super::replay(&racing, &id, Some(cursor), None).unwrap();
         let mut subs: Vec<String> = replay
@@ -3485,6 +3983,7 @@ mod tests {
             then: std::sync::Mutex::new(None),
             // The first read sees an old epoch; the check after it sees the real one.
             epochs: std::sync::Mutex::new(vec![Epoch::new("old")]),
+            page: std::sync::Mutex::new(None),
         };
         let replay = super::replay(&racing, &id, None, None).unwrap();
         assert_eq!(
@@ -3706,6 +4205,7 @@ mod tests {
         let big = "r".repeat(20 * 1024);
         host.lines
             .send(ThreadLive::Text {
+                stream: 1,
                 item_id: ItemId::from("item"),
                 stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                 offset: 5,
@@ -3890,6 +4390,259 @@ mod tests {
             seen.push(frame);
         }
     }
+
+    fn live_run_started(run: &str) -> LogEvent {
+        LogEvent::RunStarted(goat2_contracts::RunStarted {
+            run_id: run.into(),
+            input_ids: vec![],
+            generation: 1,
+            engine_ref: None,
+        })
+    }
+    /// Run A ends with a cut-off item (its item.completed then run.finished), as the host
+    /// writes them.
+    fn live_run_end(store: &LaneAStore, run: &str, cut: Option<&str>) -> Vec<LogLine> {
+        let id = ThreadId::from("t");
+        let mut events = Vec::new();
+        if let Some(item_id) = cut {
+            let mut item =
+                crate::engine::fake::assistant_item(&id, &ItemId::from(item_id), "turn", "x");
+            item.run_id = Some(run.into());
+            item.status = goat2_contracts::TurnItemStatus::Interrupted;
+            events.push(LogEvent::ItemCompleted(Box::new(
+                goat2_contracts::ItemCompleted {
+                    run_id: run.into(),
+                    item,
+                    engine_locator: None,
+                    blob: None,
+                },
+            )));
+        }
+        events.push(LogEvent::RunFinished(goat2_contracts::RunFinished {
+            stopped_by: None,
+            run_id: run.into(),
+            outcome: goat2_contracts::RunOutcome::Interrupted,
+            reason: None,
+            token_usage: None,
+        }));
+        store.append(&id, events).unwrap().lines
+    }
+    /// Frames until one matches, waiting up to 10 s for each: these tests write the store (with
+    /// fsync) inside the subscribe, which a loaded machine can slow past [read]'s 2 s.
+    async fn read_until_slow(ws: &mut Socket, want: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("a frame within 10 s")
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if want(&v) {
+                return v;
+            }
+        }
+    }
+    /// A later line through the live feed; returns the next frame the client gets.
+    async fn next_after_a_line(host: &Fake, ws: &mut Socket) -> Value {
+        let lines = host
+            .store
+            .append(
+                &ThreadId::from("t"),
+                vec![LogEvent::ThreadChanged(Box::default())],
+            )
+            .unwrap()
+            .lines;
+        for line in lines {
+            host.lines.send(ThreadLive::Line(Arc::new(line))).unwrap();
+        }
+        read(ws).await
+    }
+    /// Run A's delta (past the coalescing size: it flushes as soon as it is taken) reaches the
+    /// live feed after the subscribe; A then ends (its stream leaves the live set, its cut item,
+    /// run.finished, the checkpoint) and run B starts, all before the replay reads. The full
+    /// replay starts at the checkpoint after A's end. The queued delta's stream is not live: it
+    /// is never sent.
+    #[tokio::test]
+    async fn a_queued_delta_of_a_stream_that_ended_before_the_replay_is_never_sent() {
+        let (_dir, host, url) = setup().await;
+        let id = ThreadId::from("t");
+        host.store
+            .append(&id, vec![live_run_started("run_1")])
+            .unwrap();
+        host.ended_streams.lock().unwrap().insert(1);
+        *host.on_watch.lock().unwrap() = Some(Box::new(|host: &Fake| {
+            host.lines
+                .send(ThreadLive::Text {
+                    item_id: ItemId::from("a1"),
+                    stream: 7,
+                    offset: 0,
+                    stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
+                    text: "x".repeat(5_000),
+                })
+                .unwrap();
+            host.ended_streams.lock().unwrap().insert(7);
+            let mut lines = live_run_end(&host.store, "run_1", Some("a1"));
+            lines.extend(
+                host.store
+                    .append(&ThreadId::from("t"), vec![live_run_started("run_2")])
+                    .unwrap()
+                    .lines,
+            );
+            host.lines
+                .send(ThreadLive::TextDone {
+                    item_id: ItemId::from("a1"),
+                })
+                .unwrap();
+            for line in lines {
+                host.lines.send(ThreadLive::Line(Arc::new(line))).unwrap();
+            }
+        }));
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_thread","subId":"s","threadId":"t"}),
+        )
+        .await;
+        let first = read_until_slow(&mut ws, |_| true).await;
+        assert_eq!(first["line"]["type"], "checkpoint", "{first}");
+        read_until_slow(&mut ws, |v| v["type"] == "thread_caught_up").await;
+        let after = next_after_a_line(&host, &mut ws).await;
+        assert_eq!(after["line"]["type"], "thread.changed", "{after}");
+    }
+    /// The same for a command's output: no item.completed is ever written for it, the run's end
+    /// ends it. Its queued delta is not sent either.
+    #[tokio::test]
+    async fn a_queued_command_output_delta_of_an_ended_run_is_never_sent() {
+        let (_dir, host, url) = setup().await;
+        let id = ThreadId::from("t");
+        host.store
+            .append(&id, vec![live_run_started("run_1")])
+            .unwrap();
+        host.ended_streams.lock().unwrap().insert(1);
+        *host.on_watch.lock().unwrap() = Some(Box::new(|host: &Fake| {
+            host.lines
+                .send(ThreadLive::Text {
+                    item_id: ItemId::from("cmd"),
+                    stream: 8,
+                    offset: 0,
+                    stream_kind: goat2_contracts::ContentStreamKind::CommandOutput,
+                    text: "y".repeat(5_000),
+                })
+                .unwrap();
+            host.ended_streams.lock().unwrap().insert(8);
+            let lines = live_run_end(&host.store, "run_1", None);
+            host.lines
+                .send(ThreadLive::TextDone {
+                    item_id: ItemId::from("cmd"),
+                })
+                .unwrap();
+            for line in lines {
+                host.lines.send(ThreadLive::Line(Arc::new(line))).unwrap();
+            }
+        }));
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_thread","subId":"s","threadId":"t"}),
+        )
+        .await;
+        read_until_slow(&mut ws, |v| v["type"] == "thread_caught_up").await;
+        let after = next_after_a_line(&host, &mut ws).await;
+        assert_eq!(after["line"]["type"], "thread.changed", "{after}");
+    }
+    /// A captured snapshot whose stream ended before it is sent is not sent.
+    #[tokio::test]
+    async fn a_snapshot_of_a_stream_that_ended_is_never_sent() {
+        let (_dir, host, url) = setup().await;
+        host.ended_streams.lock().unwrap().insert(1);
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_thread","subId":"s","threadId":"t"}),
+        )
+        .await;
+        read_until(&mut ws, |v| v["type"] == "thread_caught_up").await;
+        let after = next_after_a_line(&host, &mut ws).await;
+        assert_eq!(after["line"]["type"], "thread.changed", "{after}");
+    }
+    /// resync_item for an item whose stream ended (its TextDone still queued): no text.
+    #[tokio::test]
+    async fn a_resync_of_a_stream_that_ended_sends_no_text() {
+        let (_dir, host, url) = setup().await;
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_thread","subId":"s","threadId":"t"}),
+        )
+        .await;
+        read_until(&mut ws, |v| v["type"] == "thread_caught_up").await;
+        assert_eq!(read(&mut ws).await["text"], "hello");
+        host.ended_streams.lock().unwrap().insert(1);
+        write(
+            &mut ws,
+            json!({"type":"resync_item","subId":"s","itemId":"item"}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let after = next_after_a_line(&host, &mut ws).await;
+        assert_eq!(after["line"]["type"], "thread.changed", "{after}");
+    }
+    /// Guards: a stream still live is sent after the replay, and once the subscription is past
+    /// its replay, a stream that ends in order flushes its last text before its ending line.
+    #[tokio::test]
+    async fn live_streams_and_streams_ending_in_order_are_still_sent() {
+        let (_dir, host, url) = setup().await;
+        host.ended_streams.lock().unwrap().insert(1);
+        *host.on_watch.lock().unwrap() = Some(Box::new(|host: &Fake| {
+            host.lines
+                .send(ThreadLive::Text {
+                    item_id: ItemId::from("live"),
+                    stream: 9,
+                    offset: 0,
+                    stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
+                    text: "still going".into(),
+                })
+                .unwrap();
+        }));
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_thread","subId":"s","threadId":"t"}),
+        )
+        .await;
+        read_until(&mut ws, |v| v["type"] == "thread_caught_up").await;
+        let live = next_after_a_line(&host, &mut ws).await;
+        assert_eq!(
+            (live["type"].as_str(), live["text"].as_str()),
+            (Some("text_append"), Some("still going")),
+            "{live}"
+        );
+        assert_eq!(read(&mut ws).await["line"]["type"], "thread.changed");
+        // Past the replay: a quick item streams and ends (its stream leaves the live set and its
+        // TextDone comes before its item.completed, as the host orders them).
+        host.lines
+            .send(ThreadLive::Text {
+                item_id: ItemId::from("quick"),
+                stream: 10,
+                offset: 0,
+                stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
+                text: "done fast".into(),
+            })
+            .unwrap();
+        host.ended_streams.lock().unwrap().insert(10);
+        host.lines
+            .send(ThreadLive::TextDone {
+                item_id: ItemId::from("quick"),
+            })
+            .unwrap();
+        let quick = next_after_a_line(&host, &mut ws).await;
+        assert_eq!(
+            (quick["type"].as_str(), quick["text"].as_str()),
+            (Some("text_append"), Some("done fast")),
+            "{quick}"
+        );
+    }
+
     async fn read_until(ws: &mut Socket, want: impl Fn(&Value) -> bool) -> Value {
         loop {
             let frame = read(ws).await;
@@ -4286,6 +5039,15 @@ mod tests {
             .status()
             .unwrap();
         assert!(init.success());
+        // Hermetic: the machine's global excludes must not hide a.txt (lane G 2026-11-30).
+        std::fs::write(root.join(".git/no-global-excludes"), b"").unwrap();
+        let config = std::process::Command::new("git")
+            .args(["config", "core.excludesFile"])
+            .arg(root.join(".git/no-global-excludes"))
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(config.success());
         write(
             &mut ws,
             json!({"type":"workspace_git_status","reqId":"g2","clientRequestId":"k6","cwd":cwd}),
@@ -4763,6 +5525,8 @@ mod tests {
             caught_up_signal: tokio::sync::Notify::new(),
             providers: tokio::sync::watch::channel(None).0,
             running: Default::default(),
+            ended_streams: Default::default(),
+            on_watch: Default::default(),
             remote: Default::default(),
             overflow: Default::default(),
             inbox: tokio::sync::watch::channel(Arc::default()).0,
@@ -4772,6 +5536,10 @@ mod tests {
             attention_served: std::sync::atomic::AtomicU64::new(0),
             serves_attention: std::sync::atomic::AtomicBool::new(false),
             attention_fails: std::sync::atomic::AtomicBool::new(false),
+            attention_lost: Default::default(),
+            attention_reads: Default::default(),
+            answer_bytes: std::sync::atomic::AtomicUsize::new(0),
+            store_override: std::sync::Mutex::new(None),
         });
         tokio::spawn(host.cursor.clone().run());
         let listener = super::test_listener();
@@ -4806,6 +5574,7 @@ mod tests {
         for i in 0..100u64 {
             host.lines
                 .send(ThreadLive::Text {
+                    stream: 1,
                     item_id: ItemId::from("item"),
                     stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                     offset: 5 + 2 * i,
@@ -4852,6 +5621,7 @@ mod tests {
         let kind = goat2_contracts::ContentStreamKind::CommandOutput;
         host.lines
             .send(ThreadLive::Text {
+                stream: 1,
                 item_id: ItemId::from("cmd"),
                 stream_kind: kind,
                 offset: 0,
@@ -4867,6 +5637,7 @@ mod tests {
         // One delta far larger than the far-behind threshold.
         host.lines
             .send(ThreadLive::Text {
+                stream: 1,
                 item_id: ItemId::from("cmd"),
                 stream_kind: kind,
                 offset: 6,
@@ -4893,6 +5664,7 @@ mod tests {
         // Appends continue from the whole stream's length.
         host.lines
             .send(ThreadLive::Text {
+                stream: 1,
                 item_id: ItemId::from("cmd"),
                 stream_kind: kind,
                 offset: 100_006,
@@ -4927,6 +5699,7 @@ mod tests {
         // fake's snapshot holds only "item").
         host.lines
             .send(ThreadLive::Text {
+                stream: 1,
                 item_id: ItemId::from("cmd"),
                 stream_kind: kind,
                 // Starts below the subscription's kept tail (cut at the large delta, base
@@ -4958,6 +5731,7 @@ mod tests {
         for i in 0..2000u64 {
             host.lines
                 .send(ThreadLive::Text {
+                    stream: 1,
                     item_id: ItemId::from("item"),
                     stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                     offset: 5 + i * 4096,
@@ -5076,6 +5850,7 @@ mod tests {
                 for i in 0..600u64 {
                     // A new item each time (offset 0): the fake host's snapshot never holds it.
                     let _ = host.lines.send(ThreadLive::Text {
+                        stream: 1,
                         item_id: ItemId::new(format!("live{i}")),
                         stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                         offset: 0,
@@ -5155,6 +5930,7 @@ mod tests {
         for i in 0..400u64 {
             host.lines
                 .send(ThreadLive::Text {
+                    stream: 1,
                     item_id: ItemId::from("item"),
                     stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                     offset: 5 + i * 20 * 1024,
@@ -5601,6 +6377,7 @@ mod tests {
         let chunk = "y".repeat(4096);
         for i in 0..2000u64 {
             let _ = host.lines.send(ThreadLive::Text {
+                stream: 1,
                 item_id: ItemId::new(format!("live{i}")),
                 stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                 offset: 0,
@@ -5887,6 +6664,7 @@ mod tests {
             tokio::spawn(async move {
                 for i in 0..600u64 {
                     let _ = host.lines.send(ThreadLive::Text {
+                        stream: 1,
                         item_id: ItemId::new(format!("live{i}")),
                         stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                         offset: 0,
@@ -5937,6 +6715,7 @@ mod tests {
         let big = "é".repeat(50 * 1024);
         host.lines
             .send(ThreadLive::Text {
+                stream: 1,
                 item_id: ItemId::from("big"),
                 stream_kind: goat2_contracts::ContentStreamKind::AssistantText,
                 offset: 0,
@@ -6056,6 +6835,75 @@ mod tests {
         })
         .await;
         assert_eq!(opened["value"]["terminal"]["cwd"], folder, "{opened}");
+    }
+
+    // v1 projectScriptRuntimeEnv (packages/shared/src/projectScripts.ts:96-108, legacy names
+    // legacyT3Names.ts) on every drawer terminal (useThreadTerminalActions.ts:110): the host derives
+    // it from the thread's workspace, so a terminal_open carries no environment.
+    #[tokio::test]
+    async fn terminal_open_sets_v1s_project_env_from_the_threads_workspace() {
+        let core = crate::terminal::fake_core::FakeCore::start(vec![]).await;
+        let terminals = Arc::new(crate::terminal::TerminalService::new(
+            crate::terminal::TerminalConfig {
+                data_dir: "/Users/test/.goat2-dev".into(),
+                socket: core.socket.clone(),
+                hc_program: None,
+                history_lines: 5_000,
+                history_bytes: 1 << 20,
+            },
+        ));
+        let (dir, host, url) = setup_with(Some(terminals)).await;
+        let root = dir.path().display().to_string();
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir(&worktree).unwrap();
+        let worktree = worktree.display().to_string();
+        for (id, mode, worktree_path) in [
+            (
+                "w",
+                goat2_contracts::ThreadEnvMode::Worktree,
+                Some(worktree.clone()),
+            ),
+            ("l", goat2_contracts::ThreadEnvMode::Local, None),
+        ] {
+            let mut thread = created();
+            thread.engine.cwd = worktree_path.clone().unwrap_or_else(|| root.clone());
+            thread.workspace = Some(goat2_contracts::ThreadWorkspace {
+                mode,
+                root: root.clone(),
+                worktree_path,
+                branch: None,
+                base_ref: None,
+                managed: false,
+                preparation: None,
+                note: None,
+                repository: None,
+                same_repository: None,
+            });
+            host.store.create(&ThreadId::from(id), thread).unwrap();
+        }
+        let mut ws = connect(&url).await;
+        for thread in ["w", "l", "t"] {
+            write(&mut ws, json!({"type":"terminal_open","reqId":thread,"clientRequestId":thread,"threadId":thread,"cols":80,"rows":24})).await;
+            let opened = read_until(&mut ws, |f| {
+                f["type"] == "command_result" && f["reqId"] == thread
+            })
+            .await;
+            assert_eq!(opened["ok"], true, "{opened}");
+        }
+        assert_eq!(
+            core.run_envs(),
+            vec![
+                json!({
+                    "GOAT_PROJECT_ROOT": root,
+                    "GOAT_WORKTREE_PATH": worktree,
+                    "T3CODE_PROJECT_ROOT": root,
+                    "T3CODE_WORKTREE_PATH": worktree,
+                }),
+                json!({"GOAT_PROJECT_ROOT": root, "T3CODE_PROJECT_ROOT": root}),
+                json!({}),
+            ],
+            "worktree thread, local project thread, thread without a workspace"
+        );
     }
 
     fn decision(id: &str, context: &str) -> goat2_contracts::DecisionItem {
@@ -6297,6 +7145,440 @@ mod tests {
         assert_eq!(inbox_ids(&back), ["small"]);
     }
 
+    /// C5-20: `subscribe_inbox` with `acceptParts: true` splits snapshots exceeding 1 MiB into
+    /// back-to-back `part` frames at `INBOX_PART_MAX_BYTES`, preserves exact item order across
+    /// snapshots with distinct `snapshotId`s, and never cuts a single oversized item.
+    #[tokio::test]
+    async fn subscribe_inbox_with_accept_parts_chunks_large_snapshots_at_one_mib() {
+        // One deadline per phase, never per frame: a loaded machine serializes the whole
+        // snapshot before its first part goes out.
+        const PHASE: Duration = Duration::from_secs(30);
+        let (_dir, host, url) = setup().await;
+        host.serves_inbox
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_inbox","subId":"in","acceptParts":true}),
+        )
+        .await;
+        let phase = tokio::time::Instant::now() + PHASE;
+        let first = read_by(&mut ws, phase, || "no first list".into()).await;
+        assert_eq!(first["type"], "inbox");
+        assert!(first.get("part").is_none());
+        assert!(inbox_ids(&first).is_empty());
+
+        // 1. 600 items of 16 KB (~9.6 MB, over the 8 MiB single-frame limit) chunked at 1 MiB.
+        let pad = "x".repeat(16 * 1024);
+        let huge: Vec<_> = (0..600).map(|n| decision(&format!("h{n}"), &pad)).collect();
+        host.inbox.send_replace(Arc::new(huge));
+
+        let mut parts = Vec::new();
+        let phase = tokio::time::Instant::now() + PHASE;
+        loop {
+            let frame = read_by(&mut ws, phase, || {
+                "the 600-item snapshot did not finish".into()
+            })
+            .await;
+            assert_eq!(frame["type"], "inbox", "{frame}");
+            assert_eq!(frame["subId"], "in");
+            let last = frame["part"]["last"].as_bool().expect("part.last");
+            parts.push(frame);
+            if last {
+                break;
+            }
+        }
+        assert!(parts.len() >= 9, "expected >= 9 parts, got {}", parts.len());
+        let snap1 = parts[0]["part"]["snapshotId"].as_str().unwrap().to_owned();
+        let mut collected = Vec::new();
+        for (idx, frame) in parts.iter().enumerate() {
+            assert_eq!(frame["part"]["snapshotId"], snap1);
+            assert_eq!(frame["part"]["index"].as_u64(), Some(idx as u64));
+            assert_eq!(
+                frame["part"]["last"].as_bool(),
+                Some(idx + 1 == parts.len())
+            );
+            let items_bytes = serde_json::to_string(&frame["items"]).unwrap().len();
+            assert!(
+                items_bytes <= limits::INBOX_PART_MAX_BYTES,
+                "part {idx} items exceeded 1 MiB: {items_bytes}"
+            );
+            let ids = inbox_ids(frame);
+            assert!(!ids.is_empty(), "non-empty list must not emit empty part");
+            collected.extend(ids);
+        }
+        let expected: Vec<String> = (0..600).map(|n| format!("h{n}")).collect();
+        assert_eq!(collected, expected);
+
+        // 2. A single item larger than 1 MiB travels alone in its own part (never cut), with a
+        // fresh snapshotId never reused from snapshot 1.
+        let giant_pad = "z".repeat(limits::INBOX_PART_MAX_BYTES + 1024);
+        host.inbox.send_replace(Arc::new(vec![
+            decision("before", "a"),
+            decision("giant", &giant_pad),
+            decision("after", "b"),
+        ]));
+        let mut giant_parts = Vec::new();
+        let phase = tokio::time::Instant::now() + PHASE;
+        loop {
+            let frame = read_by(&mut ws, phase, || {
+                "the giant-item snapshot did not finish".into()
+            })
+            .await;
+            assert_eq!(frame["type"], "inbox");
+            let last = frame["part"]["last"].as_bool().expect("part.last");
+            giant_parts.push(frame);
+            if last {
+                break;
+            }
+        }
+        assert_eq!(giant_parts.len(), 3);
+        let snap2 = giant_parts[0]["part"]["snapshotId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(snap1, snap2, "snapshotId must never repeat");
+        assert_eq!(inbox_ids(&giant_parts[0]), ["before"]);
+        assert_eq!(inbox_ids(&giant_parts[1]), ["giant"]);
+        assert_eq!(inbox_ids(&giant_parts[2]), ["after"]);
+
+        // 3. A part over the host frame cap ends the snapshot and the subscription (C5-28 rule 4):
+        // an_inbox_part_over_the_cap_ends_the_snapshot_and_the_subscription.
+    }
+
+    thread_local! {
+        /// Over-cap warnings [over_cap_refusal] logged on this thread: the check of "it was
+        /// logged" that does not depend on tracing's callsite interest cache.
+        pub(super) static OVER_CAP_WARNINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Warnings logged on this thread while the guard lives (a tokio test runs the host's tasks
+    /// on its own thread).
+    ///
+    /// tracing-core caches each callsite's interest process-wide. While one dispatcher is
+    /// registered it takes a shortcut: a callsite first hit on another thread (another test, no
+    /// subscriber there) asks only that thread's default, caches `never`, and this capture then
+    /// never sees the event (tracing-core 0.1.36 `callsite.rs`, `Dispatchers::rebuilder` /
+    /// `has_just_one`). [interest_keeper] keeps a second dispatcher registered, so every rebuild
+    /// asks all live dispatchers, this capture included.
+    #[derive(Clone, Default)]
+    struct WarnLog(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for WarnLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl WarnLog {
+        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            interest_keeper();
+            let log = Self::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish();
+            (log, tracing::subscriber::set_default(subscriber))
+        }
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// A dispatcher that is registered for the whole test process and enabled for nothing (see
+    /// [WarnLog]): with it, tracing-core never takes its one-dispatcher shortcut, and a callsite
+    /// is cached `never` only when every live dispatcher says never.
+    fn interest_keeper() {
+        static KEEPER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        KEEPER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new()));
+    }
+
+    /// The over-cap warning of a command answer (reqId "big") reaches the capture with its type,
+    /// size and ids, never its content; asserted on this thread's counter first.
+    fn assert_an_over_cap_answer_is_logged_without_its_content(log: &WarnLog) {
+        let warnings = OVER_CAP_WARNINGS.with(std::cell::Cell::get);
+        let bytes = limits::HOST_FRAME_MAX_BYTES + 1;
+        let id_bytes = bytes - stop_answer_overhead("big");
+        let value = CommandValue {
+            thread_id: Some(ThreadId::new(format!(
+                "{ANSWER_MARK}{}",
+                "x".repeat(id_bytes - ANSWER_MARK.len())
+            ))),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&HostFrame::command_ok("big", value)).unwrap();
+        assert_eq!(text.len(), bytes);
+        let sent: Value = serde_json::from_str(&within_frame_cap(text)).unwrap();
+        assert_eq!(sent["error"]["reason"], "payload_too_large", "{sent}");
+        assert_eq!(
+            OVER_CAP_WARNINGS.with(std::cell::Cell::get),
+            warnings + 1,
+            "the refusal logs one warning"
+        );
+        let log = log.text();
+        assert!(
+            log.contains("frame_type=command_result")
+                && log.contains(&format!("bytes={bytes}"))
+                && log.contains("req_id=Some(\"big\")"),
+            "{log}"
+        );
+        assert!(
+            !log.contains(ANSWER_MARK) && !log.contains("xxxxxxxx"),
+            "the log holds frame content: {}",
+            &log[..log.len().min(500)]
+        );
+    }
+
+    /// The fixed refusal of a subscription's frame over the host frame cap (C5-28).
+    fn over_cap_error(sub: &str) -> Value {
+        json!({"type":"error","subId":sub,"code":"payload_too_large","message":FRAME_TOO_LARGE})
+    }
+
+    /// Bytes of a stop_thread answer to `req` around its thread id (the fake host's
+    /// [Fake::answer_bytes] sets the id's length).
+    fn stop_answer_overhead(req: &str) -> usize {
+        let value = CommandValue {
+            thread_id: Some(ThreadId::new("")),
+            ..Default::default()
+        };
+        serde_json::to_string(&HostFrame::command_ok(req, value))
+            .unwrap()
+            .len()
+    }
+
+    /// Frames for `sub` until the answer to a stop_thread sent now, after giving the host time to
+    /// send anything it would.
+    async fn frames_for_before_a_command(ws: &mut Socket, sub: &str, req: &str) -> Vec<Value> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        write(
+            ws,
+            json!({"type":"stop_thread","reqId":req,"clientRequestId":req,"threadId":"t"}),
+        )
+        .await;
+        let mut frames = Vec::new();
+        loop {
+            let v = read(ws).await;
+            if v["type"] == "command_result" && v["reqId"] == req {
+                return frames;
+            }
+            if v["subId"] == sub {
+                frames.push(v);
+            }
+        }
+    }
+
+    /// C5-28 rules 2 and 3: a subscription frame over the host frame cap (here one card) is never
+    /// sent, cut or whole; the subscription gets payload_too_large for its subId and its next
+    /// frame goes out. Default options: the queue cap equals the frame cap, so the refusal must
+    /// come before the queue's overflow drop, and the over-cap update is not in the store, so a
+    /// recovery from the cursor would never tell the client (review r1 P1).
+    #[tokio::test]
+    async fn a_subscription_frame_over_the_cap_is_refused_and_the_subscription_goes_on() {
+        let (_dir, host, url) = setup().await;
+        let mut ws = connect(&url).await;
+        write(&mut ws, json!({"type":"subscribe_cards","subId":"c"})).await;
+        read_until(&mut ws, |v| v["type"] == "cards_caught_up").await;
+        let mut huge = retitle(&host, "t", "first");
+        huge.title = "x".repeat(limits::HOST_FRAME_MAX_BYTES);
+        host.cards
+            .send(CardUpdate::Changed(Arc::new(huge)))
+            .unwrap();
+        let wanted = |v: &Value| v["type"] == "error" || v["type"] == "card_changed";
+        assert_eq!(read_until_slow(&mut ws, wanted).await, over_cap_error("c"));
+        let next = retitle(&host, "t", "second");
+        host.cards
+            .send(CardUpdate::Changed(Arc::new(next)))
+            .unwrap();
+        let frame = read_until_slow(&mut ws, wanted).await;
+        assert_eq!(
+            (&frame["type"], &frame["subId"], &frame["card"]["title"]),
+            (&json!("card_changed"), &json!("c"), &json!("second"))
+        );
+    }
+
+    /// C5-28: a command answer over the cap becomes command_result resource_exhausted /
+    /// payload_too_large for the same reqId, and the connection goes on.
+    #[tokio::test]
+    async fn a_command_answer_over_the_cap_gets_payload_too_large() {
+        let (_dir, host, url) = setup().await;
+        let bytes = limits::HOST_FRAME_MAX_BYTES + 1;
+        host.answer_bytes.store(
+            bytes - stop_answer_overhead("big"),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"stop_thread","reqId":"big","clientRequestId":"big","threadId":"t"}),
+        )
+        .await;
+        assert_eq!(
+            read_until_slow(&mut ws, |v| v["reqId"] == "big").await,
+            json!({"type":"command_result","reqId":"big","ok":false,"error":{
+                "code":"resource_exhausted","reason":"payload_too_large",
+                "message":ANSWER_TOO_LARGE,"retryable":false}})
+        );
+        host.answer_bytes
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        write(
+            &mut ws,
+            json!({"type":"stop_thread","reqId":"small","clientRequestId":"small","threadId":"t"}),
+        )
+        .await;
+        let small = read_until(&mut ws, |v| v["reqId"] == "small").await;
+        assert_eq!(small["ok"], true, "{small}");
+    }
+
+    /// C5-28: the refusal's warning names the frame type, its size and its ids, never the
+    /// content. A direct call on this thread, so the capture does not depend on which task logs.
+    #[test]
+    fn an_over_cap_frame_is_logged_without_its_content() {
+        let (log, _guard) = WarnLog::capture();
+        assert_an_over_cap_answer_is_logged_without_its_content(&log);
+    }
+
+    /// The flake behind the test above (lane G, goat2 03e13d051347): the capture is the only
+    /// dispatcher and another thread, with no subscriber, hits the warning's callsite first.
+    /// Without [interest_keeper] tracing caches `never` for it and the capture stays empty.
+    /// Deterministic only in a process where nothing hit the callsite yet:
+    /// `cargo test -p goat2-host --lib -- --exact ws::tests::the_over_cap_warning_is_captured_after_another_thread_registers_it`.
+    #[test]
+    fn the_over_cap_warning_is_captured_after_another_thread_registers_it() {
+        let (log, _guard) = WarnLog::capture();
+        std::thread::spawn(|| {
+            over_cap_refusal(Some("command_result"), 0, None, Some("elsewhere".into()));
+        })
+        .join()
+        .unwrap();
+        assert_an_over_cap_answer_is_logged_without_its_content(&log);
+    }
+
+    /// C5-28: a frame exactly at the cap goes out whole.
+    #[tokio::test]
+    async fn a_frame_exactly_at_the_cap_goes_out() {
+        let (_dir, host, url) = setup().await;
+        let id_bytes = limits::HOST_FRAME_MAX_BYTES - stop_answer_overhead("at");
+        host.answer_bytes
+            .store(id_bytes, std::sync::atomic::Ordering::SeqCst);
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"stop_thread","reqId":"at","clientRequestId":"at","threadId":"t"}),
+        )
+        .await;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("the answer within 10 s")
+                .unwrap()
+                .unwrap();
+            let text = msg.to_text().unwrap();
+            let v: Value = serde_json::from_str(text).unwrap();
+            if v["reqId"] == "at" {
+                assert_eq!(text.len(), limits::HOST_FRAME_MAX_BYTES);
+                assert_eq!(v["ok"], true);
+                assert_eq!(v["value"]["threadId"].as_str().unwrap().len(), id_bytes);
+                break;
+            }
+        }
+    }
+
+    /// C5-28: a request answered by its own frame (read_page's page) whose first line alone is
+    /// over the cap is never cut: the request gets an error with its reqId (payload_too_large),
+    /// which settles the client's waiter, and the connection goes on.
+    #[tokio::test]
+    async fn a_read_page_answer_over_the_cap_is_an_error_with_its_req_id() {
+        let (_dir, host, url) = setup().await;
+        let id = ThreadId::from("t");
+        let mut line = host.store.read_after(&id, 0).unwrap().remove(0);
+        line.event = LogEvent::ThreadChanged(Box::new(ThreadChanged {
+            title: Some("x".repeat(limits::HOST_FRAME_MAX_BYTES)),
+            ..Default::default()
+        }));
+        *host.store_override.lock().unwrap() = Some(Arc::new(Racing {
+            inner: host.store.clone(),
+            trigger: u64::MAX,
+            then: std::sync::Mutex::new(None),
+            epochs: std::sync::Mutex::new(Vec::new()),
+            page: std::sync::Mutex::new(Some((vec![line], false))),
+        }));
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"read_page","reqId":"p","threadId":"t","before":100,"limit":10}),
+        )
+        .await;
+        assert_eq!(
+            read_until_slow(&mut ws, |v| v["reqId"] == "p").await,
+            json!({"type":"error","reqId":"p","code":"payload_too_large","message":ANSWER_TOO_LARGE})
+        );
+        write(
+            &mut ws,
+            json!({"type":"read_page","reqId":"p2","threadId":"t","before":100,"limit":10}),
+        )
+        .await;
+        let page = read_until(&mut ws, |v| v["reqId"] == "p2").await;
+        assert_eq!(page["type"], "page", "{page}");
+        assert_eq!(page["lines"].as_array().unwrap().len(), 1, "{page}");
+    }
+
+    /// C5-28 rule 4 with C5-20: an inbox part over the cap is never sent and never skipped. The
+    /// parts before it go out, then the payload_too_large error for the subId, then nothing more
+    /// on that subId: its task has ended (it holds no inbox receiver any more), so no later part
+    /// and no later list can come; a new subscription gets the list.
+    #[tokio::test]
+    async fn an_inbox_part_over_the_cap_ends_the_snapshot_and_the_subscription() {
+        let (_dir, host, url) = setup().await;
+        host.serves_inbox
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_inbox","subId":"in","acceptParts":true}),
+        )
+        .await;
+        assert!(inbox_ids(&read(&mut ws).await).is_empty());
+        let pad = "q".repeat(limits::HOST_FRAME_MAX_BYTES);
+        host.inbox.send_replace(Arc::new(vec![
+            decision("before", "a"),
+            decision("over_cap", &pad),
+            decision("after", "b"),
+        ]));
+        let part0 = read_until_slow(&mut ws, |v| v["subId"] == "in").await;
+        assert_eq!(part0["type"], "inbox", "{part0}");
+        assert_eq!(part0["part"]["index"], 0, "{part0}");
+        assert_eq!(part0["part"]["last"], false, "{part0}");
+        assert_eq!(inbox_ids(&part0), ["before"]);
+        assert_eq!(
+            read_until_slow(&mut ws, |v| v["subId"] == "in").await,
+            over_cap_error("in")
+        );
+        // The subscription's task ended: it dropped its receiver (bounded wait, 10 s).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while host.inbox.receiver_count() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the inbox subscription still runs after its refusal"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        host.inbox
+            .send_replace(Arc::new(vec![decision("later", "")]));
+        let rest = frames_for_before_a_command(&mut ws, "in", "q").await;
+        assert!(rest.is_empty(), "frames after the refusal: {rest:?}");
+        write(
+            &mut ws,
+            json!({"type":"subscribe_inbox","subId":"in2","acceptParts":true}),
+        )
+        .await;
+        let again = read_until(&mut ws, |v| v["subId"] == "in2").await;
+        assert_eq!(inbox_ids(&again), ["later"]);
+    }
+
     fn attention_event(sequence: u64, pad: &str) -> goat2_contracts::ChannelAttentionEvent {
         goat2_contracts::ChannelAttentionEvent {
             bot_id: "bot".into(),
@@ -6516,73 +7798,543 @@ mod tests {
         );
     }
 
-    /// Lane E: the host never hides a gap it can see. Events after the client's cursor that were
-    /// pruned (the next kept sequence jumps) are logged at warn with the subId and how many; the
-    /// kept events still go out.
+    /// C5-22: events the host pruned before a subscription got them arrive as `gap {from, to}`
+    /// on the next frame, measured from the client's position (its afterSequence, 0 included, or
+    /// the last sent event): once for a live subscription that fell behind, for a cursor below
+    /// the retention floor, and with no events when every later event aged out; never without a
+    /// position, never when nothing was lost.
     #[tokio::test]
-    async fn an_attention_gap_is_logged_with_its_size() {
-        #[derive(Clone, Default)]
-        struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .finish();
-        let _log = tracing::subscriber::set_default(subscriber);
+    async fn attention_gaps_report_pruned_events() {
         let (_dir, host, url) = setup().await;
         host.serves_attention
             .store(true, std::sync::atomic::Ordering::SeqCst);
         add_attention(&host, 1, 3, "");
         let mut ws = connect(&url).await;
+        let gap_of = |frame: &Value| -> Option<(u64, u64)> {
+            frame
+                .get("gap")
+                .map(|g| (g["from"].as_u64().unwrap(), g["to"].as_u64().unwrap()))
+        };
+        // No afterSequence: every kept event, no gap.
         write(&mut ws, json!({"type":"subscribe_attention","subId":"att"})).await;
-        assert_eq!(sequences(&read(&mut ws).await), [1, 2, 3]);
-        // 4..=9 were pruned before this subscription could send them.
-        add_attention(&host, 10, 12, "");
-        host.attention
-            .lock()
-            .unwrap()
-            .retain(|e| e.sequence <= 3 || e.sequence >= 10);
+        let first = read(&mut ws).await;
+        assert_eq!((sequences(&first), gap_of(&first)), (vec![1, 2, 3], None));
+        // Nothing pruned: contiguous events, no gap.
+        add_attention(&host, 4, 4, "");
+        let next = read(&mut ws).await;
+        assert_eq!((sequences(&next), gap_of(&next)), (vec![4], None));
+        // 5..=9 pruned (retention drops the oldest first, so 1..=9 go) before this live
+        // subscription got them: exactly one gap, then the kept events, then contiguous events
+        // without a gap.
+        add_attention(&host, 5, 12, "");
+        host.attention.lock().unwrap().retain(|e| e.sequence >= 10);
+        host.attention_lost.lock().unwrap().push((1, 9));
         host.attention_seq.send_replace(12);
-        let frames = attention_frames_before_a_command(&mut ws, "q").await;
+        let frames = attention_frames_before_a_command(&mut ws, "q1").await;
+        let gaps: Vec<_> = frames.iter().filter_map(gap_of).collect();
+        assert_eq!(gaps, [(5, 9)], "{frames:?}");
         let sent: Vec<u64> = frames.iter().flat_map(sequences).collect();
         assert_eq!(sent, [10, 11, 12]);
-        // An explicit afterSequence 0 is a cursor too: the kept events start at 10 here.
+        add_attention(&host, 13, 13, "");
+        let next = read(&mut ws).await;
+        assert_eq!((sequences(&next), gap_of(&next)), (vec![13], None));
+        // Sequences skipped without pruning (a block lost to a failed append or a restart: 14
+        // and 15 were never events) are no gap: the store's oldest kept is the measure.
+        add_attention(&host, 16, 16, "");
+        let next = read(&mut ws).await;
+        assert_eq!((sequences(&next), gap_of(&next)), (vec![16], None));
+        // An explicit cursor below the retention floor (0 included) gets a gap to the oldest kept.
         host.attention.lock().unwrap().retain(|e| e.sequence >= 10);
+        for (sub, after) in [("two", 2u64), ("zero", 0)] {
+            write(
+                &mut ws,
+                json!({"type":"subscribe_attention","subId":sub,"afterSequence":after}),
+            )
+            .await;
+            let frame = read(&mut ws).await;
+            assert_eq!(frame["subId"], sub);
+            assert_eq!(
+                (sequences(&frame), gap_of(&frame)),
+                (vec![10, 11, 12, 13, 16], Some((after + 1, 9)))
+            );
+        }
+        // Every event after the cursor aged out: a gap with no events (up to the newest sequence
+        // ever handed out), and nothing more until a new event.
+        host.attention.lock().unwrap().clear();
+        host.attention_lost.lock().unwrap().push((10, 16));
         write(
             &mut ws,
-            json!({"type":"subscribe_attention","subId":"zero","afterSequence":0}),
+            json!({"type":"subscribe_attention","subId":"aged","afterSequence":12}),
         )
         .await;
-        let zero = read(&mut ws).await;
+        let aged = read(&mut ws).await;
+        assert_eq!(aged["subId"], "aged");
+        assert_eq!((sequences(&aged), gap_of(&aged)), (vec![], Some((13, 16))));
+        // Without a cursor an emptied store sends nothing at all.
+        write(
+            &mut ws,
+            json!({"type":"subscribe_attention","subId":"none"}),
+        )
+        .await;
+        let quiet = attention_frames_before_a_command(&mut ws, "q2").await;
+        assert!(
+            !quiet
+                .iter()
+                .any(|f| f["subId"] == "none" || f["subId"] == "aged"),
+            "{quiet:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn w4_3_skills_mcp_and_agent_tools_over_ws() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lane_store, _) = crate::store::LaneAStore::open_unsynced(dir.path()).unwrap();
+        let store: Arc<dyn crate::store::ThreadStore> = Arc::new(lane_store);
+        let opts = crate::core::HostOptions::new(
+            dir.path().to_path_buf(),
+            1,
+            "secret".into(),
+            dir.path().to_string_lossy().into_owned(),
+        );
+        let host = Arc::new(
+            crate::core::Host::open_with_factories(
+                opts,
+                store,
+                std::collections::BTreeMap::new(),
+                crate::stall::StallRecorder::open(dir.path()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let listener = super::test_listener();
+        let addr = listener.local_addr().unwrap();
+        let router = router(host.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let url = format!("ws://{addr}/ws");
+        let mut ws = connect(&url).await;
+
+        // 1. subscribe_settings reports defaults and externalMcpInjectionEnabled: true.
+        write(
+            &mut ws,
+            json!({"type": "subscribe_settings", "subId": "s1"}),
+        )
+        .await;
+        let initial = read(&mut ws).await;
+        assert_eq!(initial["type"], "settings");
+        assert_eq!(initial["externalMcpInjectionEnabled"], true);
+        assert_eq!(initial["settings"]["agentToolListing"], "core");
+        assert_eq!(initial["settings"]["enableAgentThemeWrites"], false);
+        assert_eq!(initial["settings"]["disabledBuiltInSkills"], json!([]));
+        assert_eq!(initial["settings"]["disabledGlobalSkills"], json!([]));
+        assert_eq!(initial["settings"]["mcpServers"], json!({}));
+
+        // 2. update_settings updates AgentTools & disabledGlobalSkills and broadcasts settings.
+        write(
+            &mut ws,
+            json!({
+                "type": "update_settings",
+                "reqId": "r-upd",
+                "clientRequestId": "c-upd",
+                "agentToolListing": "core_eval",
+                "enableAgentThemeWrites": true,
+                "disabledBuiltInSkills": ["goat-docs"],
+                "disabledGlobalSkills": ["goat:alpha"]
+            }),
+        )
+        .await;
+        let f1 = read(&mut ws).await;
+        let f2 = read(&mut ws).await;
+        let (cmd_res, settings_frame) = if f1["type"] == "command_result" {
+            (f1, f2)
+        } else {
+            (f2, f1)
+        };
+        assert_eq!(cmd_res["ok"], true);
+        assert_eq!(settings_frame["settings"]["agentToolListing"], "core_eval");
+        assert_eq!(settings_frame["settings"]["enableAgentThemeWrites"], true);
         assert_eq!(
-            (&zero["subId"], sequences(&zero)),
-            (&json!("zero"), vec![10, 11, 12])
+            settings_frame["settings"]["disabledBuiltInSkills"],
+            json!(["goat-docs"])
         );
-        // Without afterSequence the client asked for every kept event: no gap to report.
+        assert_eq!(
+            settings_frame["settings"]["disabledGlobalSkills"],
+            json!(["goat:alpha"])
+        );
+
+        // 3. upsert_mcp_server rejects reserved "goat" (case-insensitive) with structured error.
+        for (idx, bad_name) in ["goat", "GOAT"].iter().enumerate() {
+            write(
+                &mut ws,
+                json!({
+                    "type": "upsert_mcp_server",
+                    "reqId": format!("r-res-{idx}"),
+                    "clientRequestId": format!("c-res-{idx}"),
+                    "name": bad_name,
+                    "server": {
+                        "transport": "stdio",
+                        "enabled": true,
+                        "command": "npx",
+                        "args": [],
+                        "env": {}
+                    }
+                }),
+            )
+            .await;
+            let res = read(&mut ws).await;
+            assert_eq!(res["type"], "command_result");
+            assert_eq!(res["ok"], false);
+            assert_eq!(res["error"]["reason"], "invalid_request");
+            assert_eq!(
+                res["error"]["message"],
+                goat2_contracts::RESERVED_MCP_SERVER_NAME_ERROR
+            );
+        }
+
+        // 4. upsert_mcp_server saves secret ONLY in FileSecretStore, NEVER on wire or settings.json.
+        let secret_canary = "Bearer ws-secret-canary-98765";
+        write(
+            &mut ws,
+            json!({
+                "type": "upsert_mcp_server",
+                "reqId": "r-mcp-1",
+                "clientRequestId": "c-mcp-1",
+                "name": "linear",
+                "server": {
+                    "transport": "http",
+                    "enabled": true,
+                    "url": "https://mcp.linear.app/sse",
+                    "headers": {
+                        "Authorization": { "kind": "value", "value": secret_canary }
+                    }
+                }
+            }),
+        )
+        .await;
+        let a = read(&mut ws).await;
+        let b = read(&mut ws).await;
+        let (mcp_res, mcp_settings) = if a["type"] == "command_result" {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_eq!(mcp_res["ok"], true);
+        assert!(!mcp_res.to_string().contains(secret_canary));
+        assert!(!mcp_settings.to_string().contains(secret_canary));
+        assert_eq!(
+            mcp_settings["settings"]["mcpServers"]["linear"]["headers"]["Authorization"]["hasValue"],
+            true
+        );
+        let on_disk = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(!on_disk.contains(secret_canary));
+
+        // 5. Remove MCP server deletes config and secret file.
+        write(
+            &mut ws,
+            json!({
+                "type": "remove_mcp_server",
+                "reqId": "r-mcp-del",
+                "clientRequestId": "c-mcp-del",
+                "name": "linear"
+            }),
+        )
+        .await;
+        let a = read(&mut ws).await;
+        let b = read(&mut ws).await;
+        let (del_res, del_settings) = if a["type"] == "command_result" {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_eq!(del_res["ok"], true);
+        assert_eq!(del_settings["settings"]["mcpServers"], json!({}));
+
+        // 6. Global skills rescan and remove over WS.
+        let skill_dir = dir.path().join("skills").join("alpha");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Alpha Skill\ndescription: Does alpha things\n---\nBody",
+        )
+        .unwrap();
+
+        write(
+            &mut ws,
+            json!({
+                "type": "rescan_global_skills",
+                "reqId": "r-sk-1",
+                "clientRequestId": "c-sk-1"
+            }),
+        )
+        .await;
+        let sk_res = read(&mut ws).await;
+        assert_eq!(sk_res["ok"], true);
+        assert_eq!(
+            sk_res["value"]["globalSkills"]["skills"][0]["name"],
+            "goat:alpha"
+        );
+        assert_eq!(
+            sk_res["value"]["globalSkills"]["skills"][0]["enabled"],
+            false
+        );
+
+        write(
+            &mut ws,
+            json!({
+                "type": "remove_global_skill",
+                "reqId": "r-sk-del",
+                "clientRequestId": "c-sk-del",
+                "name": "goat:alpha"
+            }),
+        )
+        .await;
+        let a = read(&mut ws).await;
+        let b = read(&mut ws).await;
+        let (sk_del_res, _) = if a["type"] == "command_result" {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert_eq!(sk_del_res["ok"], true);
+        assert_eq!(sk_del_res["value"]["globalSkills"]["skills"], json!([]));
+        assert!(!skill_dir.exists());
+
+        host.shutdown().await;
+    }
+
+    /// C5-20: a snapshot in parts is never abandoned: a list published while one is on its way
+    /// comes after that snapshot's last part, with no other inbox frame of the subscription in
+    /// between. One deadline per phase (no per-frame timeout).
+    #[tokio::test]
+    async fn an_inbox_snapshot_in_parts_is_finished_before_the_next_list() {
+        const PHASE: Duration = Duration::from_secs(30);
+        let (_dir, host, url) = setup().await;
+        host.serves_inbox
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_inbox","subId":"in","acceptParts":true}),
+        )
+        .await;
+        let phase = tokio::time::Instant::now() + PHASE;
+        let first = read_by(&mut ws, phase, || "no first list".into()).await;
+        assert!(inbox_ids(&first).is_empty());
+        let pad = "x".repeat(16 * 1024);
+        host.inbox.send_replace(Arc::new(
+            (0..300)
+                .map(|n| decision(&format!("a{n:03}"), &pad))
+                .collect(),
+        ));
+        let phase = tokio::time::Instant::now() + PHASE;
+        let part0 = read_by(&mut ws, phase, || "no first part".into()).await;
+        assert_eq!(part0["part"]["index"], 0, "{}", part0["part"]);
+        assert_eq!(part0["part"]["last"], false);
+        let snapshot = part0["part"]["snapshotId"].clone();
+        // B is published while A's other parts are on their way.
+        host.inbox.send_replace(Arc::new(vec![decision("b", "")]));
+        let mut a_ids = inbox_ids(&part0);
+        let mut next = 1;
+        loop {
+            let frame = read_by(&mut ws, phase, || "A never finished".into()).await;
+            assert_eq!(frame["type"], "inbox", "{frame}");
+            assert_eq!(frame["part"]["snapshotId"], snapshot, "A was interrupted");
+            assert_eq!(frame["part"]["index"], next, "A's parts out of order");
+            a_ids.extend(inbox_ids(&frame));
+            next += 1;
+            if frame["part"]["last"] == true {
+                break;
+            }
+        }
+        assert_eq!(a_ids.len(), 300);
+        let b = read_by(&mut ws, phase, || "B never came".into()).await;
+        assert_eq!(b["type"], "inbox", "{b}");
+        assert_ne!(b["part"]["snapshotId"], snapshot);
+        assert_eq!(inbox_ids(&b), ["b"]);
+    }
+
+    /// Lane E decision on C5-22: a gap covers only lost events (removed by retention or dropped
+    /// from the store's queue), never numbers a lost reservation block skipped. A client at 1
+    /// whose event 1 aged out while a restart skipped 2..=128 gets no gap, then event 129; a
+    /// client at 1 whose event 2 was dropped from the queue gets gap {2, 2}, then event 3.
+    #[tokio::test]
+    async fn attention_gaps_follow_lost_events_not_skipped_numbers() {
+        let gap_of = |frame: &Value| -> Option<(u64, u64)> {
+            frame
+                .get("gap")
+                .map(|g| (g["from"].as_u64().unwrap(), g["to"].as_u64().unwrap()))
+        };
+        let (_dir, host, url) = setup().await;
+        host.serves_attention
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        add_attention(&host, 1, 1, "");
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_attention","subId":"skip"}),
+        )
+        .await;
+        assert_eq!(sequences(&read(&mut ws).await), [1]);
+        // A restart skipped 2..=128 (never events); event 1 aged out; 129 is kept.
+        host.attention.lock().unwrap().clear();
+        host.attention_lost.lock().unwrap().push((1, 1));
+        add_attention(&host, 129, 129, "");
+        let next = read(&mut ws).await;
+        assert_eq!((sequences(&next), gap_of(&next)), (vec![129], None));
+
+        let (_dir2, host2, url2) = setup().await;
+        host2
+            .serves_attention
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        add_attention(&host2, 1, 3, "");
+        // Event 2 was dropped from the store's queue.
+        host2.attention.lock().unwrap().retain(|e| e.sequence != 2);
+        host2.attention_lost.lock().unwrap().push((2, 2));
+        let mut ws2 = connect(&url2).await;
+        write(
+            &mut ws2,
+            json!({"type":"subscribe_attention","subId":"drop","afterSequence":1}),
+        )
+        .await;
+        let frame = read(&mut ws2).await;
+        assert_eq!((sequences(&frame), gap_of(&frame)), (vec![3], Some((2, 2))));
+    }
+
+    /// Review r1 (C5-22): a loss inside what would be one page is reported where it is (the page
+    /// stops before it: events 1, then gap {2, 2} with 3), and a drop after skipped numbers is a
+    /// gap only for the dropped number (1, then 129 with no gap for the skipped 2..=128, then gap
+    /// {130, 130} with 131).
+    #[tokio::test]
+    async fn attention_gaps_sit_where_events_were_lost() {
+        let gap_of = |frame: &Value| -> Option<(u64, u64)> {
+            frame
+                .get("gap")
+                .map(|g| (g["from"].as_u64().unwrap(), g["to"].as_u64().unwrap()))
+        };
+        let (_dir, host, url) = setup().await;
+        host.serves_attention
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        add_attention(&host, 1, 3, "");
+        host.attention.lock().unwrap().retain(|e| e.sequence != 2);
+        host.attention_lost.lock().unwrap().push((2, 2));
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_attention","subId":"in","afterSequence":0}),
+        )
+        .await;
+        let first = read(&mut ws).await;
+        assert_eq!((sequences(&first), gap_of(&first)), (vec![1], None));
+        let second = read(&mut ws).await;
+        assert_eq!(
+            (sequences(&second), gap_of(&second)),
+            (vec![3], Some((2, 2)))
+        );
+
+        let (_dir2, host2, url2) = setup().await;
+        host2
+            .serves_attention
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        add_attention(&host2, 1, 1, "");
+        add_attention(&host2, 129, 131, "");
+        host2
+            .attention
+            .lock()
+            .unwrap()
+            .retain(|e| e.sequence != 130);
+        host2.attention_lost.lock().unwrap().push((130, 130));
+        let mut ws2 = connect(&url2).await;
+        write(
+            &mut ws2,
+            json!({"type":"subscribe_attention","subId":"skip","afterSequence":1}),
+        )
+        .await;
+        let first = read(&mut ws2).await;
+        assert_eq!((sequences(&first), gap_of(&first)), (vec![129], None));
+        let second = read(&mut ws2).await;
+        assert_eq!(
+            (sequences(&second), gap_of(&second)),
+            (vec![131], Some((130, 130)))
+        );
+    }
+
+    /// P2-E's page_after (goat2 020a96eccc0): the next lost range is the gap even when only
+    /// never-used numbers lie between (position 5, range 1001..=1002, kept 1003: gap (1001, 1002)
+    /// with [1003]); a page can be a gap with no events, and the feed moves past it (ranges
+    /// 2..=3 and 10..=11, kept 12: gap (2, 3) alone, then gap (10, 11) with [12], each page
+    /// read once).
+    #[tokio::test]
+    async fn attention_gap_only_pages_move_the_position() {
+        let gap_of = |frame: &Value| -> Option<(u64, u64)> {
+            frame
+                .get("gap")
+                .map(|g| (g["from"].as_u64().unwrap(), g["to"].as_u64().unwrap()))
+        };
+        let (_dir, host, url) = setup().await;
+        host.serves_attention
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        add_attention(&host, 1003, 1003, "");
+        host.attention_lost.lock().unwrap().push((1001, 1002));
+        let mut ws = connect(&url).await;
+        write(
+            &mut ws,
+            json!({"type":"subscribe_attention","subId":"far","afterSequence":5}),
+        )
+        .await;
+        let far = read(&mut ws).await;
+        assert_eq!(
+            (sequences(&far), gap_of(&far)),
+            (vec![1003], Some((1001, 1002)))
+        );
+
+        let (_dir2, host2, url2) = setup().await;
+        host2
+            .serves_attention
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        add_attention(&host2, 12, 12, "");
+        host2
+            .attention_lost
+            .lock()
+            .unwrap()
+            .extend([(2, 3), (10, 11)]);
+        let mut ws2 = connect(&url2).await;
+        write(
+            &mut ws2,
+            json!({"type":"subscribe_attention","subId":"two","afterSequence":1}),
+        )
+        .await;
+        let frames = attention_frames_before_a_command(&mut ws2, "q").await;
+        let seen: Vec<_> = frames.iter().map(|f| (sequences(f), gap_of(f))).collect();
+        assert_eq!(
+            seen,
+            [(vec![], Some((2, 3))), (vec![12], Some((10, 11)))],
+            "{frames:?}"
+        );
+        // Positions 1, 3 and 11 are each read once (the last read finds nothing new).
+        assert_eq!(
+            host2
+                .attention_reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+    }
+
+    /// Review (C5-22): a subscription without afterSequence drops the store's gap but still
+    /// moves past it: lost 1, skipped 2..=128, lost 129, kept 130 -> one frame [130], no gap
+    /// (the gap-only first page is skipped, never repeated).
+    #[tokio::test]
+    async fn attention_without_a_cursor_moves_past_a_gap_only_page() {
+        let (_dir, host, url) = setup().await;
+        host.serves_attention
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        add_attention(&host, 130, 130, "");
+        host.attention_lost
+            .lock()
+            .unwrap()
+            .extend([(1, 1), (129, 129)]);
+        let mut ws = connect(&url).await;
         write(&mut ws, json!({"type":"subscribe_attention","subId":"all"})).await;
-        assert_eq!(sequences(&read(&mut ws).await), [10, 11, 12]);
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            log.contains("sub_id=zero") && log.contains("missed=9"),
-            "{log}"
-        );
-        assert!(!log.contains("sub_id=all"), "{log}");
-        assert!(
-            log.contains("attention events were pruned")
-                && log.contains("sub_id=att")
-                && log.contains("missed=6"),
-            "{log}"
-        );
+        let frames = attention_frames_before_a_command(&mut ws, "q").await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(sequences(&frames[0]), [130]);
+        assert!(frames[0].get("gap").is_none(), "{}", frames[0]);
     }
 }

@@ -219,6 +219,7 @@ impl McpHost for Fake {
             ));
         }
         Ok(api::Caller {
+            process_generation: 1,
             thread_id: g.thread_id.clone(),
             run_id: RunId::from("run"),
             kind: if g.thread_id.as_str() == "parent"
@@ -853,7 +854,7 @@ async fn screen_direct_and_nested_calls_share_admission_without_a_surface() {
 }
 
 #[tokio::test]
-async fn real_host_screen_not_ready_does_not_record_a_cell_or_key() {
+async fn real_host_unvalidated_token_does_not_record_a_cell_or_key() {
     use crate::{
         core::{Host, HostOptions},
         engine::fake::{FakeEngine, FakeScript},
@@ -897,10 +898,12 @@ async fn real_host_screen_not_ready_does_not_record_a_cell_or_key() {
     )
     .await;
     assert_eq!(direct, nested);
-    assert_eq!(direct["error"]["code"], "unavailable");
-    assert_eq!(direct["error"]["reason"], "screen_runtime_not_ready");
+    assert_eq!(direct["error"]["code"], "failed_precondition");
+    assert_eq!(
+        direct["error"]["reason"],
+        "screen_invocation_token_unvalidated"
+    );
     assert_eq!(direct["error"]["retryable"], false);
-    assert!(direct["error"]["details"]["nextStep"].as_str().is_some());
     assert!(!direct.to_string().contains("CANARY"));
     assert!(!path.join("threads").join(thread.as_str()).exists());
     let db_path = path.join("mcp-keys/mcp-keys.sqlite");
@@ -928,6 +931,12 @@ async fn real_host_screen_not_ready_does_not_record_a_cell_or_key() {
             }
         }
     }
+    host.runtime_update(&thread, |rt| rt.stopping = true);
+    assert_eq!(
+        call(&url, &bearer, "goat_screen_run", json!({"code":"1+1"})).await["error"]["reason"],
+        "screen_stopped"
+    );
+    assert!(!path.join("threads").join(thread.as_str()).exists());
     host.runtime_update(&thread, |rt| rt.active_run = None);
     let result = host
         .screen_run(&caller, serde_json::from_value(args).unwrap(), true)
@@ -2348,4 +2357,34 @@ async fn queued_start_requires_key_and_authorizes_before_replay() {
     host.deny_organize.store(false, Ordering::SeqCst);
     assert_eq!(invoke(args).await["status"], "ok");
     assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn screen_images_become_base64_image_blocks_outside_the_json() {
+    use crate::screen::app_port::AppImage;
+    let result = SurfaceResult::Ok {
+        value: json!({"status": "completed", "value": {"imageRef": "shot-1"}}),
+        meta: None,
+        images: vec![AppImage {
+            image_ref: "shot-1".into(),
+            mime_type: "image/jpeg",
+            bytes: b"JPEGBYTES".to_vec(),
+        }],
+    };
+    let output = tool_result(result).unwrap();
+    let content = serde_json::to_value(&output.content).unwrap();
+    assert_eq!(content.as_array().unwrap().len(), 2, "{content}");
+    assert_eq!(content[0]["type"], "text");
+    assert!(
+        !content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("SlBFR0JZVEVT")
+    );
+    assert_eq!(content[1]["type"], "image", "{content}");
+    assert_eq!(content[1]["data"], "SlBFR0JZVEVT");
+    assert_eq!(content[1]["mimeType"], "image/jpeg");
+    let structured = output.structured_content.unwrap().to_string();
+    assert!(!structured.contains("SlBFR0JZVEVT") && !structured.contains("JPEGBYTES"));
+    assert_eq!(output.is_error, Some(false));
 }

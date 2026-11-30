@@ -28,8 +28,10 @@ pub const OWNED_DIRS: [&str; 2] = [TS_DIR, SCHEMA_DIR];
 pub type Files = BTreeMap<String, String>;
 
 /// The root types. Each gets a JSON Schema; TypeScript covers them and everything they use.
-pub const ROOTS: [&str; 96] = [
+pub const ROOTS: [&str; 101] = [
     "MeshCache",
+    "PhoneRow",
+    "PhoneInvite",
     "MeshCacheEntry",
     "ThreadStartMcpInput",
     "MachineRef",
@@ -125,6 +127,9 @@ pub const ROOTS: [&str; 96] = [
     "OrchestratorMcpThreadSearchInput",
     "OrchestratorMcpThreadSearchMatch",
     "OrchestratorMcpThreadSearchResult",
+    "GlobalSkillsInventory",
+    "McpServerConfig",
+    "McpServerInput",
 ];
 
 const HEADER: &str =
@@ -192,6 +197,8 @@ pub fn render_typescript() -> Result<Files, String> {
     let result = (|| {
         export::<MemberRole>(&cfg)?;
         export::<MeshCache>(&cfg)?;
+        export::<PhoneRow>(&cfg)?;
+        export::<PhoneInvite>(&cfg)?;
         export::<MeshCacheEntry>(&cfg)?;
         export::<ThreadStartMcpInput>(&cfg)?;
         export::<MachineRef>(&cfg)?;
@@ -296,6 +303,10 @@ pub fn render_typescript() -> Result<Files, String> {
         export::<OrchestratorMcpThreadSearchResult>(&cfg)?;
         export::<RequestSecretInput>(&cfg)?;
         export::<RequestSecretResult>(&cfg)?;
+        export::<GlobalSkillsInventory>(&cfg)?;
+        export::<McpServerConfig>(&cfg)?;
+        export::<McpServerInput>(&cfg)?;
+        export::<BuiltInSkillName>(&cfg)?;
         let mut types = Files::new();
         read_tree(&dir, &dir, &mut types)?;
         Ok::<_, String>(types)
@@ -335,6 +346,8 @@ pub fn render_limits() -> String {
         REQUEST_CONTEXT_MAX_CHARS,
         LOG_FORMAT_VERSION,
         CARD_FILE_FORMAT_VERSION,
+        CARD_FILE_PENDING_HANDOFF_VERSION,
+        HOST_FRAME_MAX_BYTES,
         MAX_SAFE_WIRE_INTEGER,
         CARD_TITLE_MAX_CHARS,
         NEEDS_YOU_SUMMARY_MAX_CHARS,
@@ -365,6 +378,9 @@ pub fn render_limits() -> String {
         WORKSPACE_FILE_PATH_MAX_UTF16,
         WORKSPACE_FILE_CONTENTS_MAX_BYTES,
         WORKSPACE_FILE_VERSION_MAX_BYTES,
+        PROVIDER_SWITCHED_LINE_VERSION,
+        BROWSE_PATH_MAX_UTF16,
+        BROWSE_ENTRIES_MAX,
         WORKSPACE_GIT_STATUS_MAX_ENTRIES,
         WORKSPACE_GIT_STATUS_MAX_PATH_BYTES,
     );
@@ -478,6 +494,8 @@ pub fn render_json_schemas() -> Files {
     schema_file::<ProjectUpdateInput>(&mut files, "ProjectUpdateInput");
     schema_file::<HostFrame>(&mut files, "HostFrame");
     schema_file::<MeshCache>(&mut files, "MeshCache");
+    schema_file::<PhoneRow>(&mut files, "PhoneRow");
+    schema_file::<PhoneInvite>(&mut files, "PhoneInvite");
     schema_file::<MeshCacheEntry>(&mut files, "MeshCacheEntry");
     schema_file::<ThreadStartMcpInput>(&mut files, "ThreadStartMcpInput");
     schema_file::<MachineRef>(&mut files, "MachineRef");
@@ -544,6 +562,9 @@ pub fn render_json_schemas() -> Files {
     );
     schema_file::<RequestSecretInput>(&mut files, "RequestSecretInput");
     schema_file::<RequestSecretResult>(&mut files, "RequestSecretResult");
+    schema_file::<GlobalSkillsInventory>(&mut files, "GlobalSkillsInventory");
+    schema_file::<McpServerConfig>(&mut files, "McpServerConfig");
+    schema_file::<McpServerInput>(&mut files, "McpServerInput");
     files
 }
 
@@ -609,6 +630,8 @@ pub fn load_fixtures() -> Result<Vec<Fixture>, String> {
         "fleet_snapshot",
         "fleet_alert",
         "fleet_summary",
+        "phone_row",
+        "phone_invite",
         "mesh_hello",
         "host_json_file",
         "log_line",
@@ -686,6 +709,9 @@ pub fn load_fixtures() -> Result<Vec<Fixture>, String> {
         "orchestrator_mcp_thread_search_result",
         "request_secret_input",
         "request_secret_result",
+        "global_skills_inventory",
+        "mcp_server_config",
+        "mcp_server_input",
     ] {
         read_tree(&base, &base.join(root), &mut files)?;
     }

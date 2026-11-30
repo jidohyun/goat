@@ -7,8 +7,9 @@ use async_trait::async_trait;
 use goat2_contracts::limits::BLOB_THRESHOLD_BYTES;
 use goat2_contracts::{
     BotId, BotProfile, BotRole, ChatAttachment, ChildStarted, EngineConfig, FollowUpMode,
-    InputSource, ItemId, LogEvent, ModelSelection, ParentRef, ProviderInstanceId, RuntimeMode,
-    ThreadCard, ThreadChanged, ThreadCreated, ThreadId, ThreadKind, ThreadStatus, TurnItemBody,
+    InputSource, ItemId, LogEvent, ModelSelection, ParentRef, ProviderInstanceId, RunId,
+    RuntimeMode, ThreadCard, ThreadChanged, ThreadCreated, ThreadId, ThreadKind, ThreadStatus,
+    TurnItemBody,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
@@ -33,6 +34,9 @@ pub(crate) struct RebuiltInput {
     pub text: String,
     pub attachments: Vec<ChatAttachment>,
     pub first_input: bool,
+    /// The thread's project (thread.created): a resent start_thread that names another project
+    /// is not this start.
+    pub project_id: Option<goat2_contracts::ProjectId>,
 }
 
 /// A remembered command result. `args: None` = rebuilt from the log at startup (checked via
@@ -65,8 +69,12 @@ impl DedupeEntry {
                         && *text == rebuilt.text
                         && attachments.as_deref().unwrap_or(&[]) == rebuilt.attachments.as_slice()
                 }
-                Command::StartThread { text, .. } => {
-                    rebuilt.first_input && text.as_deref() == Some(rebuilt.text.as_str())
+                Command::StartThread {
+                    text, project_id, ..
+                } => {
+                    rebuilt.first_input
+                        && text.as_deref() == Some(rebuilt.text.as_str())
+                        && *project_id == rebuilt.project_id
                 }
                 _ => false,
             };
@@ -325,6 +333,28 @@ fn remember(
     reply
 }
 
+/// create_phone_invite's refusals: fixed text, never the QR; nothing was made, so a resend runs again.
+fn invite_refusal(e: crate::phones::InviteError) -> Refused {
+    use crate::phones::InviteError;
+    match e {
+        InviteError::Full => Refused::passing(
+            Reason::PhonesFull,
+            "this machine lists the most phones it can",
+        ),
+        InviteError::NotAvailable => Refused::passing(
+            Reason::NotAvailable,
+            "this machine's Pen service is not running",
+        ),
+        InviteError::NoRelay => Refused::passing(
+            Reason::NotAvailable,
+            "none of this machine's relays is one a phone may dial",
+        ),
+        InviteError::Node => {
+            Refused::passing(Reason::NotAvailable, "the Pen node did not take the invite")
+        }
+    }
+}
+
 fn store_error(e: StoreError) -> crate::api::CommandError {
     match e {
         StoreError::ThreadMissing(id) => {
@@ -410,6 +440,8 @@ pub(crate) struct NewThread {
     pub parent: Option<ParentRef>,
     pub side_chat_of: Option<ThreadId>,
     pub engine: EngineConfig,
+    /// The project the thread belongs to (C5-22 `start_thread` projectId).
+    pub project_id: Option<goat2_contracts::ProjectId>,
 }
 
 /// Create a thread; `id` = a derived id (idempotency key) or a new random one.
@@ -428,7 +460,7 @@ pub(crate) fn create_thread(
         ThreadCreated {
             kind: t.kind,
             title: t.title,
-            project_id: None,
+            project_id: t.project_id,
             bot_id: t.bot_id,
             parent: t.parent,
             side_chat_of: t.side_chat_of,
@@ -504,10 +536,21 @@ fn dedupe_args(frame: &Command) -> Value {
         Command::ProviderAuthRespond { .. } => true,
         // A file save (lane P3-F): the cache never keeps the file's contents, only a digest.
         Command::WorkspaceWriteFile { .. } => true,
-        // Environment values are write-only secrets too.
-        Command::SetProviderInstance { environment, .. } => {
+        // Environment values and secret config keys (e.g. Antigravity apiKey) are write-only secrets.
+        Command::SetProviderInstance {
+            environment,
+            config,
+            ..
+        } => {
             environment.iter().any(|e| e.value.is_some())
+                || config
+                    .0
+                    .get(crate::providers::settings::API_KEY)
+                    .and_then(Option::as_deref)
+                    .is_some()
         }
+        // External MCP server upserts carry write-only env/header secrets: digest only.
+        Command::UpsertMcpServer { .. } => true,
         _ => false,
     };
     if secret { digest_of(&args) } else { args }
@@ -537,7 +580,22 @@ fn digest_of(args: &Value) -> Value {
 }
 
 /// Run one command with the dedupe rule.
+#[derive(Debug, Clone)]
+pub(crate) struct CallerRun {
+    pub thread_id: ThreadId,
+    pub run_id: goat2_contracts::RunId,
+    pub process_generation: u64,
+}
+
 pub(crate) async fn handle(host: &Host, frame: Command) -> CommandReply {
+    handle_merge_back_for(host, frame, None).await
+}
+
+pub(crate) async fn handle_merge_back_for(
+    host: &Host,
+    frame: Command,
+    caller_run: Option<CallerRun>,
+) -> CommandReply {
     // refresh_providers answers within REFRESH_ANSWER_WITHIN of its arrival.
     let arrived = tokio::time::Instant::now();
     // A secret answer is refused before anything keeps it (dedupe cache, logs): lanes E and P2-E
@@ -585,7 +643,7 @@ pub(crate) async fn handle(host: &Host, frame: Command) -> CommandReply {
                         if !pause_test_merge(&owned_host, &key).await {
                             return;
                         }
-                        let executed = merge_back(&owned_host, frame).await;
+                        let executed = merge_back(&owned_host, frame, caller_run).await;
                         let _guard = owned_host.inner.command_lock.lock().await;
                         // The durable receipt, including its expiry and uncertain states, is the
                         // authority for every completed retry. Keep only the key for conflicts.
@@ -761,6 +819,49 @@ pub(crate) async fn handle(host: &Host, frame: Command) -> CommandReply {
     // A take over is state-free and repeatable (lane P3-V stage 0): the key is reserved with its
     // arguments for conflict checks, but the reply is never replayed, so each call checks the
     // request again (a repeat after it closed says so).
+    // create_phone_invite keeps no secret for a replay (lane C P1 on bf038bb): the key is reserved with the fixed
+    // invite_already_created refusal BEFORE the invite is made, so a repeat, concurrent or later, gets that refusal
+    // and never the QR; only this first call answers the QR. A refusal from making the invite replaces the
+    // reservation (passing ones rerun).
+    if let (Command::CreatePhoneInvite { .. }, Some(phones)) =
+        (&frame, host.inner.phones.get().cloned())
+    {
+        host.inner.dedupe.lock().expect("dedupe").insert(
+            key.clone(),
+            DedupeEntry {
+                args: Some(args.clone()),
+                rebuilt: None,
+                reply: Err(command_error(
+                    Reason::InviteAlreadyCreated,
+                    "an invite was already made for this request",
+                )),
+                rerun: false,
+            },
+        );
+        drop(guard);
+        let refused = match phones.create_invite().await {
+            Ok(invite) => {
+                tracing::info!(invite = %invite.invite_id, "phone invite made for the local UI");
+                return Ok(CommandValue {
+                    phone_invite: Some(invite),
+                    ..CommandValue::default()
+                });
+            }
+            Err(e) => invite_refusal(e),
+        };
+        let _guard = host.inner.command_lock.lock().await;
+        let reply: CommandReply = Err(refused.error.clone());
+        host.inner.dedupe.lock().expect("dedupe").insert(
+            key,
+            DedupeEntry {
+                args: Some(args),
+                rebuilt: None,
+                reply: reply.clone(),
+                rerun: refused.passing,
+            },
+        );
+        return reply;
+    }
     if let Command::HandoffTakeOver {
         thread_id,
         request_id,
@@ -789,6 +890,7 @@ pub(crate) async fn handle(host: &Host, frame: Command) -> CommandReply {
         frame,
         Command::SearchAcpRegistry { .. }
             | Command::PrepareAcpRegistryAgent { .. }
+            | Command::RescanGlobalSkills { .. }
             | Command::TerminalOpenTui { .. }
             | Command::WorkspaceWriteFile { .. }
             | Command::GetTurnItem { .. }
@@ -1121,7 +1223,7 @@ fn merge_rejection(code: crate::mcp::key_domains::merge_back::Rejection) -> Comm
     command_error(reason, message)
 }
 
-async fn merge_back(host: &Host, frame: Command) -> Executed {
+async fn merge_back(host: &Host, frame: Command, caller_run: Option<CallerRun>) -> Executed {
     use crate::core::fork::{merge, merge_receipt as receipt, source};
     use crate::mcp::key_domains::merge_back::{self as domain, Rejection};
     use goat2_contracts::{InputId, InputKind, InputMode, MergeBackSource};
@@ -1307,6 +1409,7 @@ async fn merge_back(host: &Host, frame: Command) -> Executed {
         source: Some(selected),
         request_hash: Some(digest),
         target_boundary: Some(cursor),
+        caller_run,
     };
     let (tx, rx) = oneshot::channel();
     if !host.send(&target_thread_id, Msg::Input(input, tx)) {
@@ -1506,6 +1609,81 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
             Reason::NotAvailable,
             "remote machines are not available yet",
         )),
+        // R-D phones: reached only on a host that serves no phones (with phones the command path above makes it)
+        Command::CreatePhoneInvite { .. } => Err(Refused::passing(
+            Reason::NotAvailable,
+            "phones are not available on this host",
+        )),
+        Command::AnswerPhonePairing {
+            pairing_id, accept, ..
+        } => match host.inner.phones.get() {
+            None => Err(Refused::passing(
+                Reason::NotAvailable,
+                "phones are not available on this host",
+            )),
+            Some(phones) => {
+                use crate::phones::AnswerError;
+                // the phone's 200 names this machine: no accept before its identity is known
+                let answered = if accept && crate::api::WsHost::this_machine(host).is_none() {
+                    Err(AnswerError::NotAvailable)
+                } else {
+                    phones.answer(&pairing_id, accept).await
+                };
+                match answered {
+                    Ok(()) => Ok(CommandValue::default()),
+                    Err(AnswerError::NotFound) => Err(command_error(
+                        Reason::PairingNotFound,
+                        "no such phone pairing waits",
+                    )
+                    .into()),
+                    Err(AnswerError::AlreadyAnswered) => Err(command_error(
+                        Reason::AlreadyAnswered,
+                        "the phone pairing was answered already",
+                    )
+                    .into()),
+                    Err(AnswerError::Full) => Err(command_error(
+                        Reason::PhonesFull,
+                        "this machine lists the most phones it can",
+                    )
+                    .into()),
+                    // nothing changed and the pairing still waits: a resend tries again
+                    Err(AnswerError::NotSaved) => Err(Refused::passing(
+                        Reason::PhonesNotSaved,
+                        "the phone could not be saved; the pairing still waits",
+                    )),
+                    Err(AnswerError::NotAvailable) => Err(Refused::passing(
+                        Reason::NotAvailable,
+                        "this machine's identity is not known yet",
+                    )),
+                }
+            }
+        },
+        // R-D phones slice 3b: fails toward revoking; the save failure is reported after
+        Command::RemovePhones { phone_ids, .. } => match host.inner.phones.get() {
+            None => Err(Refused::passing(
+                Reason::NotAvailable,
+                "phones are not available on this host",
+            )),
+            Some(phones) => match phones.remove(&phone_ids).await {
+                Ok(()) => Ok(CommandValue::default()),
+                Err(crate::phones::RemoveError::NotSaved) => Err(command_error(
+                    Reason::PhonesNotSaved,
+                    "the phones were removed, but the list could not be saved",
+                )
+                .into()),
+                // passing: a resend asks again and gets the node's state then
+                Err(crate::phones::RemoveError::NotRevokedAtNode) => Err(Refused::passing(
+                    Reason::PhonesNotRevokedAtNode,
+                    "the phones were removed here, but the Pen node has not taken the change yet",
+                )),
+            },
+        },
+        // C5-23: served by P3-F's files module on the connection (files/ws.rs, before this command
+        // path); a caller that reaches here without one gets a passing refusal.
+        Command::BrowseDirectory { .. } => Err(Refused::passing(
+            Reason::NotAvailable,
+            "browsing the host's folders is not available in this host build yet",
+        )),
         Command::TerminalOpenTui {
             thread_id,
             cols,
@@ -1581,6 +1759,7 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
                 host,
                 &thread_id,
                 NewInput {
+                    caller_run: None,
                     from: InputSource::User,
                     kind: None,
                     source: None,
@@ -1606,8 +1785,25 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
             cwd,
             text,
             workspace_strategy,
+            project_id,
             ..
         } => {
+            // C5-22: a thread in a project (v1 thread.create projectId): unknown -> project_not_found,
+            // archived -> project_archived; it starts in the project's folder unless `cwd` is given.
+            let project = match &project_id {
+                None => None,
+                Some(pid) => {
+                    let projects = host
+                        .inner
+                        .projects
+                        .as_ref()
+                        .map_err(|why| command_error(Reason::NotAvailable, why.clone()))?
+                        .clone();
+                    let found = crate::projects::frames::project_for_new_thread(&projects, pid)
+                        .map_err(|e| Refused::from(*e))?;
+                    Some((projects, found))
+                }
+            };
             let main = match &side_chat_of {
                 Some(id) => {
                     if kind != ThreadKind::User || parent.is_some() || bot_id.is_some() {
@@ -1642,12 +1838,18 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
                 Some(card) => format!("Side chat: {}", card.title),
                 None => first_line_title(text.as_deref().unwrap_or("")),
             });
-            let cwd = cwd.unwrap_or_else(|| {
-                main.as_ref().map_or_else(
-                    || host.inner.opts.default_cwd.clone(),
-                    |card| card.engine.cwd.clone(),
-                )
-            });
+            let cwd = cwd
+                .or_else(|| {
+                    project
+                        .as_ref()
+                        .map(|(_, p)| p.workspace_root.as_str().to_owned())
+                })
+                .unwrap_or_else(|| {
+                    main.as_ref().map_or_else(
+                        || host.inner.opts.default_cwd.clone(),
+                        |card| card.engine.cwd.clone(),
+                    )
+                });
             let mut engine = match (model_selection, main.as_ref()) {
                 (Some(selection), _) => engine_config(&selection, DEFAULT_RUNTIME_MODE, cwd),
                 (None, Some(card)) => EngineConfig {
@@ -1685,19 +1887,24 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
                 _ => None,
             };
             engine.runtime_mode = start_runtime_mode(runtime_mode, parent_mode.as_ref());
-            let card = create_thread(
-                host,
-                None,
-                NewThread {
-                    kind,
-                    title,
-                    bot_id,
-                    parent: parent_ref.clone(),
-                    side_chat_of,
-                    engine,
-                },
-            )
-            .map_err(store_error)?;
+            let new_thread = NewThread {
+                kind,
+                title,
+                bot_id,
+                parent: parent_ref.clone(),
+                side_chat_of,
+                engine,
+                project_id: project.as_ref().map(|(_, p)| p.id.clone()),
+            };
+            // In a project, created while the project is live, so it cannot interleave with that
+            // project's delete (projects/service.rs while_live).
+            let card = match &project {
+                None => create_thread(host, None, new_thread).map_err(store_error)?,
+                Some((projects, p)) => projects
+                    .while_live(&p.id, |_| create_thread(host, None, new_thread))
+                    .map_err(|e| Refused::from(crate::projects::frames::project_error(e)))?
+                    .map_err(store_error)?,
+            };
             // P5-W: the workspace is recorded before the first input, so the actor prepares it
             // before its first run.
             if let Some(strategy) = workspace_strategy {
@@ -1715,6 +1922,7 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
                     host,
                     &card.id,
                     NewInput {
+                        caller_run: None,
                         from: InputSource::User,
                         kind: None,
                         source: None,
@@ -1909,6 +2117,30 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
             follow_up_mode,
             ..
         } => {
+            // G16: on a started thread, another instance's model is a provider move through a
+            // context handoff, when both drivers support it; the thread's actor writes it while
+            // the thread is idle. The other settings are written only after it succeeds.
+            if let Some(selection) = &model_selection
+                && provider_switch(host, &thread_id, selection)?
+            {
+                let selection = selection.clone();
+                ask(host, &thread_id, |reply| {
+                    Msg::SwitchProvider(selection, reply)
+                })
+                .await?;
+                if runtime_mode.is_some() || follow_up_mode.is_some() {
+                    change(
+                        host,
+                        &thread_id,
+                        ThreadChanged {
+                            runtime_mode,
+                            follow_up_mode,
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                return Ok(thread_value(&thread_id));
+            }
             let provider_instance_id = match &model_selection {
                 Some(selection) => provider_change(host, &thread_id, selection)?,
                 None => None,
@@ -2058,6 +2290,13 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
                 });
                 host.track(&task);
             }
+            Ok(CommandValue::default())
+        }
+        Command::DeleteProviderInstance { instance_id, .. } => {
+            host.inner
+                .providers
+                .delete_instance(host, instance_id.as_str())
+                .map_err(provider_refusal)?;
             Ok(CommandValue::default())
         }
         Command::UpdateBot {
@@ -2217,9 +2456,14 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
             accepted: Some(accept_url_auth(host, &instance_id, &elicitation_id).await),
             ..Default::default()
         }),
+        // C5-27: with runId, that run's item (request_not_found if it has none, never another
+        // run's); without it, the newest with the id (older clients).
         Command::GetTurnItem {
-            thread_id, item_id, ..
-        } => get_turn_item(host, &thread_id, &item_id)
+            thread_id,
+            item_id,
+            run_id,
+            ..
+        } => get_turn_item(host, &thread_id, &item_id, run_id.as_ref())
             .await
             .map_err(Into::into),
         // P3-R asset service: a URL for one of the thread's kept files (html-render, McpApp).
@@ -2282,6 +2526,10 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
             new_worktrees_start_from_origin,
             text_generation_model_selection,
             thread_title_instructions,
+            disabled_global_skills,
+            agent_tool_listing,
+            enable_agent_theme_writes,
+            disabled_built_in_skills,
             ..
         } => {
             host.inner
@@ -2299,11 +2547,117 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
                     if let Some(text) = thread_title_instructions {
                         s.thread_title_instructions = text;
                     }
+                    if let Some(disabled) = disabled_global_skills {
+                        s.disabled_global_skills = disabled;
+                    }
+                    if let Some(listing) = agent_tool_listing {
+                        s.agent_tool_listing = listing;
+                    }
+                    if let Some(on) = enable_agent_theme_writes {
+                        s.enable_agent_theme_writes = on;
+                    }
+                    if let Some(disabled) = disabled_built_in_skills {
+                        s.disabled_built_in_skills = disabled;
+                    }
                 })
                 .map_err(|why| command_error(Reason::NotAllowed, why))?;
             Ok(CommandValue::default())
         }
+        Command::UpsertMcpServer { name, server, .. } => {
+            let mcp_servers = match &host.inner.mcp_servers {
+                Ok(store) => store.clone(),
+                Err(why) => return Err(command_error(Reason::NotAvailable, why.clone()).into()),
+            };
+            let inner = host.inner.clone();
+            let config = tokio::task::spawn_blocking(move || {
+                mcp_servers.upsert(&inner.settings, &name, server)
+            })
+            .await
+            .map_err(|e| command_error(Reason::Internal, e.to_string()))?
+            .map_err(mcp_server_refusal)?;
+            Ok(CommandValue {
+                mcp_server: Some(config),
+                ..Default::default()
+            })
+        }
+        Command::RemoveMcpServer { name, .. } => {
+            let mcp_servers = match &host.inner.mcp_servers {
+                Ok(store) => store.clone(),
+                Err(why) => return Err(command_error(Reason::NotAvailable, why.clone()).into()),
+            };
+            let inner = host.inner.clone();
+            tokio::task::spawn_blocking(move || mcp_servers.remove(&inner.settings, &name))
+                .await
+                .map_err(|e| command_error(Reason::Internal, e.to_string()))?
+                .map_err(mcp_server_refusal)?;
+            Ok(CommandValue::default())
+        }
+        Command::RescanGlobalSkills { .. } => {
+            let skills = host.inner.skills.clone();
+            let disabled = host.inner.settings.get().disabled_global_skills;
+            let inventory = tokio::task::spawn_blocking(move || skills.list(&disabled))
+                .await
+                .map_err(|e| command_error(Reason::Internal, e.to_string()))?
+                .map_err(global_skill_refusal)?;
+            Ok(CommandValue {
+                global_skills: Some(inventory),
+                ..Default::default()
+            })
+        }
+        Command::RemoveGlobalSkill { name, .. } => {
+            let skills = host.inner.skills.clone();
+            let target = name.clone();
+            tokio::task::spawn_blocking(move || skills.remove(&target))
+                .await
+                .map_err(|e| command_error(Reason::Internal, e.to_string()))?
+                .map_err(global_skill_refusal)?;
+            // Best-effort: prune the removed skill name from disabled_global_skills if present.
+            let _ = host.inner.settings.update(|s| {
+                s.disabled_global_skills.retain(|entry| entry != &name);
+            });
+            let skills = host.inner.skills.clone();
+            let disabled = host.inner.settings.get().disabled_global_skills;
+            let inventory = tokio::task::spawn_blocking(move || skills.list(&disabled))
+                .await
+                .map_err(|e| command_error(Reason::Internal, e.to_string()))?
+                .map_err(global_skill_refusal)?;
+            Ok(CommandValue {
+                global_skills: Some(inventory),
+                ..Default::default()
+            })
+        }
         _ => Err(command_error(Reason::InvalidRequest, "not a command frame").into()),
+    }
+}
+
+fn mcp_server_refusal(err: crate::mcp_servers::McpServerError) -> Refused {
+    use crate::mcp_servers::McpServerError;
+    match err {
+        McpServerError::InvalidInput(msg) => command_error(Reason::InvalidRequest, msg).into(),
+        McpServerError::NotFound(name) => command_error(
+            Reason::McpServerNotFound,
+            format!("No MCP server named '{name}'."),
+        )
+        .into(),
+        McpServerError::Settings(msg) => command_error(Reason::NotAllowed, msg).into(),
+        McpServerError::SecretStore(_) => {
+            command_error(Reason::Internal, "Failed to persist MCP server secret.").into()
+        }
+    }
+}
+
+fn global_skill_refusal(err: crate::skills::GlobalSkillError) -> Refused {
+    use crate::skills::GlobalSkillError;
+    match err {
+        GlobalSkillError::InvalidName
+        | GlobalSkillError::InvalidPath
+        | GlobalSkillError::NotADirectory => {
+            command_error(Reason::InvalidRequest, err.to_string()).into()
+        }
+        GlobalSkillError::NotFound => command_error(Reason::SkillNotFound, err.to_string()).into(),
+        GlobalSkillError::Io(e) => {
+            command_error(Reason::Internal, format!("Global skills error: {e}")).into()
+        }
     }
 }
 
@@ -2373,7 +2727,16 @@ fn bound_value(value: &mut Value, max: usize) -> usize {
     text.len()
 }
 
-async fn get_turn_item(host: &Host, thread: &ThreadId, id: &ItemId) -> CommandReply {
+/// The item's completed line, its body restored from a blob and, for omitted tool output, re-read
+/// from the engine through that line's own locator. Item ids can repeat across runs (an ACP agent
+/// relaunched on its resumed session numbers its turns from 1 again), so with `run` only that
+/// run's line matches; without it the newest line with the id does (the answer before runId).
+async fn get_turn_item(
+    host: &Host,
+    thread: &ThreadId,
+    id: &ItemId,
+    run: Option<&RunId>,
+) -> CommandReply {
     let store = &host.inner.store;
     let head = store
         .last_seq(thread)
@@ -2386,7 +2749,11 @@ async fn get_turn_item(host: &Host, thread: &ThreadId, id: &ItemId) -> CommandRe
             .read_page_cursor(thread, before, 200)
             .map_err(store_error)?;
         if let Some(item) = lines.into_iter().rev().find_map(|line| match line.event {
-            LogEvent::ItemCompleted(item) if item.item.id == *id => Some(*item),
+            LogEvent::ItemCompleted(item)
+                if item.item.id == *id && run.is_none_or(|run| item.run_id == *run) =>
+            {
+                Some(*item)
+            }
             _ => None,
         }) {
             break item;
@@ -2703,6 +3070,81 @@ fn change(host: &Host, thread_id: &ThreadId, changed: ThreadChanged) -> CommandR
     Ok(thread_value(thread_id))
 }
 
+/// G16 (v1 ChatView.logic.ts:959, ProviderSessionTransitionPolicy.ts @ 916b5ccc1b2): true when
+/// `selection` moves this started thread to another provider instance through a context handoff,
+/// allowed when this host delivers handoffs ([super::HostOptions::provider_handoff]) and both
+/// drivers report `supportsProviderSwitchingViaHandoff`. False otherwise, and [provider_change]
+/// answers (G9's refusal for a started thread).
+///
+/// Gap against v1, recorded in PROVENANCE: v1's continuation key is per shared home
+/// (CodexHomeLayout.ts:61/70 `codex:home:<path>`, Claude likewise), so two instances sharing a
+/// home get `restart_and_resume` and keep the native session. Here every cross-instance move is
+/// a summary handoff.
+///
+/// "Started" is the store's rule for both `thread.changed` and `provider.switched` (lane A,
+/// 0c0e297e55a): an input, a run or an engine ref, so a native fork moves before its first input.
+#[allow(clippy::result_large_err)]
+pub(crate) fn provider_switch(
+    host: &Host,
+    thread_id: &ThreadId,
+    selection: &goat2_contracts::ModelSelection,
+) -> Result<bool, goat2_contracts::CommandError> {
+    if !host.inner.opts.provider_handoff {
+        return Ok(false);
+    }
+    let Some(card) = host.inner.store.card(thread_id) else {
+        return Err(command_error(Reason::ThreadNotFound, "thread not found"));
+    };
+    let current = card.engine.provider_instance_id.to_string();
+    let wanted = selection.instance_id.to_string();
+    if wanted == current || !thread_started(host, &card) {
+        return Ok(false);
+    }
+    let providers = &host.inner.providers;
+    let Some(target) = providers.instance(&wanted) else {
+        return Ok(false);
+    };
+    let handoff = |id: &str| {
+        providers
+            .capabilities_of(id)
+            .is_some_and(|c| c.sessions.supports_provider_switching_via_handoff)
+    };
+    if !handoff(&current) || !handoff(&wanted) {
+        return Ok(false);
+    }
+    if !target.enabled {
+        return Err(command_error(
+            Reason::InvalidRequest,
+            format!("provider {wanted} is turned off in settings"),
+        ));
+    }
+    // The move takes the model with it: one only another driver lists would run under the
+    // wrong driver there (as for a move before the first input).
+    if let Some(other) = providers.model_elsewhere(&wanted, &selection.model) {
+        let (to, theirs) = provider_names(host, &wanted, &other);
+        return Err(command_error(
+            Reason::InvalidRequest,
+            format!(
+                "{} is a {theirs} model; pick a {to} model.",
+                selection.model
+            ),
+        ));
+    }
+    Ok(true)
+}
+
+/// The store's condition for a started thread (lane C, goat2_contracts_g9): an engine session
+/// recorded, or an input or a run.
+fn thread_started(host: &Host, card: &goat2_contracts::ThreadCard) -> bool {
+    card.engine_ref.is_some()
+        || host
+            .inner
+            .store
+            .fold(&card.id)
+            .as_ref()
+            .is_none_or(|f| f.counters.inputs > 0 || f.counters.runs > 0)
+}
+
 /// Gap G9 (owner decision following v1 deriveLockedProvider, ChatView.logic.ts:910
 /// @916b5ccc1b2): a model on another provider instance moves the thread to that instance only
 /// before the thread's first input (the store refuses it later too); a started thread keeps its
@@ -2742,14 +3184,7 @@ pub(crate) fn provider_change(
         return Ok(None);
     }
     let to_instance = host.inner.providers.instance(&wanted);
-    // The store's own condition (lane C, goat2_contracts_g9): no input and no run yet, and no
-    // engine session recorded.
-    let fold = host.inner.store.fold(thread_id);
-    let started = card.engine_ref.is_some()
-        || fold
-            .as_ref()
-            .is_none_or(|f| f.counters.inputs > 0 || f.counters.runs > 0);
-    if !started {
+    if !thread_started(host, &card) {
         return match &to_instance {
             None => Err(command_error(
                 Reason::InvalidRequest,
@@ -2917,7 +3352,11 @@ pub(crate) async fn rebuild_dedupe(host: &Host) {
                 continue;
             };
             let mut seen_input = false;
+            let mut project_id = None;
             for line in lines {
+                if let LogEvent::ThreadCreated(created) = &line.event {
+                    project_id = created.project_id.clone();
+                }
                 if let LogEvent::InputAccepted(input) = line.event {
                     let first_input = !seen_input;
                     seen_input = true;
@@ -2927,6 +3366,7 @@ pub(crate) async fn rebuild_dedupe(host: &Host) {
                             text: input.text,
                             attachments: input.attachments,
                             first_input,
+                            project_id: project_id.clone(),
                         };
                         found.push((
                             line.at,
@@ -3053,6 +3493,14 @@ impl WsHost for Host {
         self.watch(thread_id)
     }
 
+    fn live_streams(
+        &self,
+        thread_id: &ThreadId,
+        streams: &[u64],
+    ) -> std::collections::HashSet<u64> {
+        Host::live_streams(self, thread_id, streams)
+    }
+
     fn running_items(&self, thread_id: &ThreadId) -> Vec<Arc<goat2_contracts::TurnItem>> {
         let order = self.publish_order(thread_id);
         let _ordered = order.lock().expect("publish order");
@@ -3111,8 +3559,19 @@ impl WsHost for Host {
         Some(crate::bot::alerts::watch(self))
     }
 
-    fn attention_after(&self, sequence: u64) -> Vec<goat2_contracts::ChannelAttentionEvent> {
-        crate::bot::alerts::events_after(self, sequence)
+    fn attention_after(
+        &self,
+        sequence: u64,
+    ) -> Result<crate::api::AttentionPage, crate::bot::alerts::AlertsError> {
+        // P2-E's store decides the page and its gap in one step under its lock, from its
+        // recorded lost ranges (C5-22, C5-29).
+        let page = crate::bot::alerts::page_after(self, sequence)?;
+        Ok(crate::api::AttentionPage {
+            gap: page
+                .gap
+                .map(|(from, to)| goat2_contracts::AttentionGap { from, to }),
+            events: page.events,
+        })
     }
 
     fn host_status(&self) -> Option<crate::api::HostStatusValue> {
@@ -3147,6 +3606,10 @@ impl WsHost for Host {
 
     fn overflow_trigger(&self) -> Option<Arc<crate::ws::OverflowTrigger>> {
         self.inner.overflow_trigger.get().cloned()
+    }
+
+    fn phones(&self) -> Option<Arc<crate::phones::Phones>> {
+        self.inner.phones.get().cloned()
     }
 
     fn fleet(&self) -> Option<Result<goat2_contracts::FleetSnapshot, String>> {
@@ -3277,10 +3740,45 @@ mod dedupe_tests {
         merge_test("bounded").await;
     }
 
+    #[tokio::test]
+    async fn merge_back_caller_ends_after_admission_releases_receipt() {
+        merge_test("fence-ended").await;
+    }
+
+    #[tokio::test]
+    async fn merge_back_stopping_caller_releases_receipt() {
+        merge_test("fence-stopping").await;
+    }
+
+    #[tokio::test]
+    async fn merge_back_replaced_caller_releases_receipt() {
+        merge_test("fence-replaced").await;
+    }
+
+    #[tokio::test]
+    async fn merge_back_concurrent_caller_ending_releases_receipt() {
+        merge_test("fence-concurrent").await;
+    }
+
+    #[tokio::test]
+    async fn merge_back_ended_caller_receipt_absent_after_restart() {
+        merge_test("fence-restart").await;
+    }
+
+    #[tokio::test]
+    async fn merge_back_self_caller_ends_before_actor_step() {
+        merge_test("fence-self").await;
+    }
+
+    #[tokio::test]
+    async fn merge_back_late_turn_started_keeps_stop_fence() {
+        merge_test("fence-late-start").await;
+    }
+
     async fn merge_test(case: &str) {
-        use crate::api::WsHost;
+        use crate::api::{McpHost, SurfaceResult, WsHost};
         use crate::core::HostOptions;
-        use crate::engine::fake::{FakeEngine, FakeScript};
+        use crate::engine::fake::{FakeCall, FakeEngine, FakeScript};
         use crate::stall::StallRecorder;
         use crate::store::{LaneAStore, ThreadStore};
         use goat2_contracts::{
@@ -3298,6 +3796,11 @@ mod dedupe_tests {
         .unwrap();
         let target = ThreadId::new("concurrent-merge-target");
         let source = ThreadId::new("concurrent-merge-source");
+        let caller_id = if case == "fence-self" {
+            target.clone()
+        } else {
+            ThreadId::new("concurrent-merge-caller")
+        };
         let created = |forked_from| ThreadCreated {
             kind: ThreadKind::User,
             title: "merge".into(),
@@ -3313,19 +3816,25 @@ mod dedupe_tests {
             engine: example.engine.clone(),
             follow_up_mode: FollowUpMode::Followup,
         };
-        store.create(&target, created(None)).unwrap();
+        if case.starts_with("fence-") && case != "fence-self" {
+            store.create(&caller_id, created(None)).unwrap();
+        }
+        let parent = (case == "fence-late-start").then(|| goat2_contracts::ParentRef {
+            thread_id: caller_id.clone(),
+            by_item_id: "item".into(),
+        });
+        let mut target_created = created(None);
+        target_created.parent = parent.clone();
+        store.create(&target, target_created).unwrap();
         let card = store.card(&target).unwrap();
-        store
-            .create(
-                &source,
-                created(Some(ForkedFrom {
-                    thread_id: target.clone(),
-                    epoch: Some(card.epoch),
-                    seq: card.applied_seq,
-                    run_id: None,
-                })),
-            )
-            .unwrap();
+        let mut source_created = created(Some(ForkedFrom {
+            thread_id: target.clone(),
+            epoch: Some(card.epoch),
+            seq: card.applied_seq,
+            run_id: None,
+        }));
+        source_created.parent = parent;
+        store.create(&source, source_created).unwrap();
         store
             .append(
                 &source,
@@ -3346,10 +3855,14 @@ mod dedupe_tests {
                 ],
             )
             .unwrap();
+        let fake = FakeEngine::new(FakeScript {
+            auto_finish: false,
+            ..FakeScript::default()
+        });
         let host = Host::open(
             HostOptions::new(dir.path().to_path_buf(), 1, "token".into(), "/tmp".into()),
             store.clone(),
-            Arc::new(FakeEngine::new(FakeScript::default())),
+            Arc::new(fake.clone()),
             StallRecorder::open(dir.path()).unwrap(),
         )
         .unwrap();
@@ -3365,6 +3878,264 @@ mod dedupe_tests {
             }
             serde_json::from_value(value).unwrap()
         };
+        if case == "fence-late-start" {
+            fake.hold_turn_started(&caller_id, true);
+            fake.hold_interrupts(true);
+            let start = serde_json::from_value(serde_json::json!({
+                "type":"send_input", "reqId":"r", "clientRequestId":"late-start-input",
+                "threadId":caller_id, "text":"work", "mode":"followup"
+            }))
+            .unwrap();
+            host.command(start).await.unwrap();
+            let grant = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let token = fake.calls().into_iter().find_map(|call| match call {
+                        FakeCall::Start {
+                            thread_id,
+                            mcp_token,
+                            ..
+                        } if thread_id == caller_id => Some(mcp_token),
+                        _ => None,
+                    });
+                    if fake.active_turn(&caller_id).is_some()
+                        && matches!(
+                            host.start_gate_probe(&caller_id),
+                            Some((crate::core::GateState::Waiting, _))
+                        )
+                        && let Some(grant) = token.as_deref().and_then(|token| host.grant(token))
+                    {
+                        break grant;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("turn and waiting gate");
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            assert!(host.send(
+                &caller_id,
+                Msg::Stop {
+                    hold: true,
+                    reply: Some(tx)
+                }
+            ));
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+                .await
+                .expect("Stop reply")
+                .unwrap()
+                .unwrap();
+            assert!(host.runtime_of(&caller_id).unwrap().stopping);
+            fake.hold_turn_started(&caller_id, false);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !matches!(
+                    host.start_gate_probe(&caller_id),
+                    Some((crate::core::GateState::Bound, _))
+                ) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("late TurnStarted bound");
+            assert!(host.runtime_of(&caller_id).unwrap().stopping);
+            let caller = host.caller(&grant).await.unwrap();
+            let args = crate::api::ThreadMergeBackArgs {
+                source_thread_id: Some(source.clone()),
+                target_thread_id: target.clone(),
+                source_point: crate::api::MergeBackSourcePoint::Run {
+                    run_id: "finished".into(),
+                },
+                client_request_id: key.clone(),
+            };
+            host.authorize_thread_merge_back(&caller, &args)
+                .await
+                .unwrap();
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                host.thread_merge_back(&caller, args),
+            )
+            .await
+            .expect("merge reply")
+            {
+                SurfaceResult::Error { error } => assert_eq!(error.reason, "no_active_run"),
+                other => panic!("stopping caller must be refused: {other:?}"),
+            }
+            assert_eq!(store.read_after(&target, 0).unwrap().iter().filter(|line| matches!(
+                &line.event, LogEvent::InputAccepted(input) if input.kind == Some(InputKind::MergeBack)
+            )).count(), 0);
+            let count: i64 = host
+                .keys()
+                .durable()
+                .unwrap()
+                .with_db(|db| {
+                    db.query_row("SELECT count(*) FROM merge_back_receipts", [], |row| {
+                        row.get(0)
+                    })
+                })
+                .unwrap();
+            assert_eq!(count, 0, "no admitting or rejected receipt remains");
+            assert_eq!(fake.release_interrupts(&caller_id), 1);
+            host.shutdown().await;
+            return;
+        }
+        if case.starts_with("fence-") {
+            async fn active(host: &Host, id: &ThreadId) -> CallerRun {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        if let Some(rt) = host.runtime_of(id)
+                            && let Some(run_id) = rt.active_run
+                        {
+                            return CallerRun {
+                                thread_id: id.clone(),
+                                run_id,
+                                process_generation: rt.process_generation,
+                            };
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("caller run did not start")
+            }
+            let send = |key: &str| {
+                serde_json::from_value(serde_json::json!({
+                    "type":"send_input", "reqId":"r", "clientRequestId":key,
+                    "threadId":caller_id, "text":"work", "mode":"followup"
+                }))
+                .unwrap()
+            };
+            host.command(send("fence-start")).await.unwrap();
+            let caller = active(&host, &caller_id).await;
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            MERGE_TEST_ADMIT_PAUSE.lock().unwrap().insert(
+                key.clone(),
+                MergeTestPause {
+                    entered: entered_tx,
+                    release: release_rx,
+                },
+            );
+            let first_host = host.clone();
+            let first_caller = caller.clone();
+            let first_frame = frame(Some("finished"));
+            let first = tokio::spawn(async move {
+                handle_merge_back_for(&first_host, first_frame, Some(first_caller)).await
+            });
+            entered_rx.await.unwrap();
+            let mut concurrent = if case == "fence-concurrent" {
+                Some(Box::pin(handle_merge_back_for(
+                    &host,
+                    frame(Some("finished")),
+                    Some(caller.clone()),
+                )))
+            } else {
+                None
+            };
+            if let Some(second) = concurrent.as_mut() {
+                assert!(futures_util::poll!(second.as_mut()).is_pending());
+            }
+            if case == "fence-stopping" {
+                fake.hold_interrupts(true);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                assert!(host.send(
+                    &caller_id,
+                    Msg::Stop {
+                        hold: true,
+                        reply: Some(tx)
+                    }
+                ));
+                rx.await.unwrap().unwrap();
+                assert!(host.runtime_of(&caller_id).unwrap().stopping);
+            } else {
+                assert!(fake.finish_turn(&caller_id, "done"));
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while host.runtime_of(&caller_id).unwrap().active_run.is_some() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("caller run did not end");
+            }
+            if case == "fence-replaced" {
+                host.command(send("fence-replacement")).await.unwrap();
+                assert_ne!(active(&host, &caller_id).await.run_id, caller.run_id);
+            }
+            release_tx.send(()).unwrap();
+            assert_eq!(first.await.unwrap().unwrap_err().reason, "no_active_run");
+            if let Some(second) = concurrent {
+                assert_eq!(second.await.unwrap_err().reason, "no_active_run");
+            }
+            let count_receipts = || {
+                host.keys()
+                    .durable()
+                    .unwrap()
+                    .with_db(|db| {
+                        db.query_row(
+                            "SELECT count(*) FROM merge_back_receipts WHERE key = ?1",
+                            [crate::mcp::key_domains::merge_back::key(&key)],
+                            |row| row.get::<_, i64>(0),
+                        )
+                    })
+                    .unwrap()
+            };
+            assert_eq!(count_receipts(), 0);
+            assert_eq!(store.read_after(&target, 0).unwrap().iter().filter(|line| matches!(
+                &line.event, LogEvent::InputAccepted(input) if input.kind == Some(InputKind::MergeBack)
+            )).count(), 0);
+            if case == "fence-restart" {
+                host.shutdown().await;
+                let reopened = Host::open(
+                    HostOptions::new(dir.path().to_path_buf(), 1, "token".into(), "/tmp".into()),
+                    store.clone(),
+                    Arc::new(FakeEngine::new(FakeScript::default())),
+                    StallRecorder::open(dir.path()).unwrap(),
+                )
+                .unwrap();
+                reopened.start(&[]).await.unwrap();
+                let count: i64 = reopened
+                    .keys()
+                    .durable()
+                    .unwrap()
+                    .with_db(|db| {
+                        db.query_row(
+                            "SELECT count(*) FROM merge_back_receipts WHERE key = ?1",
+                            [crate::mcp::key_domains::merge_back::key(&key)],
+                            |row| row.get(0),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(count, 0);
+                reopened.shutdown().await;
+                return;
+            }
+            if case == "fence-stopping" {
+                assert_eq!(fake.release_interrupts(&caller_id), 1);
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while host.runtime_of(&caller_id).unwrap().active_run.is_some() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            if case != "fence-replaced" {
+                host.command(send("fence-retry-start")).await.unwrap();
+            }
+            let next = active(&host, &caller_id).await;
+            assert_ne!(next.run_id, caller.run_id);
+            let accepted =
+                handle_merge_back_for(&host, frame(Some("finished")), Some(next.clone()))
+                    .await
+                    .unwrap();
+            let replay = handle_merge_back_for(&host, frame(Some("finished")), Some(next))
+                .await
+                .unwrap();
+            assert_eq!(accepted.input_id, replay.input_id);
+            assert_eq!(store.read_after(&target, 0).unwrap().iter().filter(|line| matches!(
+                &line.event, LogEvent::InputAccepted(input) if input.kind == Some(InputKind::MergeBack)
+            )).count(), 1);
+            host.shutdown().await;
+            return;
+        }
         if case == "settlement" {
             MERGE_TEST_FAIL_SETTLEMENT
                 .lock()
@@ -3657,6 +4428,56 @@ mod dedupe_tests {
         assert!(dedupe_args(&frame(None)).is_object());
     }
 
+    #[test]
+    fn antigravity_config_api_key_is_kept_only_as_a_keyed_digest() {
+        let frame = |api_key: Option<&str>| Command::SetProviderInstance {
+            req_id: "r".into(),
+            client_request_id: "k".into(),
+            instance_id: "antigravity".into(),
+            driver: "antigravity".into(),
+            acp_agent_id: None,
+            enabled: true,
+            display_name: None,
+            config: goat2_contracts::ProviderConfigPatch(
+                [(
+                    crate::providers::settings::API_KEY.to_owned(),
+                    api_key.map(str::to_owned),
+                )]
+                .into(),
+            ),
+            environment: Vec::new(),
+        };
+        let kept = dedupe_args(&frame(Some("AIza-SECRET-1")));
+        assert!(kept.is_string(), "expected keyed digest, got {kept}");
+        assert!(!kept.to_string().contains("AIza-SECRET-1"));
+        assert_ne!(kept, dedupe_args(&frame(Some("AIza-SECRET-2"))));
+        // Clearing apiKey carries no secret value: kept as object.
+        assert!(dedupe_args(&frame(None)).is_object());
+    }
+
+    #[test]
+    fn upsert_mcp_server_secrets_are_kept_only_as_a_keyed_digest() {
+        let frame = |token: &str| Command::UpsertMcpServer {
+            req_id: "r".into(),
+            client_request_id: "k".into(),
+            name: "linear".into(),
+            server: goat2_contracts::McpServerInput::Http {
+                enabled: true,
+                url: "https://mcp.linear.app/sse".into(),
+                headers: std::collections::BTreeMap::from([(
+                    "Authorization".into(),
+                    goat2_contracts::McpSecretInput::Value {
+                        value: token.into(),
+                    },
+                )]),
+            },
+        };
+        let kept = dedupe_args(&frame("Bearer MCP-SECRET-CANARY-1"));
+        assert!(kept.is_string(), "expected keyed digest, got {kept}");
+        assert!(!kept.to_string().contains("MCP-SECRET-CANARY-1"));
+        assert_ne!(kept, dedupe_args(&frame("Bearer MCP-SECRET-CANARY-2")));
+    }
+
     /// P3-T: the dedupe reruns only a refusal marked passing. The refusals given after work was
     /// done (the terminal UI failing to open once the engine session stopped, a registry answer
     /// that does not fit the wire, which can follow an install) are unmarked and replayed
@@ -3754,6 +4575,7 @@ mod dedupe_tests {
                 text: "hello".into(),
                 attachments: Vec::new(),
                 first_input: true,
+                project_id: None,
             }),
             reply: Ok(CommandValue {
                 thread_id: Some(thread_id.clone()),

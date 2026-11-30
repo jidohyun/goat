@@ -14,6 +14,7 @@
 // and project settings shown disabled until their host commands land); launch summary dots in GOAT 2 colours
 // (sidebar.css). Rename (double click or the menu) sends rename_thread.
 import { goat2PerfHook } from "../../../../host/perfHook.ts";
+import { cardSnoozed } from "../../../../host/cardSnooze.ts";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { DndContext } from "@dnd-kit/core";
 import { SortableContext } from "@dnd-kit/sortable";
@@ -63,7 +64,7 @@ import { environmentProjectsOf, rowProjectOf, scopedProjectKeysOf, sidebarProjec
 import { createSidebarListMotion } from "../../../components/Sidebar.motion.ts";
 import { ChevronDownIcon } from "../../../components/solar/index.tsx";
 import { GOAT2_ENVIRONMENT_ID } from "../environment.ts";
-import { cardShell, projectFolderOf, rowPreviewOf, type Goat2SidebarCard } from "./cardShell.ts";
+import { cardShell, projectFolderOf, type Goat2SidebarCard } from "./cardShell.ts";
 import { foldLaunchedThreadsByFamily } from "./launchFoldFamilies.ts";
 import { InThreadSidebar } from "./inThreadSidebar.ts";
 import { showContextMenuFallback } from "../../../contextMenuFallback.ts";
@@ -377,7 +378,9 @@ const ThreadSidebarListShown = memo(function ThreadSidebarListShown(props: Shown
   const threads: EnvironmentThreadShell[] = [];
   for (const thread of fold.roots) {
     const key = keyOf(thread);
-    const isSnoozed = thread.snoozedUntil != null && Date.parse(thread.snoozedUntil) > nowMs;
+    // The one snooze rule (host/cardSnooze.ts): a thread a newer question or a failure woke is back in its section.
+    const rowCard = cardByKey.get(key);
+    const isSnoozed = rowCard !== undefined && cardSnoozed(rowCard, nowMs);
     const lifted = liftedPriorityRank(ownRank(thread), fold.liftByKey.get(key));
     if (lifted !== null && !releasingKeys.current.has(key)) releasedKeys.current.delete(key);
     const rank = isSnoozed
@@ -503,7 +506,7 @@ const ThreadSidebarListShown = memo(function ThreadSidebarListShown(props: Shown
     const card = cardByKey.get(key)!;
     const children = fold.childrenByParentKey.get(key);
     const expanded = groups.isExpanded(key);
-    const isSnoozed = thread.snoozedUntil != null && Date.parse(thread.snoozedUntil) > nowMs;
+    const isSnoozed = cardSnoozed(card, nowMs);
     const variantAction = isSnoozed
       ? "unsnooze"
       : section === "settled" || thread.settledOverride === "settled"
@@ -523,7 +526,6 @@ const ThreadSidebarListShown = memo(function ThreadSidebarListShown(props: Shown
         reorderable={false}
         dropPending={false}
         openSubagent={null}
-        preview={rowPreviewOf(card)}
         childAttention={liftedChildAttention(fold.liftByKey.get(key))}
         launchGroup={
           children === undefined ? undefined : (

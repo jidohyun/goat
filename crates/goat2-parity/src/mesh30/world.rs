@@ -188,6 +188,7 @@ impl World {
                     options: None,
                 };
                 cards.push(ThreadCard {
+                    handoff_pending: None,
                     id: thread_id(m, n),
                     kind: ThreadKind::User,
                     title: title.clone(),
@@ -204,6 +205,7 @@ impl World {
                     engine_ref: None,
                     status,
                     active_run_id: None,
+                    active_run_started_at: None,
                     needs_you: needs_you.then(|| NeedsYou {
                         kind: RequestKind::Question,
                         summary: format!("Machine {:02} asks a question", m + 1),

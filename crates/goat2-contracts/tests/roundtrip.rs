@@ -25,6 +25,8 @@ fn decode(root: &str, value: Value) -> Result<Value, String> {
         "fleet_machine" => roundtrip::<FleetMachine>(value),
         "fleet_snapshot" => roundtrip::<FleetSnapshot>(value),
         "fleet_alert" => roundtrip::<FleetAlert>(value),
+        "phone_row" => roundtrip::<PhoneRow>(value),
+        "phone_invite" => roundtrip::<PhoneInvite>(value),
         "fleet_summary" => roundtrip::<FleetSummary>(value),
         "mesh_hello" => roundtrip::<MeshHello>(value),
         "host_json_file" => roundtrip::<HostJsonFile>(value),
@@ -114,6 +116,9 @@ fn decode(root: &str, value: Value) -> Result<Value, String> {
         }
         "request_secret_input" => roundtrip::<RequestSecretInput>(value),
         "request_secret_result" => roundtrip::<RequestSecretResult>(value),
+        "global_skills_inventory" => roundtrip::<GlobalSkillsInventory>(value),
+        "mcp_server_config" => roundtrip::<McpServerConfig>(value),
+        "mcp_server_input" => roundtrip::<McpServerInput>(value),
         _ => panic!("unknown root {root}"),
     }
 }
@@ -138,6 +143,8 @@ fn schema(root: &str) -> Value {
         "fleet_machine" => s!(FleetMachine),
         "fleet_snapshot" => s!(FleetSnapshot),
         "fleet_alert" => s!(FleetAlert),
+        "phone_row" => s!(PhoneRow),
+        "phone_invite" => s!(PhoneInvite),
         "fleet_summary" => s!(FleetSummary),
         "mesh_hello" => s!(MeshHello),
         "host_json_file" => s!(HostJsonFile),
@@ -221,6 +228,9 @@ fn schema(root: &str) -> Value {
         "orchestrator_mcp_thread_search_result" => s!(OrchestratorMcpThreadSearchResult),
         "request_secret_input" => s!(RequestSecretInput),
         "request_secret_result" => s!(RequestSecretResult),
+        "global_skills_inventory" => s!(GlobalSkillsInventory),
+        "mcp_server_config" => s!(McpServerConfig),
+        "mcp_server_input" => s!(McpServerInput),
         _ => panic!("unknown root {root}"),
     }
 }

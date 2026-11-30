@@ -57,7 +57,7 @@ use actor::Msg;
 use sched::Scheduler;
 
 /// Tunables; [HostOptions::new] uses the Part 1 values, tests shrink the timers.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HostOptions {
     pub data_dir: PathBuf,
     pub host_generation: u64,
@@ -91,6 +91,10 @@ pub struct HostOptions {
     /// How long `stop_agents` waits for its stopped runs to end before it answers stopping
     /// (C5-12: 10 s per command, all targets at once).
     pub stop_agents_wait: Duration,
+    /// G16: a started thread may move to another provider instance through a context handoff
+    /// (`change_thread` with another instance's model). Off until the handoff is delivered (H2),
+    /// which turns it on together with `providers.providerHandoff`.
+    pub provider_handoff: bool,
     /// Settle a thread after this long without activity (v1 `sidebarAutoSettleAfterDays`,
     /// default 7 days, settingsAppearance.ts:37); `None` turns automatic settlement off.
     pub auto_settle_after: Option<Duration>,
@@ -111,6 +115,51 @@ pub struct HostOptions {
     pub restart_stale_deadline: Duration,
     /// Receipt guard timers for a person's messages to a bot (v1 20 s / 55 s).
     pub bot_guards: crate::bot::guards::GuardOptions,
+    /// Password-manager reference reader used to resolve external MCP server `SecretReference`
+    /// entries at session start; `None` skips reference-backed external MCP servers cleanly.
+    pub secret_reader: Option<Arc<dyn crate::secrets::ReferenceReader>>,
+    /// Optional platform computer-use engine for screen cells.
+    pub app_engine: Option<Arc<dyn crate::screen::app_port::AppEngine>>,
+}
+
+impl std::fmt::Debug for HostOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let reader = if self.secret_reader.is_some() {
+            "<set>"
+        } else {
+            "<none>"
+        };
+        f.debug_struct("HostOptions")
+            .field("data_dir", &self.data_dir)
+            .field("host_generation", &self.host_generation)
+            .field("ui_token", &"<redacted>")
+            .field("default_cwd", &self.default_cwd)
+            .field("max_runs", &self.max_runs)
+            .field("max_starts", &self.max_starts)
+            .field("max_children", &self.max_children)
+            .field("idle_stop", &self.idle_stop)
+            .field("title_deadline", &self.title_deadline)
+            .field("collect_window", &self.collect_window)
+            .field("child_coalesce", &self.child_coalesce)
+            .field("memory_limit_bytes", &self.memory_limit_bytes)
+            .field("memory_sample", &self.memory_sample)
+            .field("max_wait", &self.max_wait)
+            .field("subagent_item_grace", &self.subagent_item_grace)
+            .field("refresh_answer_within", &self.refresh_answer_within)
+            .field("refresh_busy_within", &self.refresh_busy_within)
+            .field("stop_agents_wait", &self.stop_agents_wait)
+            .field("provider_handoff", &self.provider_handoff)
+            .field("auto_settle_after", &self.auto_settle_after)
+            .field("auto_settle_sweep", &self.auto_settle_sweep)
+            .field("turn_started_hold", &self.turn_started_hold)
+            .field("pressure_sampler", &self.pressure_sampler)
+            .field("pressure_settings", &self.pressure_settings)
+            .field("pressure_interval", &self.pressure_interval)
+            .field("restart_stale_deadline", &self.restart_stale_deadline)
+            .field("bot_guards", &self.bot_guards)
+            .field("secret_reader", &reader)
+            .finish()
+    }
 }
 
 impl HostOptions {
@@ -139,6 +188,7 @@ impl HostOptions {
             refresh_answer_within: crate::providers::REFRESH_ANSWER_WITHIN,
             refresh_busy_within: crate::providers::PROBE_DEADLINE,
             stop_agents_wait: Duration::from_secs(10),
+            provider_handoff: false,
             auto_settle_after: Some(Duration::from_millis(
                 (crate::thread_actions::rules::DEFAULT_AUTO_SETTLE_AFTER_DAYS
                     * crate::thread_actions::rules::DAY_MS) as u64,
@@ -150,6 +200,8 @@ impl HostOptions {
             pressure_interval: crate::pressure::SAMPLE_INTERVAL,
             restart_stale_deadline: Duration::from_secs(5),
             bot_guards: crate::bot::guards::GuardOptions::default(),
+            secret_reader: None,
+            app_engine: None,
         }
     }
 }
@@ -163,6 +215,11 @@ pub struct Runtime {
     pub process_generation: u64,
     pub session_alive: bool,
     pub active_run: Option<RunId>,
+    /// Native turn when the engine has acknowledged it; MCP can also run during start.
+    pub screen_turn_id: Option<String>,
+    /// A stop or interrupt has reached the run. Cleared when the run ends or a new run is
+    /// published; never cleared for the same run while it is stopping.
+    pub stopping: bool,
     /// Engine-native subagents of this session still working (they outlive their turn and keep
     /// the engine; stopping the host ends them too).
     pub live_subagents: usize,
@@ -273,13 +330,27 @@ struct LiveThread {
     tx: broadcast::Sender<ThreadLive>,
     streaming: Vec<StreamingText>,
     running_items: HashMap<ItemId, Arc<goat2_contracts::TurnItem>>,
+    /// Items of the current run whose stream ended ([Host::stream_done]): a late delta for one
+    /// (a driver's trailing delta after the item completed) is dropped, never starting a new
+    /// stream after the item.completed. Cleared with the streams at the run's end
+    /// ([Host::stream_clear]); deltas of an ended run are dropped by the actor (turn check).
+    ended: std::collections::HashSet<ItemId>,
 }
 
 /// Text of an unfinished item, with where its item began: the log head and the time of its first
 /// delta (a side chat places it among the parent's messages, side_chat.rs).
+///
+/// A stream is live while it is in its thread's [LiveThread::streaming]. It leaves that list
+/// BEFORE the line that ends it is appended (stream_done before the item's item.completed,
+/// stream_clear before the run's cut items and run.finished, actor.rs), so a subscriber that
+/// finds it live ([Host::live_streams]) and sends its text sends it before that line. Command and
+/// file-change output streams are never persisted (no item.completed is written for them); they
+/// only leave the live list at the run's end.
 #[derive(Clone)]
 struct StreamingText {
     item_id: ItemId,
+    /// Host-unique ([STREAM_IDS]): what a subscriber asks [Host::live_streams] about.
+    stream: u64,
     kind: ContentStreamKind,
     /// The stream from `base` on: all of it, except a `command_output` item keeps its last
     /// [goat2_contracts::limits::COMMAND_OUTPUT_TAIL_UTF16] units (v1 CommandOutputHub.ts).
@@ -297,6 +368,9 @@ struct StreamingText {
 
 /// Orders streaming writes host-wide ([StreamingText::written]).
 static STREAM_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stream ids, host-wide and never reused while the host runs ([StreamingText::stream]).
+static STREAM_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl StreamingText {
     /// Append `text` and keep a `command_output` item to its tail; returns the offset it went at.
@@ -383,6 +457,8 @@ pub(crate) struct Inner {
     pub overflow_trigger: OnceLock<Arc<crate::ws::OverflowTrigger>>,
     /// The current Pen service run's member links (R-D S16): set while a run is in a mesh.
     pub pen_links: Arc<std::sync::Mutex<Option<Arc<crate::pen_links::PenLinks>>>>,
+    /// This machine's paired phones (R-D phones slice 3b): set by the server from the data folder.
+    pub phones: OnceLock<Arc<crate::phones::Phones>>,
     /// Identity alerts (refused mesh hellos), host memory only (R-D S16).
     pub identity_alerts: Arc<crate::pen_links::IdentityAlerts>,
     pub stall: StallRecorder,
@@ -403,6 +479,7 @@ pub(crate) struct Inner {
     /// or setup process outlives the host. An aborted preparation is settled at the next start.
     pub preparations: Mutex<HashMap<ThreadId, tokio::task::JoinHandle<()>>>,
     pub tokens: Mutex<HashMap<String, McpGrant>>,
+    pub screen: crate::screen::supervisor::Supervisor,
     pub approval_values: Arc<crate::secrets::approval_values::ApprovalValues>,
     pub waiters: Mutex<HashMap<ThreadId, Vec<Waiter>>>,
     /// Children started with `mode: wait` by a run, kept until the run ends: Stop or interrupt
@@ -461,6 +538,12 @@ pub(crate) struct Inner {
     pub projects: Result<Arc<crate::projects::Projects>, String>,
     /// <dataDir>/settings.json (subscribe_settings / update_settings).
     pub settings: crate::settings::SettingsStore,
+    /// Host-managed global skills directory (`<dataDir>/skills`, W4-3).
+    pub skills: crate::skills::GlobalSkills,
+    /// External MCP server secret store (`<dataDir>/secrets`, W4-3), or why opening it failed.
+    pub mcp_servers: Result<Arc<crate::mcp_servers::McpServerStore>, String>,
+    /// Optional password-manager reference reader for external MCP server `SecretReference` slots.
+    pub secret_reader: Option<Arc<dyn crate::secrets::ReferenceReader>>,
     /// ACP registry agents: catalog, URL sign-ins waiting for consent, per-agent factories.
     pub acp_registry: OnceLock<crate::engine::acp::RegistrySource>,
     /// The thread search index (`search.sqlite`, lane P5-S); set once at start.
@@ -554,6 +637,30 @@ impl crate::engine::acp::SignInEnvironment for SignInValues {
     }
 }
 
+struct RegistryUsage(std::sync::Weak<Inner>);
+
+impl crate::engine::acp::RegistryUsageSink for RegistryUsage {
+    fn usage_epoch(&self, instance_id: &str) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(0, |inner| inner.providers.usage_epoch(instance_id))
+    }
+    fn record(&self, epoch: u64, usage: goat2_contracts::ProviderUsageSnapshot) {
+        if let Some(inner) = self.0.upgrade() {
+            let host = Host { inner };
+            host.inner.providers.record_probe_usage(&host, epoch, usage);
+        }
+    }
+    fn clear(&self, instance_id: &str, epoch: u64) {
+        if let Some(inner) = self.0.upgrade() {
+            let host = Host { inner };
+            host.inner
+                .providers
+                .clear_probe_usage(&host, instance_id, epoch);
+        }
+    }
+}
+
 impl Host {
     /// Build the host with one engine factory, registered as the `codex` driver (tests, and the
     /// host until more drivers are built in). See [Host::open_with_factories].
@@ -592,6 +699,18 @@ impl Host {
             e.to_string()
         });
         let settings = crate::settings::SettingsStore::open(&opts.data_dir);
+        let skills = crate::skills::GlobalSkills::for_data_dir(&opts.data_dir);
+        let secret_reader = opts.secret_reader.clone();
+        let app_engine = opts.app_engine.clone();
+        let mcp_servers = crate::mcp_servers::McpServerStore::open(&opts.data_dir)
+            .map(Arc::new)
+            .map_err(|e| {
+                tracing::warn!(
+                    kind = e.kind(),
+                    "secrets store for external MCP servers is not available"
+                );
+                e.to_string()
+            });
         let terminals = Arc::new(crate::terminal::TerminalService::new(
             crate::terminal::TerminalConfig::from_env(opts.data_dir.clone()),
         ));
@@ -623,6 +742,7 @@ impl Host {
                 pen_service: OnceLock::new(),
                 overflow_trigger: OnceLock::new(),
                 pen_links: Arc::default(),
+                phones: OnceLock::new(),
                 identity_alerts: Arc::default(),
                 machine: OnceLock::new(),
                 opts,
@@ -638,6 +758,27 @@ impl Host {
                 preparations: Mutex::new(HashMap::new()),
                 runtime: Mutex::new(HashMap::new()),
                 tokens: Mutex::new(HashMap::new()),
+                screen: crate::screen::supervisor::Supervisor::with_app_engine(
+                    {
+                        let mut path =
+                            crate::screen::child::helper_path().expect("host executable path");
+                        // Integration-test executables live in target/debug/deps; packaged hosts
+                        // and their helper are siblings.
+                        if path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .is_some_and(|n| n == "deps")
+                        {
+                            path = path
+                                .parent()
+                                .and_then(|p| p.parent())
+                                .unwrap()
+                                .join(path.file_name().unwrap());
+                        }
+                        path
+                    },
+                    app_engine,
+                ),
                 approval_values: Arc::new(
                     crate::secrets::approval_values::ApprovalValues::default(),
                 ),
@@ -669,6 +810,9 @@ impl Host {
                 providers,
                 projects,
                 settings,
+                skills,
+                mcp_servers,
+                secret_reader,
                 acp_registry: OnceLock::new(),
                 search: OnceLock::new(),
                 engine_groups_hook: Mutex::new(EngineGroupsNotifier { hook: None, seq: 0 }),
@@ -725,6 +869,7 @@ impl Host {
         // An env_var sign-in keeps its values as the instance's environment variables; a
         // sign-out removes them.
         registry.set_environment_store(Arc::new(SignInValues(Arc::downgrade(&self.inner))));
+        registry.set_usage_sink(Arc::new(RegistryUsage(Arc::downgrade(&self.inner))));
         let host = Arc::downgrade(&self.inner);
         // A probe that waited for consent ended: show its result.
         let finished = registry.probe_changes();
@@ -785,6 +930,23 @@ impl Host {
     #[doc(hidden)]
     pub fn inbox_recomputes(&self) -> u64 {
         self.inner.inbox_feed.recomputes()
+    }
+
+    /// Tests: the inbox feed has taken in every card the store has announced, every poke and
+    /// route change, and has no recompute owed, waiting or running (a milestone in place of a
+    /// wall-clock wait).
+    #[doc(hidden)]
+    pub fn inbox_feed_settled(&self) -> bool {
+        // The store's newest cardSeq, deletions included.
+        let newest = self.inner.store.cards_after(None).cursor.card_seq;
+        let route_gen = *self.inner.bot.inbox_gen.borrow();
+        self.inner.inbox_feed.settled(newest, route_gen)
+    }
+
+    /// Tests: the inbox feed's probes and hold ([inbox_feed::InboxFeed]).
+    #[doc(hidden)]
+    pub fn inbox_feed(&self) -> &inbox_feed::InboxFeed {
+        &self.inner.inbox_feed
     }
 
     /// Settle runs, wake parents, load bots (creating GOAT on first start), resume queues, start
@@ -1447,6 +1609,7 @@ impl Host {
         }
         crate::bot::attention::noted(self, id, &appended.lines);
         crate::bot::alerts::noted(self, id, &appended.lines);
+        crate::bot::guards::observed(self, id, &appended.lines);
         // The card reaches `cards_tx` through the store's own card channel ([card_forward]), in
         // cardSeq order across threads; a send from here could overtake another thread's card.
         if let Some(live) = self.inner.live.lock().expect("live").get_mut(id) {
@@ -1511,7 +1674,11 @@ impl Host {
         });
         let mut live = self.inner.live.lock().expect("live");
         let entry = live.entry(id.clone()).or_insert_with(new_live);
-        let (offset, stream_kind, new_tail) =
+        if entry.ended.contains(item_id) {
+            tracing::debug!(thread = %id, item = %item_id, "delta after the item's stream ended: dropped");
+            return;
+        }
+        let (stream_id, offset, stream_kind, new_tail) =
             match entry.streaming.iter_mut().find(|s| &s.item_id == item_id) {
                 Some(stream) => {
                     if stream.kind != kind {
@@ -1525,6 +1692,7 @@ impl Host {
                     let had_tail = stream.holds_command_tail();
                     let offset = stream.push(text);
                     (
+                        stream.stream,
                         offset,
                         stream.kind,
                         !had_tail && stream.holds_command_tail(),
@@ -1532,8 +1700,10 @@ impl Host {
                 }
                 None => {
                     let (after_seq, at) = start.unwrap_or_default();
+                    let stream_id = STREAM_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let mut stream = StreamingText {
                         item_id: item_id.clone(),
+                        stream: stream_id,
                         kind,
                         text: String::new(),
                         units: 0,
@@ -1545,7 +1715,7 @@ impl Host {
                     let offset = stream.push(text);
                     let new_tail = stream.holds_command_tail();
                     entry.streaming.push(stream);
-                    (offset, kind, new_tail)
+                    (stream_id, offset, kind, new_tail)
                 }
             };
         if new_tail {
@@ -1554,6 +1724,7 @@ impl Host {
         let entry = live.get_mut(id).expect("inserted above");
         let _ = entry.tx.send(ThreadLive::Text {
             item_id: item_id.clone(),
+            stream: stream_id,
             offset,
             stream_kind,
             text: text.to_owned(),
@@ -1583,14 +1754,18 @@ impl Host {
             .is_some_and(|l| !l.streaming.is_empty())
     }
 
+    /// The item's stream ended: it leaves the live set (call it BEFORE appending the item's
+    /// item.completed, see [StreamingText]) and later deltas of the item in this run are dropped.
     pub(crate) fn stream_done(&self, id: &ThreadId, item_id: &ItemId) {
         let mut live = self.inner.live.lock().expect("live");
-        if let Some(entry) = live.get_mut(id) {
-            entry.streaming.retain(|s| &s.item_id != item_id);
-            let _ = entry.tx.send(ThreadLive::TextDone {
-                item_id: item_id.clone(),
-            });
-        }
+        // Recorded even when the thread has no live entry yet (no subscriber, no delta so far):
+        // a trailing delta must not start the item's stream after its item.completed.
+        let entry = live.entry(id.clone()).or_insert_with(new_live);
+        entry.streaming.retain(|s| &s.item_id != item_id);
+        entry.ended.insert(item_id.clone());
+        let _ = entry.tx.send(ThreadLive::TextDone {
+            item_id: item_id.clone(),
+        });
     }
 
     pub(crate) fn running_items_clear(&self, id: &ThreadId) {
@@ -1599,14 +1774,30 @@ impl Host {
         }
     }
 
+    /// Every stream of the thread ended (the run's end: call it BEFORE appending the cut items
+    /// and run.finished, see [StreamingText]).
     pub(crate) fn stream_clear(&self, id: &ThreadId) {
         let mut live = self.inner.live.lock().expect("live");
         if let Some(entry) = live.get_mut(id) {
             entry.running_items.clear();
+            entry.ended.clear();
             for StreamingText { item_id, .. } in std::mem::take(&mut entry.streaming) {
                 let _ = entry.tx.send(ThreadLive::TextDone { item_id });
             }
         }
+    }
+
+    /// [crate::api::WsHost::live_streams]: a lookup under the live lock, nothing cloned.
+    pub(crate) fn live_streams(&self, id: &ThreadId, streams: &[u64]) -> HashSet<u64> {
+        let live = self.inner.live.lock().expect("live");
+        let Some(entry) = live.get(id) else {
+            return HashSet::new();
+        };
+        streams
+            .iter()
+            .copied()
+            .filter(|wanted| entry.streaming.iter().any(|s| s.stream == *wanted))
+            .collect()
     }
 
     /// The items still streaming, with their text so far: what a run that ends now cut off
@@ -1632,6 +1823,7 @@ impl Host {
                 StreamingItem {
                     stream_kind: s.kind,
                     item_id: s.item_id.clone(),
+                    stream: s.stream,
                     base,
                     text: text.to_owned(),
                 }
@@ -1647,6 +1839,15 @@ impl Host {
 
     pub(crate) fn runtime_of(&self, id: &ThreadId) -> Option<Runtime> {
         self.inner.runtime.lock().expect("runtime").get(id).cloned()
+    }
+
+    /// The start gate of a thread's starting run (engines that report TurnStarted): its state
+    /// and how many GOAT calls wait on it now (each waiting call holds one receiver); None when
+    /// no gate is open. Read-only; tests observe held calls with it instead of sleeping.
+    #[doc(hidden)]
+    pub fn start_gate_probe(&self, id: &ThreadId) -> Option<(GateState, usize)> {
+        let gate = self.runtime_of(id)?.start_gate?;
+        Some((gate.current(), gate.state.receiver_count()))
     }
 
     /// The stored card (which never holds wire-only fields) with the thread's in-memory fence
@@ -1684,6 +1885,8 @@ impl Host {
             rt.session_alive = true;
             rt.process_generation = process_generation;
             rt.active_run = None;
+            rt.screen_turn_id = None;
+            rt.stopping = false;
             rt.run_slot = None;
             rt.report = None;
             rt.notified.clear();
@@ -1700,7 +1903,13 @@ impl Host {
     /// The engine said the turn GOAT started for run_id runs: it becomes the active run. Only
     /// for the waiting gate of this run and process generation; a duplicate or a stray id
     /// changes nothing.
-    pub(crate) fn bind_start_gate(&self, id: &ThreadId, process_generation: u64, run_id: &RunId) {
+    pub(crate) fn bind_start_gate(
+        &self,
+        id: &ThreadId,
+        process_generation: u64,
+        run_id: &RunId,
+        turn_id: &str,
+    ) {
         self.runtime_update(id, |rt| {
             let Some(gate) = rt.start_gate.clone() else {
                 return;
@@ -1718,6 +1927,7 @@ impl Host {
                 rt.last_answer.clear();
             }
             rt.active_run = Some(run_id.clone());
+            rt.screen_turn_id = Some(turn_id.to_owned());
             rt.run_slot = Some(gate.slot.clone());
             gate.state.send_replace(GateState::Bound);
         });
@@ -2373,6 +2583,7 @@ fn new_live() -> LiveThread {
         tx: broadcast::channel(1024).0,
         streaming: Vec::new(),
         running_items: HashMap::new(),
+        ended: std::collections::HashSet::new(),
     }
 }
 
@@ -2404,6 +2615,39 @@ impl Host {
 }
 
 #[cfg(test)]
+mod start_gate_tests {
+    use super::*;
+    use crate::store::LaneAStore;
+
+    #[tokio::test]
+    async fn late_start_gate_binding_preserves_stopping_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = LaneAStore::open(dir.path()).unwrap();
+        let host = Host::open(
+            HostOptions::new(dir.path().to_path_buf(), 1, "token".into(), "/tmp".into()),
+            Arc::new(store),
+            Arc::new(crate::engine::fake::FakeEngine::new(Default::default())),
+            StallRecorder::open(dir.path()).unwrap(),
+        )
+        .unwrap();
+        let id = ThreadId::new("late-gate-caller");
+        let run = RunId::new("late-gate-run");
+        let permit = host
+            .inner
+            .sched
+            .acquire(sched::Priority::Human)
+            .await
+            .unwrap();
+        host.open_start_gate(&id, &run, 1, permit.slot());
+        host.runtime_update(&id, |rt| rt.stopping = true);
+        host.bind_start_gate(&id, 1, &run, "late-gate-turn");
+        let runtime = host.runtime_of(&id).unwrap();
+        assert_eq!(runtime.active_run.as_ref(), Some(&run));
+        assert!(runtime.stopping, "late TurnStarted cleared Stop");
+    }
+}
+
+#[cfg(test)]
 mod command_tail_tests {
     use super::*;
     use goat2_contracts::limits::{COMMAND_OUTPUT_LIVE_MAX, COMMAND_OUTPUT_TAIL_UTF16};
@@ -2411,6 +2655,7 @@ mod command_tail_tests {
     fn stream(item: &str, kind: ContentStreamKind) -> StreamingText {
         StreamingText {
             item_id: ItemId::from(item),
+            stream: 0,
             kind,
             text: String::new(),
             units: 0,
@@ -2487,6 +2732,9 @@ mod command_tail_tests {
 
 #[cfg(test)]
 mod card_order_tests;
+
+#[cfg(test)]
+mod phone_invite_tests;
 
 #[cfg(test)]
 mod shutdown_tests {

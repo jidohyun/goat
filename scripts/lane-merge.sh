@@ -46,16 +46,38 @@ back() { git checkout -q "$ORIG_REF" 2>/dev/null || true; }
 markers() { git grep -n -E '^(<<<<<<<|\|\|\|\|\|\|\||=======|>>>>>>>)( |$)' -- . ':!design' && return 1; return 0; }
 # pen/ (Pen 2, Go, own go.mod): gofmt + vet + test, only when the candidate changes pen/ (R-D, ~40 s).
 pen_gate() {
-  git diff --name-only "${BASE:-HEAD~1}" HEAD | grep -q '^pen/' || return 0
+  grep -q '^pen/' <<<"$(git diff --name-only "${BASE:-HEAD~1}" HEAD)" || return 0
   command -v go >/dev/null || { echo "pen/ changed but go is not installed on this machine"; return 1; }
-  ( cd pen && [ -z "$(gofmt -l .)" ] && go vet ./... && go test ./... )
+  ( cd pen && [ -z "$(gofmt -l .)" ] && go vet ./... && go test ./... ) || return 1
+  # The phone's Pen client (owner 2026-11-30, PRD part9/stack §5) must build for both phones: gomobile binds pen/mobile;
+  # until gomobile is on every gate machine, a cross-build of the package stands in for it.
+  ( cd pen && GOOS=android GOARCH=arm64 go build ./mobile && GOOS=ios GOARCH=arm64 go build ./mobile ) ||
+    { echo "pen/mobile does not build for android/arm64 or ios/arm64"; return 1; }
+}
+# apps/mobile (Part 9, Expo/RN, v1 toolchain package-local) and packages/v1/* (the v1 closure only mobile imports):
+# pnpm -r typecheck below already covers them; this adds the mobile unit tests (vite-plus, ~1 min) when the
+# candidate changes them or the shared pnpm manifests (M-0, 2026-11-30). Native iOS/Android builds stay in
+# the mobile lanes and EAS, not here.
+# apps/mobile/modules/goat-pen/go (M-A, the phone's Pen + WebSocket bridge, its own go.mod over pen/mobile):
+# gofmt + vet + test when it changes. Capped like the other mobile runs (owner 2026-11-30, macbookpro2 load).
+goat_pen_gate() {
+  grep -q '^apps/mobile/modules/goat-pen/go/' <<<"$(git diff --name-only "${BASE:-HEAD~1}" HEAD)" || return 0
+  command -v go >/dev/null || { echo "apps/mobile/modules/goat-pen/go changed but go is not installed on this machine"; return 1; }
+  ( cd apps/mobile/modules/goat-pen/go && [ -z "$(gofmt -l .)" ] && go vet ./... && go test -p 4 -parallel 4 ./... )
+}
+mobile_gate() {
+  # Inputs the mobile tests read besides the two trees (pen-cc-01 r1 finding 5): node-runtime.ts (vitest globalSetup) and
+  # the other scripts/lib helpers, root package.json (engines.node), the tsconfig bases, license and brand inputs.
+  grep -Eq '^(apps/mobile/|packages/v1/|pnpm-lock\.yaml|pnpm-workspace\.yaml|patches/|scripts/lib/|package\.json$|tsconfig\.base\.json$|packages/tsconfig\.base\.json$|third-party-licenses|assets/(dev|nightly|prod)/)' <<<"$(git diff --name-only "${BASE:-HEAD~1}" HEAD)" || return 0
+  [ -d apps/mobile ] || return 0
+  pnpm --filter @goat/mobile test --maxWorkers=6
 }
 # Affected scope (owner 2026-11-30 "too slow"): test only the crates the squash touches plus every workspace crate
 # that depends on them. Root Cargo.toml/Cargo.lock/rust-toolchain.toml -> whole workspace. TS-only / docs-only -> no
 # cargo. The full workspace still runs in lane G's Dev build gate after every merge. GOAT2_MERGE_FULL=1 forces full.
 rust_scope() {
   local changed; changed=$(git diff --name-only "${BASE:-HEAD~1}" HEAD)
-  if [ -n "${GOAT2_MERGE_FULL:-}" ] || printf '%s\n' "$changed" | grep -Eq '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/)'; then echo FULL; return; fi
+  if [ -n "${GOAT2_MERGE_FULL:-}" ] || grep -Eq '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/)' <<<"$changed"; then echo FULL; return; fi
   cargo metadata --format-version 1 --no-deps | CHANGED="$changed" python3 -c '
 import json, os, sys
 meta = json.load(sys.stdin); root = meta["workspace_root"]
@@ -92,15 +114,18 @@ gates() {
   elif [ -n "$scope" ]; then
     for c in $scope; do pkgs+=(-p "$c"); done
     echo "gate scope: $scope"
+    # goat2-host's screen supervisor tests spawn target/debug/goat2-screen-cell (another crate's binary), which a
+    # scoped `cargo test -p goat2-host` does not build; build it first (owner 2026-11-30, P2-B gate failure).
+    case " $scope " in *" goat2-host "*) cargo build -q -p goat2-screen-cell || return 1 ;; esac
     cargo fmt --check && cargo clippy "${pkgs[@]}" --all-targets -- -D warnings &&
       cargo test "${pkgs[@]}" ${SKIPARGS[@]+"${SKIPARGS[@]}"} || return 1
   else
     echo "gate scope: no Rust crate touched (cargo skipped)"
   fi
-  if printf '%s\n' "$changed" | grep -Eq '^(apps/|packages/|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig)' || [ "$scope" = FULL ]; then
+  if grep -Eq '^(apps/|packages/|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig)' <<<"$changed" || [ "$scope" = FULL ]; then
     pnpm -r typecheck || return 1
   fi
-  pen_gate && markers
+  pen_gate && goat_pen_gate && mobile_gate && markers
 }
 lock() {
   until mkdir "$L" 2>/dev/null; do sleep 3; done; echo "$ME" > "$L/owner"
@@ -156,8 +181,8 @@ for round in 1 2 3 4; do
   # cherry-pick below must still apply cleanly (PROVENANCE/structure appends merge as union via .gitattributes).
   OVER=$(comm -12 <(echo "$THEIRS") <(echo "$MINE") | grep -Ev '^(docs/|structure/)|\.md$|(^|/)AGENTS\.md$' || true)
   RISK=""
-  printf '%s\n' "$THEIRS" | grep -Eq "$SHARED" && printf '%s\n' "$MINE" | grep -Eq "$SHARED" && RISK="both touch a manifest/lockfile"
-  printf '%s\n' "$THEIRS" | grep -Eq '^crates/goat2-contracts/' && printf '%s\n' "$MINE" | grep -Eq '^crates/goat2-contracts/' && RISK="both touch goat2-contracts"
+  grep -Eq "$SHARED" <<<"$THEIRS" && grep -Eq "$SHARED" <<<"$MINE" && RISK="both touch a manifest/lockfile"
+  grep -Eq '^crates/goat2-contracts/' <<<"$THEIRS" && grep -Eq '^crates/goat2-contracts/' <<<"$MINE" && RISK="both touch goat2-contracts"
   if [ -z "$OVER" ] && [ -z "$RISK" ] && git checkout -q --detach "$NEW" && G cherry-pick "$CAND" >/dev/null && markers; then
     if push_goat2; then PUSHED=$(git rev-parse HEAD); FAST=1; release; break; fi
   fi
@@ -167,16 +192,40 @@ for round in 1 2 3 4; do
 done
 [ -n "${PUSHED:-}" ] || { echo "gave up after 4 rounds; rerun"; exit 1; }
 # Owner rule 2026-11-30: host changes get a post-merge run on the other OS.
-if git diff --name-only "$BASE" HEAD 2>/dev/null | grep -q '^crates/goat2-host/'; then
-  if [ "$(uname)" = Linux ]; then echo "REMINDER: this merge touched goat2-host from Linux: run 'cargo test -p goat2-host' on mac-studio at $(git rev-parse --short HEAD) within the hour (PART1 Fast merge item 5)."
-  else echo "REMINDER: this merge touched goat2-host from macOS: run 'cargo test -p goat2-host' on a Linux lane machine at $(git rev-parse --short HEAD) within the hour (PART1 Fast merge item 5)."; fi
+# HEAD~1..HEAD is this squash alone: on the fast path $BASE is the old goat2, and BASE..HEAD would also count the commits
+# other lanes landed meanwhile (M-A 5c40cbd96a got a goat2-host reminder for 6 files it never touched).
+if grep -q '^crates/goat2-host/' <<<"$(git diff --name-only HEAD~1 HEAD 2>/dev/null)"; then
+  if [ "$(uname)" = Linux ]; then echo "REMINDER: this merge touched goat2-host from Linux: run 'cargo build -p goat2-screen-cell && cargo test -p goat2-host' on macbookpro2 at $(git rev-parse --short HEAD) within the hour (PART1 Fast merge item 5)."
+  else echo "REMINDER: this merge touched goat2-host from macOS: run 'cargo build -p goat2-screen-cell && cargo test -p goat2-host' on lidge at $(git rev-parse --short HEAD) within the hour (PART1 Fast merge item 5)."; fi
 fi
 echo "MERGED $BR -> goat2 ${PUSHED:0:11}${FAST:+ (fast path: origin moved without overlap, not re-gated)}${DRY:+ [DRY RUN]}"
 
 if [ -n "$FAST" ] && [ -z "$SKIP" ]; then
   echo "post-push compile check on ${PUSHED:0:11}"
   BASE=$NEW; post_scope=$(rust_scope)
-  if ! { { [ -z "$post_scope" ] || cargo check --workspace --all-targets; } && pnpm -r typecheck; }; then
+  # A red here used to show only the log's tail, which under load can be kache's "process didn't exit
+  # successfully" with the real error cut off (P5-W, cd5cdc5dd96). Keep each check's full output in a log and
+  # print its first errors before the tail (owner 2026-11-30).
+  POSTLOG="/tmp/goat2-postpush-${PUSHED:0:11}"
+  post_red() {  # $1 = log file, the rest = grep arguments that pick its first errors
+    echo "---- first errors ($1) ----"
+    grep "${@:2}" "$1" || echo "(no error lines matched; see the tail)"
+    echo "---- tail ($1) ----"
+    tail -n 20 "$1"
+  }
+  POST_RED=""
+  # The fast path pushed onto a newer goat2 than the gate installed for: refresh node_modules first, or a
+  # file: package (apps/mobile/modules/*, copied by pnpm) changed by the commits in between reads as stale
+  # and the typecheck goes falsely red (lane C, cfd4cba0d6c after M-A's 641a9e2364a). Fast with the store.
+  if ! pnpm install --frozen-lockfile > "$POSTLOG.install.log" 2>&1; then
+    post_red "$POSTLOG.install.log" -m 20 -i 'err'; POST_RED=1
+  # tee keeps the live output; pipefail (set at the top) makes the pipeline fail when the check does.
+  elif [ -n "$post_scope" ] && ! cargo check --workspace --all-targets 2>&1 | tee "$POSTLOG.cargo.log"; then
+    post_red "$POSTLOG.cargo.log" -m 20 -A 8 '^error'; POST_RED=1
+  elif ! pnpm -r typecheck 2>&1 | tee "$POSTLOG.typecheck.log"; then
+    post_red "$POSTLOG.typecheck.log" -m 40 'error TS'; POST_RED=1
+  fi
+  if [ -n "$POST_RED" ]; then
     echo "POST-PUSH CHECK RED: goat2 ${PUSHED:0:11} is broken by this merge. Fix forward NOW (top priority) and tell the owner."
     exit 2
   fi

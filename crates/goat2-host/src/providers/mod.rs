@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
 use crate::core::Host;
-use crate::engine::{EngineError, EngineFactory, ProbeOptions, ProviderTarget};
+use crate::engine::{EngineError, EngineFactory, ProbeOptions, ProbeUsageUpdate, ProviderTarget};
 
 /// The latest list, `None` until every enabled instance was probed once.
 pub type ProviderList = Option<Vec<ServerProviderEntry>>;
@@ -86,6 +86,10 @@ pub trait RegistryAgents: Send + Sync {
             instance.acp_agent_id.as_deref().unwrap_or_default(),
             &instance.instance_id,
         );
+    }
+    /// Forget cached per-instance registry settings, setup, and quota state on delete.
+    fn remove_instance(&self, instance: &ProviderInstance) {
+        self.clear_setup_for_instance(instance);
     }
 }
 
@@ -454,6 +458,16 @@ impl Providers {
         self.list.borrow().clone()
     }
 
+    /// The capabilities an instance's driver reports (G16: a provider move needs both sides to
+    /// support switching through a handoff). None when the instance or its driver is unknown.
+    pub fn capabilities_of(
+        &self,
+        instance_id: &str,
+    ) -> Option<goat2_contracts::ProviderCapabilities> {
+        let instance = self.instance(instance_id)?;
+        Some(self.factory_of(&instance)?.capabilities())
+    }
+
     /// A saved provider instance, if any.
     pub fn instance(&self, instance_id: &str) -> Option<ProviderInstance> {
         let state = self.state.lock().expect("providers");
@@ -620,17 +634,28 @@ impl Providers {
                 let id = i.instance_id.clone();
                 let factory = self.factory_of(i).expect("a listed instance has a factory");
                 let factory = factory.as_ref();
+                // Capture the instance's usage epoch before probing so a settings/auth change
+                // during the probe prevents stale probe usage from landing on a newer account.
+                let usage_epoch = self.usage_epoch(&id);
                 // A turned-off instance gets no folder; one whose home cannot be prepared is
                 // never probed (it would fall back to the shared home's credentials).
-                let (probe, target) = if !i.enabled {
+                let (probe, usage_update, target) = if !i.enabled {
                     (
                         status_only(ServerProviderState::Disabled, "Turned off in settings."),
+                        ProbeUsageUpdate::Unchanged,
                         None,
                     )
                 } else {
                     match self.target_of(i) {
-                        Ok(target) => (probe(factory, &target, options).await, Some(target)),
-                        Err(why) => (status_only(ServerProviderState::Error, &why), None),
+                        Ok(target) => {
+                            let (probe, usage_update) = probe(factory, &target, options).await;
+                            (probe, usage_update, Some(target))
+                        }
+                        Err(why) => (
+                            status_only(ServerProviderState::Error, &why),
+                            ProbeUsageUpdate::Unchanged,
+                            None,
+                        ),
                     }
                 };
                 // A turned-off registry instance keeps no sign-in (v1 driverSnapshots.ts:71-78).
@@ -661,6 +686,18 @@ impl Providers {
                     self.update_ready(&mut state);
                     applied
                 };
+                if applied {
+                    match usage_update {
+                        ProbeUsageUpdate::Snapshot(mut snap) => {
+                            snap.provider_instance_id = ProviderInstanceId::new(id.clone());
+                            self.record_probe_usage(host, usage_epoch, snap);
+                        }
+                        ProbeUsageUpdate::Clear => {
+                            self.clear_probe_usage(host, &id, usage_epoch);
+                        }
+                        ProbeUsageUpdate::Unchanged => {}
+                    }
+                }
                 self.publish(host);
                 // Sign-in methods for an instance with no flow yet (v1 lists them idle).
                 // Bounded like the probe: a hanging driver never stalls the whole list.
@@ -1347,6 +1384,111 @@ impl Providers {
         Ok(())
     }
 
+    /// Delete a user-added provider instance (extra account or ACP agent), its stored config and
+    /// environment secrets, and its GOAT-owned per-instance credential/home files. Refuses
+    /// deleting built-in default instances (where `driver != "acpRegistry"` and
+    /// `instance_id == driver`).
+    pub fn delete_instance(&self, host: &Host, instance_id: &str) -> Result<(), ProviderRefusal> {
+        if !valid_instance_id(instance_id) {
+            return Err(ProviderRefusal::Invalid(
+                "instanceId must start with a letter and use only letters, digits, '_' or '-' (at most 64)".into(),
+            ));
+        }
+        let _writer = self.writer.lock().expect("provider settings writer");
+        let (removed, instances, secrets, secrets_changed, version) = {
+            let state = self.state.lock().expect("providers");
+            let Some(pos) = state
+                .instances
+                .iter()
+                .position(|i| i.instance_id == instance_id)
+            else {
+                return Err(ProviderRefusal::NotFound(format!(
+                    "No provider instance {instance_id}."
+                )));
+            };
+            let existing = &state.instances[pos];
+            if existing.driver != ACP_REGISTRY && existing.instance_id == existing.driver {
+                return Err(ProviderRefusal::Invalid(format!(
+                    "The built-in {} provider cannot be deleted. Disable it instead.",
+                    existing.driver
+                )));
+            }
+            let mut instances = state.instances.clone();
+            let removed = instances.remove(pos);
+            let mut secrets = state.secrets.clone();
+            secrets.remove(instance_id);
+            let changed = secrets != state.secrets;
+            (removed, instances, secrets, changed, state.settings_version)
+        };
+        // Save instances first so a failed write of `providers.json` never erases secrets for an
+        // instance that is still listed on disk.
+        save(&self.path, &instances)
+            .map_err(|e| ProviderRefusal::Internal(format!("provider instances not saved: {e}")))?;
+        if secrets_changed {
+            settings::save_private(&self.secrets_path, &secrets).map_err(|e| {
+                ProviderRefusal::Internal(format!("provider environment not saved: {e}"))
+            })?;
+        }
+        let home = self.homes.join(instance_id);
+        {
+            let mut state = self.state.lock().expect("providers");
+            self.apply_settings(&mut state, version, instances, secrets);
+            // Keep `state.gens` monotonically bumped (via `invalidate_probes`) so an in-flight
+            // probe for the deleted instance cannot land as fresh if the same id is re-added.
+            invalidate_probes(&mut state, instance_id);
+            state.probes.remove(instance_id);
+            state.auth.remove(instance_id);
+            state.row_gens.remove(instance_id);
+            if removed.driver == ACP_REGISTRY {
+                self.forget_registry_sign_in(&mut state, &removed);
+                if let Some(registry) = self.registry.get() {
+                    registry.remove_instance(&removed);
+                }
+            }
+            if removed.driver == crate::engine::acp::ANTIGRAVITY {
+                crate::engine::acp::remove_antigravity_auth(
+                    &self.data_dir,
+                    instance_id,
+                    Some(&home),
+                );
+            }
+        }
+        // Best-effort cleanup of GOAT-owned per-instance credentials and isolated home directories.
+        // Never touches user-supplied `homePath` or `shadowHomePath`.
+        if std::fs::symlink_metadata(&home).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            let _ = std::fs::remove_dir_all(&home);
+        }
+        if removed.driver == crate::engine::acp::GROK {
+            let grok_auth = goat2_engine_acp::agents::grok_auth::GrokAuth::new(
+                self.data_dir
+                    .join("providers")
+                    .join(crate::engine::acp::GROK),
+            );
+            let _ = grok_auth.remove_key(instance_id);
+        }
+        if removed.driver == crate::engine::acp::ANTIGRAVITY {
+            let dirs = goat2_engine_acp::agents::antigravity_auth::instance_directories(
+                &self.data_dir,
+                instance_id,
+            );
+            if std::fs::symlink_metadata(&dirs.profile)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                let _ = std::fs::remove_dir_all(&dirs.profile);
+            }
+            let tmp_root = self.data_dir.join("antigravity-tmp");
+            if dirs.runtime_temp.starts_with(&tmp_root)
+                && std::fs::symlink_metadata(&dirs.runtime_temp)
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                let _ = std::fs::remove_dir_all(&dirs.runtime_temp);
+            }
+        }
+        self.publish(host);
+        Ok(())
+    }
+
     /// Rebuild the list and push it when it changed. Built and sent under the state lock, so
     /// an older list never replaces a newer one. Nothing is published before the first list
     /// has a row for every listed instance.
@@ -1421,6 +1563,118 @@ impl Providers {
             state.usage.insert(key, (seq, producer, usage));
         }
         self.publish(host);
+    }
+
+    /// Record a probe-produced usage snapshot (for example MiniMax Code quota from an ACP registry
+    /// probe, or Claude/Antigravity/Grok via `probe_instance_full`). Uses the `epoch` captured
+    /// before the probe started, verifies the instance is still present and enabled, and applies
+    /// GOAT v1 `resolveUsageLimitsAfterProbe` (`packages/provider-core/src/server/usageLimits.ts:94-110`):
+    /// - A transient `Unavailable` probe never overwrites a previously good snapshot in the same epoch.
+    /// - A probe whose `checked_at` is strictly older than an existing non-unavailable snapshot in the
+    ///   same epoch never overwrites the fresher snapshot.
+    pub fn record_probe_usage(
+        &self,
+        host: &Host,
+        epoch: u64,
+        mut usage: goat2_contracts::ProviderUsageSnapshot,
+    ) {
+        use goat2_contracts::ProviderUsageStatus;
+        if usage.status == Some(ProviderUsageStatus::Stale) {
+            static LOGGED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!("a driver sent rate limits marked stale; recorded as current");
+            }
+            usage.status = None;
+        }
+        let instance_id = usage.provider_instance_id.clone();
+        let incoming_unavailable = usage.status == Some(ProviderUsageStatus::Unavailable);
+        let key = (instance_id.to_string(), usage.account_id.clone());
+        let recorded = {
+            let mut state = self.state.lock().expect("providers");
+            let active = state
+                .instances
+                .iter()
+                .any(|i| i.instance_id == instance_id.as_str() && i.enabled);
+            if !active {
+                tracing::debug!(
+                    instance = %instance_id,
+                    "probe usage for deleted or disabled provider instance dropped"
+                );
+                return;
+            }
+            let current = state
+                .usage_epochs
+                .get(instance_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            if epoch != current {
+                tracing::debug!(
+                    "rate limits from a probe older than the instance's account dropped"
+                );
+                return;
+            }
+            let existing = state
+                .usage
+                .iter()
+                .filter(|((inst, _), _)| inst == instance_id.as_str())
+                .map(|(_, entry)| entry)
+                .max_by_key(|(seq, _, _)| *seq)
+                .map(|(_, _, snap)| snap);
+            if let Some(existing) = existing
+                && existing.status != Some(ProviderUsageStatus::Unavailable)
+            {
+                if incoming_unavailable {
+                    tracing::debug!(
+                        instance = %instance_id,
+                        "transient unavailable probe kept existing good usage snapshot"
+                    );
+                    return;
+                }
+                if let (Ok(existing_at), Ok(incoming_at)) = (
+                    chrono::DateTime::parse_from_rfc3339(&existing.checked_at),
+                    chrono::DateTime::parse_from_rfc3339(&usage.checked_at),
+                ) && existing_at > incoming_at
+                {
+                    tracing::debug!(
+                        instance = %instance_id,
+                        "older probe usage kept fresher existing usage snapshot"
+                    );
+                    return;
+                }
+            }
+            state.usage_seq += 1;
+            let seq = state.usage_seq;
+            state
+                .usage
+                .insert(key, (seq, UsageProducer::new("__probe__".into(), 0), usage));
+            true
+        };
+        if recorded {
+            self.publish(host);
+        }
+    }
+
+    /// Clear usage recorded for `instance_id` (for example when a MiniMax Code probe reports
+    /// `QuotaReading::SignedOut`), honoring the pre-probe `epoch` and active instance check.
+    pub fn clear_probe_usage(&self, host: &Host, instance_id: &str, epoch: u64) {
+        let removed = {
+            let mut state = self.state.lock().expect("providers");
+            let active = state
+                .instances
+                .iter()
+                .any(|i| i.instance_id == instance_id && i.enabled);
+            let current = state.usage_epochs.get(instance_id).copied().unwrap_or(0);
+            if !active || current != epoch {
+                return;
+            }
+            let before = state.usage.len();
+            forget_usage(&mut state, instance_id);
+            state.usage.len() != before
+        };
+        if removed {
+            self.publish(host);
+        }
     }
 
     /// The session that reported rate limits ended ([Self::record_usage]'s producer): what it
@@ -1528,7 +1782,17 @@ impl Providers {
                 install: state.installs.get(&instance.driver).cloned(),
                 usage: latest_usage_in(state, &instance.instance_id).map(Into::into),
                 // Names only: values (paths, secrets) never go on the frame.
-                config: instance.config.keys().cloned().collect(),
+                // `readMiniMaxCodeQuota` is exposed iff enabled (`"true"`), so the UI toggle
+                // matches host polling behavior 1:1 even if `"false"` was stored.
+                config: instance
+                    .config
+                    .iter()
+                    .filter(|(k, v)| {
+                        k.as_str() != settings::READ_MINIMAX_CODE_QUOTA
+                            || v.trim().eq_ignore_ascii_case("true")
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect(),
                 environment: instance.environment.clone(),
             });
         }
@@ -1546,27 +1810,37 @@ async fn probe(
     factory: &dyn EngineFactory,
     target: &ProviderTarget,
     options: &ProbeOptions,
-) -> ProviderProbeResult {
-    match tokio::time::timeout(PROBE_DEADLINE, factory.probe_instance_with(target, options)).await {
-        Ok(Ok(mut probe)) => {
+) -> (ProviderProbeResult, ProbeUsageUpdate) {
+    match tokio::time::timeout(PROBE_DEADLINE, factory.probe_instance_full(target, options)).await {
+        Ok(Ok(mut outcome)) => {
             // A sign-in action with an unusable URL would stop the whole list: dropped.
-            if probe
+            if outcome
+                .probe
                 .auth
                 .action
                 .as_ref()
                 .is_some_and(|a| !valid_sign_in_url(&a.url))
             {
                 tracing::warn!("a probe sign-in URL that is not a valid http(s) URL was dropped");
-                probe.auth.action = None;
+                outcome.probe.auth.action = None;
             }
-            probe
+            (outcome.probe, outcome.usage)
         }
-        Ok(Err(EngineError::Unsupported(_))) => status_only(
-            ServerProviderState::Warning,
-            "This driver cannot report its status yet.",
+        Ok(Err(EngineError::Unsupported(_))) => (
+            status_only(
+                ServerProviderState::Warning,
+                "This driver cannot report its status yet.",
+            ),
+            ProbeUsageUpdate::Unchanged,
         ),
-        Ok(Err(err)) => status_only(ServerProviderState::Error, &err.to_string()),
-        Err(_) => status_only(ServerProviderState::Error, "The status check timed out."),
+        Ok(Err(err)) => (
+            status_only(ServerProviderState::Error, &err.to_string()),
+            ProbeUsageUpdate::Unchanged,
+        ),
+        Err(_) => (
+            status_only(ServerProviderState::Error, "The status check timed out."),
+            ProbeUsageUpdate::Unchanged,
+        ),
     }
 }
 
@@ -1842,7 +2116,7 @@ impl Providers {
         };
         // Only the variables the instance names: a value left over from a save that failed
         // halfway is never used.
-        let env: BTreeMap<String, String> = {
+        let mut env: BTreeMap<String, String> = {
             let state = self.state.lock().expect("providers");
             let values = state.secrets.get(&instance.instance_id);
             instance
@@ -1851,6 +2125,18 @@ impl Providers {
                 .filter_map(|name| Some((name.clone(), values?.get(name)?.clone())))
                 .collect()
         };
+        if instance.driver == "claudeAgent"
+            && let Some(window) = instance
+                .config
+                .get(settings::AUTO_COMPACT_WINDOW)
+                .map(|v| v.trim())
+                .filter(|v| settings::is_valid_auto_compact_window(v))
+        {
+            env.insert(
+                "CLAUDE_CODE_AUTO_COMPACT_WINDOW".to_owned(),
+                window.to_owned(),
+            );
+        }
         let binary = path_of(settings::BINARY_PATH);
         let args = instance
             .config
@@ -2921,6 +3207,570 @@ mod acp_local_and_antigravity_settings_tests {
         assert!(
             !wire_json.contains("AIza-never-on-wire-999"),
             "apiKey leaked onto providers wire: {wire_json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_instance_removes_extra_and_refuses_default_or_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let opts = HostOptions::new(path.clone(), 1, "secret".into(), "/".into());
+        let (store, _) = crate::store::LaneAStore::open(&path).unwrap();
+        let stall = crate::stall::StallRecorder::open(&path).unwrap();
+        let mut factories: BTreeMap<String, Arc<dyn crate::engine::EngineFactory>> =
+            BTreeMap::new();
+        factories.insert(
+            "codex".into(),
+            Arc::new(FakeEngine::new(FakeScript::default())),
+        );
+        factories.insert(
+            "grok".into(),
+            Arc::new(crate::engine::acp::grok_factory(
+                &path,
+                Some(std::path::Path::new("/goat2-no/grok")),
+            )),
+        );
+        let host = Host::open_with_factories(opts, Arc::new(store), factories, stall).unwrap();
+        host.set_mcp_url("http://127.0.0.1:1/mcp".into());
+        host.start(&[]).await.unwrap();
+        let _rx = host.watch_providers();
+        let start = Instant::now();
+        while host.current_providers().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no first list");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let providers = &host.inner.providers;
+
+        // 1. Refuses deleting built-in default instances.
+        let err = providers.delete_instance(&host, "codex").unwrap_err();
+        assert!(matches!(err, ProviderRefusal::Invalid(_)), "{err:?}");
+
+        // 2. Refuses deleting unknown instances.
+        let err = providers.delete_instance(&host, "codex-99").unwrap_err();
+        assert!(matches!(err, ProviderRefusal::NotFound(_)), "{err:?}");
+
+        // 3. Adds an extra Codex account with an env secret and private home, then deletes it cleanly.
+        let env_patch = vec![goat2_contracts::ProviderEnvironmentPatch {
+            name: "OPENAI_ORG_ID".into(),
+            value: Some("org-secret-123".into()),
+            sensitive: Some(true),
+        }];
+        providers
+            .set_instance(
+                &host,
+                ProviderInstance {
+                    instance_id: "codex-2".into(),
+                    driver: "codex".into(),
+                    display_name: Some("Work".into()),
+                    enabled: true,
+                    ..Default::default()
+                },
+                &ProviderConfigPatch::default(),
+                &env_patch,
+            )
+            .unwrap();
+        let home_dir = dir.path().join("provider-homes").join("codex-2");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::write(home_dir.join("auth.json"), "{}").unwrap();
+
+        providers.delete_instance(&host, "codex-2").unwrap();
+        assert!(providers.instance("codex-2").is_none());
+        assert!(!home_dir.exists(), "private home dir should be removed");
+        assert!(
+            !host
+                .current_providers()
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.instance_id.as_str() == "codex-2")
+        );
+
+        // 4. Deleting an extra Grok instance also cleans up its per-instance stored API key file.
+        let grok_auth =
+            goat2_engine_acp::agents::grok_auth::GrokAuth::new(dir.path().join("providers/grok"));
+        grok_auth.save_key("grok-2", "xai-extra-key").unwrap();
+        assert!(grok_auth.has_key("grok-2"));
+        providers
+            .set_instance(
+                &host,
+                ProviderInstance {
+                    instance_id: "grok-2".into(),
+                    driver: "grok".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                &ProviderConfigPatch::default(),
+                &[],
+            )
+            .unwrap();
+        providers.delete_instance(&host, "grok-2").unwrap();
+        assert!(!grok_auth.has_key("grok-2"));
+        assert!(providers.instance("grok-2").is_none());
+
+        // 5. P1-5: Probe generation stays monotonic across delete + re-add.
+        let gen_after_delete = providers
+            .state
+            .lock()
+            .unwrap()
+            .gens
+            .get("codex-2")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            gen_after_delete > 0,
+            "gens must stay monotonic after delete, got {gen_after_delete}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_antigravity_clears_in_memory_account_cache_and_runtime_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let opts = HostOptions::new(path.clone(), 1, "secret".into(), "/".into());
+        let (store, _) = crate::store::LaneAStore::open(&path).unwrap();
+        let stall = crate::stall::StallRecorder::open(&path).unwrap();
+        let agy_factory = crate::engine::acp::antigravity_factory(
+            &path,
+            Some(std::path::Path::new("/goat2-no/agy")),
+        );
+        let accounts = agy_factory
+            .flavor()
+            .antigravity_accounts()
+            .expect("antigravity accounts");
+        let mut factories: BTreeMap<String, Arc<dyn crate::engine::EngineFactory>> =
+            BTreeMap::new();
+        factories.insert(ANTIGRAVITY.into(), Arc::new(agy_factory));
+        let host = Host::open_with_factories(opts, Arc::new(store), factories, stall).unwrap();
+        host.set_mcp_url("http://127.0.0.1:1/mcp".into());
+        host.start(&[]).await.unwrap();
+        let _rx = host.watch_providers();
+        let start = Instant::now();
+        while host.current_providers().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no first list");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let providers = &host.inner.providers;
+
+        providers
+            .set_instance(
+                &host,
+                ProviderInstance {
+                    instance_id: "antigravity-2".into(),
+                    driver: ANTIGRAVITY.into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                &ProviderConfigPatch::default(),
+                &[],
+            )
+            .unwrap();
+        let home_dir = path.join("provider-homes").join("antigravity-2");
+        let dirs = goat2_engine_acp::agents::antigravity_auth::instance_directories(
+            &path,
+            "antigravity-2",
+        );
+        std::fs::create_dir_all(&dirs.runtime_temp).unwrap();
+        accounts.session_started_with_logout(
+            &home_dir,
+            &goat2_engine_acp::wire::SessionSetup::default(),
+            false,
+            Some("1.6.0"),
+            true,
+        );
+        assert!(accounts.observed(&home_dir).is_some());
+
+        providers.delete_instance(&host, "antigravity-2").unwrap();
+        assert_eq!(
+            accounts.observed(&home_dir),
+            None,
+            "in-memory AntigravityAccounts cache must be cleared on delete"
+        );
+        assert!(
+            !dirs.runtime_temp.exists(),
+            "runtime_temp dir must be removed on delete"
+        );
+    }
+
+    #[tokio::test]
+    async fn record_probe_usage_enforces_epoch_and_active_instance_and_minimax_flag_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let opts = HostOptions::new(path.clone(), 1, "secret".into(), "/".into());
+        let (store, _) = crate::store::LaneAStore::open(&path).unwrap();
+        let stall = crate::stall::StallRecorder::open(&path).unwrap();
+        let mut factories: BTreeMap<String, Arc<dyn crate::engine::EngineFactory>> =
+            BTreeMap::new();
+        factories.insert(
+            "codex".into(),
+            Arc::new(FakeEngine::new(FakeScript::default())),
+        );
+        let host = Host::open_with_factories(opts, Arc::new(store), factories, stall).unwrap();
+        host.set_acp_registry(RegistrySource::new(&path).unwrap());
+        host.set_mcp_url("http://127.0.0.1:1/mcp".into());
+        host.start(&[]).await.unwrap();
+        let _rx = host.watch_providers();
+        let start = Instant::now();
+        while host.current_providers().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no first list");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let providers = &host.inner.providers;
+
+        // Add MiniMax preset with explicit readMiniMaxCodeQuota="true".
+        providers
+            .set_instance(
+                &host,
+                ProviderInstance {
+                    instance_id: "mcode-1".into(),
+                    driver: ACP_REGISTRY.into(),
+                    acp_agent_id: Some("minimax-code".into()),
+                    enabled: true,
+                    ..Default::default()
+                },
+                &ProviderConfigPatch(
+                    [
+                        (settings::SOURCE.to_owned(), Some("local".to_owned())),
+                        (
+                            settings::READ_MINIMAX_CODE_QUOTA.to_owned(),
+                            Some("true".to_owned()),
+                        ),
+                    ]
+                    .into(),
+                ),
+                &[],
+            )
+            .unwrap();
+        let has_flag = |h: &Host| {
+            h.current_providers()
+                .unwrap()
+                .into_iter()
+                .find(|e| e.instance_id.as_str() == "mcode-1")
+                .map(|e| {
+                    e.config
+                        .contains(&settings::READ_MINIMAX_CODE_QUOTA.to_owned())
+                })
+                .unwrap_or(false)
+        };
+        assert!(has_flag(&host), "true should expose readMiniMaxCodeQuota");
+
+        // P1-4: Stale epoch is rejected; current epoch succeeds.
+        let snap = |at: &str| goat2_contracts::ProviderUsageSnapshot {
+            provider_instance_id: "mcode-1".into(),
+            account_id: None,
+            checked_at: at.into(),
+            windows: vec![],
+            status: None,
+        };
+        let ep = providers.usage_epoch("mcode-1");
+        providers.record_probe_usage(&host, ep.wrapping_add(99), snap("2026-11-30T00:00:01Z"));
+        assert!(providers.latest_usage("mcode-1").is_none());
+        providers.record_probe_usage(&host, ep, snap("2026-11-30T00:00:02Z"));
+        assert_eq!(
+            providers.latest_usage("mcode-1").unwrap().checked_at,
+            "2026-11-30T00:00:02Z"
+        );
+
+        // P1-3: Setting readMiniMaxCodeQuota="false" hides the flag on the wire and bumps epoch.
+        providers
+            .set_instance(
+                &host,
+                ProviderInstance {
+                    instance_id: "mcode-1".into(),
+                    driver: ACP_REGISTRY.into(),
+                    acp_agent_id: Some("minimax-code".into()),
+                    enabled: true,
+                    ..Default::default()
+                },
+                &ProviderConfigPatch(
+                    [(
+                        settings::READ_MINIMAX_CODE_QUOTA.to_owned(),
+                        Some("false".to_owned()),
+                    )]
+                    .into(),
+                ),
+                &[],
+            )
+            .unwrap();
+        assert!(
+            !has_flag(&host),
+            "false must NOT expose readMiniMaxCodeQuota on the wire"
+        );
+        // Old epoch captured before settings update is rejected.
+        providers.record_probe_usage(&host, ep, snap("2026-11-30T00:00:03Z"));
+        assert!(providers.latest_usage("mcode-1").is_none());
+
+        // Deleted instance rejects probe usage even if an epoch matches.
+        let ep_before_delete = providers.usage_epoch("mcode-1");
+        providers.delete_instance(&host, "mcode-1").unwrap();
+        providers.record_probe_usage(&host, ep_before_delete, snap("2026-11-30T00:00:04Z"));
+        assert!(providers.latest_usage("mcode-1").is_none());
+    }
+}
+
+#[cfg(test)]
+mod probe_full_usage_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use async_trait::async_trait;
+    use goat2_contracts::{
+        ProviderCapabilities, ProviderInstanceId, ProviderProbeResult, ProviderUsageSnapshot,
+        ProviderUsageWindow, UsageWindowKind,
+    };
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::api::WsHost;
+    use crate::core::{Host, HostOptions};
+    use crate::engine::{EngineHandle, ProbeOutcome, ProbeUsageUpdate, SessionSpec};
+
+    struct ScriptedUsageFactory {
+        next_usage: Mutex<ProbeUsageUpdate>,
+        hold: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    }
+
+    impl ScriptedUsageFactory {
+        fn new(initial: ProbeUsageUpdate) -> Self {
+            Self {
+                next_usage: Mutex::new(initial),
+                hold: Mutex::new(None),
+            }
+        }
+
+        fn set_usage(&self, update: ProbeUsageUpdate) {
+            *self.next_usage.lock().unwrap() = update;
+        }
+
+        fn arm_hold(&self) -> (Arc<Notify>, Arc<Notify>) {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            *self.hold.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&release)));
+            (entered, release)
+        }
+    }
+
+    #[async_trait]
+    impl EngineFactory for ScriptedUsageFactory {
+        async fn start(&self, _spec: SessionSpec) -> Result<EngineHandle, EngineError> {
+            Err(EngineError::Unavailable("test".into()))
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            crate::engine::codex::codex_capabilities()
+        }
+
+        async fn probe_instance_full(
+            &self,
+            _target: &ProviderTarget,
+            _options: &ProbeOptions,
+        ) -> Result<ProbeOutcome, EngineError> {
+            let gate = self.hold.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            let usage = self.next_usage.lock().unwrap().clone();
+            let probe: ProviderProbeResult = serde_json::from_value(serde_json::json!({
+                "installed": true,
+                "version": "1.0.0",
+                "status": "ready",
+                "auth": { "status": "authenticated" },
+                "models": [],
+                "checkedAt": "2026-11-30T00:00:00Z"
+            }))
+            .unwrap();
+            Ok(ProbeOutcome { probe, usage })
+        }
+    }
+
+    fn usage_snap(at: &str, percent: f64) -> ProviderUsageSnapshot {
+        ProviderUsageSnapshot {
+            // Intentionally wrong id to prove probe_targets normalizes it to instance_id.
+            provider_instance_id: ProviderInstanceId::new("wrong-id"),
+            account_id: Some("secret-account-id".into()),
+            checked_at: at.into(),
+            windows: vec![ProviderUsageWindow {
+                id: "five_hour".into(),
+                kind: UsageWindowKind::Session,
+                label: "Session".into(),
+                model_ids: None,
+                used_percent: percent,
+                resets_at: None,
+                window_duration_mins: Some(300),
+                exhausted: None,
+                observed_at: None,
+            }],
+            status: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probe_instance_full_applies_snapshot_unchanged_clear_and_epoch_guard() {
+        let dir = crate::server::test_support::private_tempdir();
+        let path = dir.path().to_path_buf();
+        let opts = HostOptions {
+            memory_sample: Duration::from_secs(3600),
+            ..HostOptions::new(path.clone(), 1, "ui-token".into(), "/tmp".into())
+        };
+        let (store, _) = crate::store::LaneAStore::open(&path).unwrap();
+        let stall = crate::stall::StallRecorder::open(&path).unwrap();
+        let factory = Arc::new(ScriptedUsageFactory::new(ProbeUsageUpdate::Snapshot(
+            usage_snap("2026-11-30T01:00:00Z", 42.0),
+        )));
+        let host = Host::open(opts, Arc::new(store), factory.clone(), stall).unwrap();
+        host.set_mcp_url("http://127.0.0.1:1/mcp".into());
+        host.start(&[]).await.unwrap();
+        let _rx = host.watch_providers();
+        let start = Instant::now();
+        while host.current_providers().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no first list");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let providers = &host.inner.providers;
+        let wire_usage = |host: &Host| {
+            host.current_providers()
+                .unwrap()
+                .into_iter()
+                .find(|e| e.instance_id.as_str() == "codex")
+                .unwrap()
+                .usage
+        };
+
+        // 1. Snapshot records usage, normalizes provider_instance_id, and strips account_id on wire.
+        let u1 = wire_usage(&host).expect("initial probe usage recorded");
+        assert_eq!(u1.provider_instance_id.as_str(), "codex");
+        assert_eq!(u1.checked_at, "2026-11-30T01:00:00Z");
+        assert_eq!(u1.windows[0].used_percent, 42.0);
+        let raw_wire = serde_json::to_string(&host.current_providers().unwrap()).unwrap();
+        assert!(!raw_wire.contains("secret-account-id"));
+
+        // 2. Unchanged preserves existing usage.
+        factory.set_usage(ProbeUsageUpdate::Unchanged);
+        providers.refresh(&host, Some("codex")).await.unwrap();
+        let u2 = wire_usage(&host).expect("unchanged preserves usage");
+        assert_eq!(u2.checked_at, "2026-11-30T01:00:00Z");
+
+        // 2b. Transient Unavailable probe does NOT wipe previously good usage (P1-1).
+        factory.set_usage(ProbeUsageUpdate::Snapshot(ProviderUsageSnapshot {
+            provider_instance_id: ProviderInstanceId::new("codex"),
+            account_id: None,
+            checked_at: "2026-11-30T01:05:00Z".into(),
+            windows: Vec::new(),
+            status: Some(goat2_contracts::ProviderUsageStatus::Unavailable),
+        }));
+        providers.refresh(&host, Some("codex")).await.unwrap();
+        let u2b = wire_usage(&host).expect("unavailable probe must keep existing good usage");
+        assert_eq!(u2b.checked_at, "2026-11-30T01:00:00Z");
+        assert_eq!(u2b.status, None);
+        assert_eq!(u2b.windows[0].used_percent, 42.0);
+
+        // 2c. Older probe checked_at does NOT overwrite fresher live usage, while newer does (P1-1).
+        let codex_id = ProviderInstanceId::new("codex");
+        providers.record_usage(
+            &host,
+            Some(&codex_id),
+            providers.usage_epoch("codex"),
+            super::UsageProducer::new("thread_live".into(), 1),
+            ProviderUsageSnapshot {
+                provider_instance_id: codex_id.clone(),
+                account_id: None,
+                checked_at: "2026-11-30T01:30:00Z".into(),
+                windows: usage_snap("2026-11-30T01:30:00Z", 67.0).windows,
+                status: None,
+            },
+        );
+        factory.set_usage(ProbeUsageUpdate::Snapshot(usage_snap(
+            "2026-11-30T01:20:00Z",
+            11.0,
+        )));
+        providers.refresh(&host, Some("codex")).await.unwrap();
+        let u2c = wire_usage(&host).expect("older probe must keep fresher live usage");
+        assert_eq!(u2c.checked_at, "2026-11-30T01:30:00Z");
+        assert_eq!(u2c.windows[0].used_percent, 67.0);
+
+        factory.set_usage(ProbeUsageUpdate::Snapshot(usage_snap(
+            "2026-11-30T01:45:00Z",
+            71.0,
+        )));
+        providers.refresh(&host, Some("codex")).await.unwrap();
+        let u2d = wire_usage(&host).expect("newer probe replaces older usage");
+        assert_eq!(u2d.checked_at, "2026-11-30T01:45:00Z");
+        assert_eq!(u2d.windows[0].used_percent, 71.0);
+
+        // 3. Clear removes existing usage.
+        factory.set_usage(ProbeUsageUpdate::Clear);
+        providers.refresh(&host, Some("codex")).await.unwrap();
+        assert!(wire_usage(&host).is_none(), "clear drops recorded usage");
+
+        // 4. Stale probe started before a settings/auth change has its Snapshot rejected by epoch.
+        factory.set_usage(ProbeUsageUpdate::Snapshot(usage_snap(
+            "2026-11-30T02:00:00Z",
+            99.0,
+        )));
+        let (entered, release) = factory.arm_hold();
+        let stale_host = host.clone();
+        let stale_task = tokio::spawn(async move {
+            stale_host
+                .inner
+                .providers
+                .refresh(&stale_host, Some("codex"))
+                .await
+                .unwrap();
+        });
+        entered.notified().await;
+        // Mutate instance sign-in env while probe is in flight (bumps usage_epoch + gens).
+        providers
+            .store_sign_in_environment(
+                &host,
+                "codex",
+                [("OPENAI_API_KEY".to_owned(), "sk-test".to_owned())].into(),
+            )
+            .unwrap();
+        release.notify_one();
+        stale_task.await.unwrap();
+        assert!(
+            wire_usage(&host).is_none(),
+            "stale probe snapshot after settings change must be rejected"
+        );
+    }
+
+    #[test]
+    fn target_of_injects_claude_auto_compact_window_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let providers = Providers::open(dir.path(), BTreeMap::new());
+        let instance = ProviderInstance {
+            instance_id: "claudeAgent".into(),
+            driver: "claudeAgent".into(),
+            enabled: true,
+            config: BTreeMap::from([(settings::AUTO_COMPACT_WINDOW.into(), "350000".into())]),
+            ..Default::default()
+        };
+        let target = providers.target_of(&instance).unwrap();
+        let launch = target
+            .launch
+            .expect("launch spec created for autoCompactWindow");
+        assert_eq!(
+            launch
+                .env
+                .get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+                .map(String::as_str),
+            Some("350000")
+        );
+
+        // Non-claudeAgent driver does not receive CLAUDE_CODE_AUTO_COMPACT_WINDOW.
+        let codex = ProviderInstance {
+            instance_id: "codex".into(),
+            driver: "codex".into(),
+            enabled: true,
+            config: BTreeMap::from([(settings::AUTO_COMPACT_WINDOW.into(), "350000".into())]),
+            ..Default::default()
+        };
+        let codex_target = providers.target_of(&codex).unwrap();
+        assert!(
+            codex_target
+                .launch
+                .as_ref()
+                .and_then(|l| l.env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+                .is_none()
         );
     }
 }

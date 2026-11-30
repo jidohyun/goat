@@ -105,6 +105,8 @@ export declare function usePublishHostProjects(projects: ReadonlyArray<import("@
 /** The new thread's start: the chosen project's folder (undefined without a project), its title and its default model. */
 export declare function useNewThreadTarget(): {
   readonly cwd: string | undefined;
+  /** start_thread's projectId (C5-22): the chosen host project; undefined for "No project". */
+  readonly projectId: string | undefined;
   readonly projectTitle: string;
   readonly modelSelection: { readonly instanceId: string; readonly model: string; readonly options?: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }> } | null;
   /** The project and its default model by value: changes only when either really changes. */
@@ -182,6 +184,9 @@ export declare const ProvidersSettingsScreen: ComponentType<{ instanceId?: strin
 
 /** Settings > General: v1's tool-call visibility row (Show all / Hide successful / Hide all / Zen) for this browser. */
 export declare const GeneralSettingsScreen: ComponentType;
+
+/** Settings > Skills & MCP (W4-3): AgentToolsSettings, external McpServersSettings, and GlobalSkillsSettings. */
+export declare const SkillsMcpSettingsScreen: ComponentType;
 
 /** Where the GOAT 2 frame is, for v1 code that reads its router location (settings paths, ?instanceId=). */
 export interface V1Location { readonly pathname: string; readonly hash?: string; readonly search?: Readonly<Record<string, unknown>> }
@@ -425,6 +430,9 @@ export declare const V1ThreadComposer: ComponentType<{
   readonly send: ReactNode;
   readonly banner?: ReactNode;
   readonly drawer?: ReactNode;
+  readonly stashBadge?: ReactNode;
+  readonly stashMenu?: ReactNode;
+  readonly footerExtra?: ReactNode;
   /** The thread's runtime mode (card.engine.runtimeMode), or the new thread's. */
   readonly runtimeMode: string;
   /** null: the control is shown but disabled. */
@@ -433,6 +441,107 @@ export declare const V1ThreadComposer: ComponentType<{
   /** The new thread's toolbar under the composer (v1 context strip). */
   readonly contextStrip?: ReactNode;
 }>;
+
+/** Collapsed >= 32KB pasted text pill stored alongside a composer draft (W5-S1). */
+export interface V1LargePasteChip {
+  readonly id: string;
+  readonly text: string;
+  readonly byteLength: number;
+  readonly lineCount: number;
+  readonly createdAt: string;
+  readonly label: string;
+}
+
+/** Persistent stashed prompt entry (W5-S1). */
+export interface V1PromptStashEntry {
+  readonly id: string;
+  readonly createdAt: string;
+  readonly prompt: string;
+  readonly largePastes: ReadonlyArray<V1LargePasteChip>;
+}
+
+/** Imperative handle exposed by V1ComposerEditor (TipTap rich composer core, W5-S1). */
+export interface V1ComposerEditorHandle {
+  readonly focus: () => void;
+  readonly focusAtEnd: () => void;
+  readonly insertText: (text: string) => void;
+  readonly getValue: () => string;
+  readonly setValue: (markdown: string, options?: { readonly focus?: "start" | "end" | false }) => void;
+  readonly isCaretAtVisualEdge: (edge: "start" | "end") => boolean;
+}
+
+/** TipTap rich composer editor component (W5-S1). */
+export declare const V1ComposerEditor: import("react").ForwardRefExoticComponent<
+  {
+    readonly value: string;
+    readonly placeholder: string;
+    readonly ariaLabel?: string;
+    readonly disabled?: boolean;
+    readonly largePastes?: ReadonlyArray<V1LargePasteChip>;
+    readonly className?: string;
+    readonly onChange: (nextValue: string) => void;
+    readonly onSubmit: () => void;
+    readonly onHistoryNavigate?: (direction: "backward" | "forward") => boolean;
+    readonly onStash?: () => boolean;
+    readonly onLargePaste?: (pastedText: string) => void;
+    readonly onRemoveLargePaste?: (id: string) => void;
+    readonly onExpandLargePaste?: (id: string) => void;
+    readonly onPasteFiles?: (files: ReadonlyArray<File>) => void;
+  } & import("react").RefAttributes<V1ComposerEditorHandle>
+>;
+
+/** Prompt Stash badge, drawer menu, and footer stash button (W5-S1). */
+export declare const V1ComposerStashBadge: ComponentType<{
+  readonly count: number;
+  readonly menuOpen: boolean;
+  readonly onToggleMenu: () => void;
+}>;
+export declare const V1ComposerStashMenu: ComponentType<{
+  readonly entries: ReadonlyArray<V1PromptStashEntry>;
+  readonly shortcutLabel: string;
+  readonly onRestore: (entry: V1PromptStashEntry) => void;
+  readonly onDelete: (entry: V1PromptStashEntry) => void;
+  readonly onClose: () => void;
+}>;
+export declare const V1ComposerStashButton: ComponentType<{
+  readonly disabled: boolean;
+  readonly shortcutLabel: string;
+  readonly onStash: () => void;
+}>;
+
+/** Unified thread composer state hook (draft persistence, large pastes, ArrowUp/Down history, Prompt Stash; W5-S1). */
+export declare function useV1ThreadComposerState(input: {
+  readonly threadId: string | null;
+  readonly sideChatDraft?: {
+    readonly draft: string;
+    readonly setDraft: (update: string | ((current: string) => string)) => void;
+  } | null;
+  readonly timelinePrompts?: ReadonlyArray<string>;
+  readonly editorRef: { readonly current: V1ComposerEditorHandle | null };
+  readonly suspended?: boolean;
+}): {
+  readonly draft: string;
+  readonly setDraft: (update: string | ((current: string) => string)) => void;
+  readonly largePastes: ReadonlyArray<V1LargePasteChip>;
+  readonly setLargePastes: (next: ReadonlyArray<V1LargePasteChip>) => void;
+  readonly hasContent: boolean;
+  readonly handleLargePaste: (pastedText: string) => void;
+  readonly removeLargePaste: (chipId: string) => void;
+  readonly expandLargePaste: (chipId: string) => void;
+  readonly buildSubmitPayload: (textOverride?: string) => string;
+  readonly snapshotForSend: () => { readonly text: string; readonly largePastes: ReadonlyArray<V1LargePasteChip> };
+  readonly restoreAfterFailedSend: (snapshot: { readonly text: string; readonly largePastes: ReadonlyArray<V1LargePasteChip> }) => void;
+  readonly clearAfterSend: (sentText: string, sentPastes?: ReadonlyArray<V1LargePasteChip>) => void;
+  readonly recordSent: (prompt: string) => void;
+  readonly navigateHistory: (direction: "backward" | "forward") => boolean;
+  readonly stashEntries: ReadonlyArray<V1PromptStashEntry>;
+  readonly stashMenuOpen: boolean;
+  readonly setStashMenuOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
+  readonly stashShortcutLabel: string;
+  readonly stashCurrentDraft: () => boolean;
+  readonly restoreStashEntry: (entry: V1PromptStashEntry) => void;
+  readonly deleteStashEntry: (entry: V1PromptStashEntry) => void;
+};
 
 /** The needs-you inbox from v1 (lane F, gap G6; structure/71): v1's DecisionInbox page, its sidebar row, the summary count. */
 /** A bot's answer drawn by v1's ChatMarkdown, as the thread timeline draws an assistant message (gap G8); brings its own [data-v1] boundary. */
@@ -595,6 +704,8 @@ export declare const V1FleetScreen: ComponentType<{
   readonly alerts?: ReactNode;
 }>;
 /** The Machines sidebar beside Fleet (Paper M7): search, Overview, This Mac, Your machines, Cloud, Machine settings…. */
+/** v1's QR renderer (components/ui/qr-code.tsx, vendored Nayuki encoder): Settings › Machines' Pair a device. */
+export declare const V1QRCodeSvg: ComponentType<{ readonly value: string; readonly size?: number; readonly level?: "L" | "M" | "Q" | "H"; readonly marginSize?: number; readonly title?: string }>;
 export declare const V1FleetSidebar: ComponentType<{
   readonly snapshot: import("@goat2/contracts-rs").FleetSnapshot | null;
   readonly live: boolean;

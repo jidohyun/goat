@@ -389,14 +389,34 @@ if ! RUST_TEST_THREADS="${RUST_TEST_THREADS:-4}" cargo test --workspace --locked
   exit 1
 fi
 
-echo "==> goat2-host, goat2-acp-mcp-bridge (cargo build --release)"
+# macOS real-watcher check (owner 2026-11-30): the real-FSEvents append test is #[ignore] on macOS by
+# default (FSEvents timing is machine-dependent), so the Dev gate runs it explicitly on its build Mac and a
+# real FSEvents regression still blocks the install. --include-ignored runs it ignored or not, and exactly
+# one test must pass, so a renamed or missing test fails here instead of passing with nothing run.
+FSEVENTS_TEST="files::tests::an_append_to_a_file_in_an_open_folder_is_reported_and_a_read_is_not"
+echo "==> checks: macOS real FSEvents ($FSEVENTS_TEST)"
+FSEVENTS_OUT="$(cargo test --locked -p goat2-host --lib "$FSEVENTS_TEST" -- --exact --include-ignored 2>&1)" || {
+  printf '%s\n' "$FSEVENTS_OUT" | tail -n 30 >&2
+  echo "the macOS real-FSEvents test failed on $BRANCH $COMMIT: not building $APP_NAME" >&2
+  exit 1
+}
+grep -q 'test result: ok. 1 passed' <<<"$FSEVENTS_OUT" || {
+  printf '%s\n' "$FSEVENTS_OUT" | tail -n 10 >&2
+  echo "the macOS real-FSEvents test did not run exactly once ($FSEVENTS_TEST renamed?): not building $APP_NAME" >&2
+  exit 1
+}
+
+echo "==> goat2-host, goat2-acp-mcp-bridge, goat2-screen-cell (cargo build --release)"
 # GOAT2_BUILD_COMMIT stamps `goat2-host version` (host.json "version"), so the app can tell a
 # running service host of another build from its own (lane R-L, PRD /lifecycle).
-GOAT2_BUILD_COMMIT="$SHA" cargo build --release --locked -p goat2-host -p goat2-acp-mcp-bridge
+GOAT2_BUILD_COMMIT="$SHA" cargo build --release --locked -p goat2-host -p goat2-acp-mcp-bridge -p goat2-screen-cell
 HOST_BIN="$REPO/target/release/goat2-host"
 # Lane P2-B: ACP agents reach GOAT tools through this stdio<->HTTP MCP proxy; the ACP driver looks
 # for it beside the running goat2-host.
 BRIDGE_BIN="$REPO/target/release/goat2-acp-mcp-bridge"
+# Lane P3-S: the per-thread screen-cell child (goat_screen_run); the host resolves it beside goat2-host
+# and answers "screen runtime unavailable" without it. Same cargo profile as the host.
+SCREEN_CELL_BIN="$REPO/target/release/goat2-screen-cell"
 
 echo "==> apps/web (vite build)"
 pnpm --filter @goat2/web build
@@ -408,14 +428,11 @@ pnpm --filter @goat2/desktop build
 (cd apps/desktop && node --test src/preview/secretRedactionDist.test.ts)
 # Lane P2-S: the SDK engine helper (Cursor, OpenCode, Muse) ships as package.json + dist/ +
 # production node_modules with the SDKs unbundled (the Cursor SDK loads Webpack chunks and native
-# modules from disk). pnpm deploy --prod gives that tree without the workspace dev dependencies.
-echo "==> apps/engine-helper (tsc, pnpm deploy --prod)"
-rm -rf apps/engine-helper/dist
-pnpm --filter @goat2/engine-helper build
+# modules from disk). scripts/stage-engine-helper.sh makes that tree slim: one effect, no pnpm hash
+# layout, no .map/.d.ts/src/docs, and a size budget (PRD part2/engine-helper-size.md).
+echo "==> apps/engine-helper (tsc, pnpm deploy --prod, prune)"
 HELPER_DEPLOY="$REPO/build/engine-helper-deploy"
-rm -rf "$HELPER_DEPLOY"
-pnpm --filter @goat2/engine-helper deploy --prod "$HELPER_DEPLOY"
-[[ -f "$HELPER_DEPLOY/dist/main.js" ]] || { echo "engine helper build has no dist/main.js" >&2; exit 1; }
+"$REPO/scripts/stage-engine-helper.sh" "$HELPER_DEPLOY"
 
 # Lane P3-T terminal: herdr-core `hc`, run by goat2-host (terminal::paths looks beside goat2-host,
 # so Contents/Resources/bin/hc). The release tarball is fetched by URL and must match this SHA-256,
@@ -506,6 +523,11 @@ done
 RES="$APP/Contents/Resources"
 rm -f "$RES/default_app.asar"
 mkdir -p "$RES/app" "$RES/bin"
+# App icon: the GOAT bot head (assets/goat2, owner 2026-11-30), not Electron's default.
+cp assets/goat2/goat2.icns "$RES/goat2.icns"
+rm -f "$RES/electron.icns"
+plist "Set :CFBundleIconFile goat2.icns" "$INFO"
+cp assets/goat2/goat2-512.png "$RES/app/icon.png"
 cp -R apps/desktop/dist "$RES/app/dist"
 cp -R apps/web/dist "$RES/app/web"
 cat > "$RES/app/package.json" <<EOF
@@ -516,6 +538,7 @@ cat > "$RES/app/build-info.json" <<EOF
 EOF
 cp "$HOST_BIN" "$RES/bin/goat2-host"
 cp "$BRIDGE_BIN" "$RES/bin/goat2-acp-mcp-bridge"
+cp "$SCREEN_CELL_BIN" "$RES/bin/goat2-screen-cell"
 install -m 755 "$HC_STAGE/herdr-core" "$RES/bin/hc"
 mkdir -p "$RES/herdr-core"
 cp "$HC_STAGE/LICENSE" "$HC_STAGE/THIRD-PARTY-NOTICES" "$RES/herdr-core/"
@@ -552,6 +575,9 @@ BRIDGE_CHECK="$(env -i "$RES/bin/goat2-acp-mcp-bridge" </dev/null 2>&1 || true)"
 HC_CHECK="$(env -i "$RES/bin/hc" --version 2>&1 || true)"
 [[ "$HC_CHECK" == "hc $HC_VERSION" ]] \
   || { echo "the bundled hc reports '$HC_CHECK', expected 'hc $HC_VERSION': not installing $APP_NAME" >&2; exit 1; }
+# The screen-cell child must sit beside goat2-host, executable and signed with the bundle.
+[[ -x "$RES/bin/goat2-screen-cell" ]] && codesign --verify --strict "$RES/bin/goat2-screen-cell" \
+  || { echo "the bundled goat2-screen-cell is missing or unsigned: not installing $APP_NAME" >&2; exit 1; }
 
 if [[ -n "$BUILD_SHA" && -n "$OUT_TAG" ]]; then
   HANDOVER="$HOME/$OUT_ROOT/$OUT_TAG"

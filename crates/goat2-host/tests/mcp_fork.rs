@@ -10,7 +10,7 @@ use goat2_host::api::{
     Caller, McpHost, SurfaceResult, ThreadForkArgs, ThreadMergeBackArgs, WsHost,
 };
 use goat2_host::core::{Host, HostOptions};
-use goat2_host::engine::fake::{FakeEngine, FakeScript};
+use goat2_host::engine::fake::{FakeCall, FakeEngine, FakeScript};
 use goat2_host::stall::StallRecorder;
 use goat2_host::store::{LaneAStore, ThreadStore};
 
@@ -22,7 +22,11 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
-    harness_with_script(FakeScript::default()).await
+    harness_with_script(FakeScript {
+        auto_finish: false,
+        ..FakeScript::default()
+    })
+    .await
 }
 
 async fn harness_with_script(script: FakeScript) -> Harness {
@@ -142,8 +146,38 @@ async fn harness_with_script(script: FakeScript) -> Harness {
     }
 }
 
+async fn live_caller(t: &Harness, id: &ThreadId) -> Caller {
+    let frame = serde_json::from_value(serde_json::json!({
+        "type":"send_input", "reqId":"live", "clientRequestId":format!("live-{id}"),
+        "threadId":id, "text":"go", "mode":"followup"
+    }))
+    .unwrap();
+    t.host.command(frame).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let token = t.fake.calls().into_iter().find_map(|call| match call {
+                FakeCall::Start {
+                    thread_id,
+                    mcp_token,
+                    ..
+                } if &thread_id == id => Some(mcp_token),
+                _ => None,
+            });
+            if let Some(grant) = token.as_deref().and_then(|token| t.host.grant(token))
+                && let Ok(caller) = t.host.caller(&grant).await
+            {
+                break caller;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
 fn caller(id: &ThreadId) -> Caller {
     Caller {
+        process_generation: 1,
         thread_id: id.clone(),
         run_id: RunId::new("run"),
         kind: ThreadKind::User,
@@ -172,14 +206,25 @@ async fn fork_accepts_latest_stable_and_explicit_run() {
         driver: EngineDriver::Codex,
         id: "native-target".into(),
     }));
-    let who = caller(&t.source);
-    let latest = value(t.host.thread_fork(&who, fork_args("latest")).await);
+    let who = live_caller(&t, &t.source).await;
+    let latest = value(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            t.host.thread_fork(&who, fork_args("latest")),
+        )
+        .await
+        .unwrap(),
+    );
     let mut explicit = fork_args("explicit");
     explicit.source_point = goat2_host::api::MergeBackSourcePoint::Run {
         run_id: "run".into(),
     };
+    explicit.title = Some("  Example fork  ".into());
     let run = value(t.host.thread_fork(&who, explicit).await);
     assert_ne!(latest["threadId"], run["threadId"]);
+    // Stored trimmed, as v1's TrimmedNonEmptyString decodes it.
+    let fork = ThreadId::new(run["threadId"].as_str().unwrap());
+    assert_eq!(t.host.store().card(&fork).unwrap().title, "Example fork");
     let mut missing = fork_args("missing");
     missing.source_point = goat2_host::api::MergeBackSourcePoint::Run {
         run_id: "missing".into(),
@@ -197,7 +242,7 @@ async fn fork_scope_replay_and_caller_key_namespace() {
         driver: EngineDriver::Codex,
         id: "native-target".into(),
     }));
-    let caller = caller(&t.source);
+    let caller = live_caller(&t, &t.source).await;
     let before = t.host.store().cards().len();
     let first = value(t.host.thread_fork(&caller, fork_args("shared")).await);
     let second = value(t.host.thread_fork(&caller, fork_args("shared")).await);
@@ -225,7 +270,7 @@ async fn fork_scope_replay_and_caller_key_namespace() {
     }
     match t
         .host
-        .thread_fork(&caller_for(fork_id.as_str()), fork_args("worker"))
+        .thread_fork(&live_caller(&t, &fork_id).await, fork_args("worker"))
         .await
     {
         SurfaceResult::Error { error } => assert_eq!(error.reason, "not_allowed"),
@@ -292,7 +337,7 @@ async fn fork_scope_replay_and_caller_key_namespace() {
         .unwrap();
     let other = value(
         t.host
-            .thread_fork(&caller_for("source-two"), fork_args("shared"))
+            .thread_fork(&live_caller(&t, &source2).await, fork_args("shared"))
             .await,
     );
     assert_ne!(first["threadId"], other["threadId"]);
@@ -379,7 +424,7 @@ async fn merge_back_scope_and_acceptance() {
             },
         )
         .unwrap();
-    let who = caller(&target);
+    let who = live_caller(&t, &target).await;
     let mut args = ThreadMergeBackArgs {
         source_thread_id: Some(child),
         target_thread_id: stranger,
@@ -397,9 +442,117 @@ async fn merge_back_scope_and_acceptance() {
         "not_your_child"
     );
     args.target_thread_id = target.clone();
-    let merged = value(t.host.thread_merge_back(&who, args).await);
+    let merged = value(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            t.host.thread_merge_back(&who, args.clone()),
+        )
+        .await
+        .unwrap(),
+    );
     assert_eq!(merged["threadId"], target.as_str());
     assert!(merged["inputId"].as_str().is_some(), "{merged}");
+    args.client_request_id = "ended-merge".into();
+    let ended = Caller {
+        run_id: "ended".into(),
+        ..who
+    };
+    match t.host.thread_merge_back(&ended, args).await {
+        goat2_host::api::SurfaceResult::Error { error } => {
+            assert_eq!(error.reason, "no_active_run")
+        }
+        other => panic!("ended caller must be refused: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn merge_back_to_child_refuses_ended_caller() {
+    let t = harness().await;
+    let parent = t.source.clone();
+    let card = t.host.store().card(&parent).unwrap();
+    let target = ThreadId::new("merge-child-target");
+    let source = ThreadId::new("merge-child-source");
+    let created = |forked_from| ThreadCreated {
+        kind: ThreadKind::User,
+        title: "child".into(),
+        project_id: None,
+        bot_id: None,
+        parent: Some(goat2_contracts::ParentRef {
+            thread_id: parent.clone(),
+            by_item_id: "item".into(),
+        }),
+        side_chat_of: None,
+        forked_from,
+        engine_ref: None,
+        workspace: None,
+        client_request_id: None,
+        request_hash: None,
+        engine: card.engine.clone(),
+        follow_up_mode: FollowUpMode::Followup,
+    };
+    t.host.store().create(&target, created(None)).unwrap();
+    let target_card = t.host.store().card(&target).unwrap();
+    t.host
+        .store()
+        .create(
+            &source,
+            created(Some(goat2_contracts::ForkedFrom {
+                thread_id: target.clone(),
+                epoch: Some(target_card.epoch),
+                seq: target_card.applied_seq,
+                run_id: None,
+            })),
+        )
+        .unwrap();
+    t.host
+        .store()
+        .append(
+            &source,
+            vec![
+                LogEvent::RunStarted(RunStarted {
+                    run_id: "finished".into(),
+                    input_ids: vec![],
+                    generation: 1,
+                    engine_ref: None,
+                }),
+                LogEvent::RunFinished(RunFinished {
+                    run_id: "finished".into(),
+                    outcome: RunOutcome::Completed,
+                    stopped_by: None,
+                    reason: None,
+                    token_usage: None,
+                }),
+            ],
+        )
+        .unwrap();
+    let caller = live_caller(&t, &parent).await;
+    assert!(t.fake.finish_turn(&parent, "done"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if t.host.store().read_after(&parent, 0).unwrap().iter().any(|line| matches!(&line.event, LogEvent::RunFinished(done) if done.run_id == caller.run_id)) { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.unwrap();
+    let args = ThreadMergeBackArgs {
+        source_thread_id: Some(source),
+        target_thread_id: target.clone(),
+        source_point: goat2_host::api::MergeBackSourcePoint::Run {
+            run_id: "finished".into(),
+        },
+        client_request_id: "ended-to-child".into(),
+    };
+    t.host
+        .authorize_thread_merge_back(&caller, &args)
+        .await
+        .unwrap();
+    match t.host.thread_merge_back(&caller, args).await {
+        SurfaceResult::Error { error } => assert_eq!(error.reason, "no_active_run"),
+        other => panic!("ended caller must be refused: {other:?}"),
+    }
+    assert!(!t.host.store().read_after(&target, 0).unwrap().iter().any(|line| matches!(
+        &line.event, LogEvent::InputAccepted(input) if input.kind == Some(goat2_contracts::InputKind::MergeBack)
+    )));
+    t.host.shutdown().await;
 }
 
 #[tokio::test]
@@ -481,7 +634,11 @@ async fn fork_caps_runtime_mode_at_callers_mode() {
         .unwrap();
     let mut args = fork_args("limited");
     args.thread_id = Some(source);
-    let fork = value(t.host.thread_fork(&caller(&parent), args).await);
+    let fork = value(
+        t.host
+            .thread_fork(&live_caller(&t, &parent).await, args)
+            .await,
+    );
     let target = ThreadId::new(fork["threadId"].as_str().unwrap());
     assert_eq!(
         t.host.store().card(&target).unwrap().engine.runtime_mode,
@@ -500,7 +657,7 @@ async fn fork_refuses_when_four_children_are_busy() {
         driver: EngineDriver::Codex,
         id: "native-budget".into(),
     }));
-    let who = caller(&t.source);
+    let who = live_caller(&t, &t.source).await;
     for i in 0..4 {
         let child = value(
             t.host
@@ -518,6 +675,22 @@ async fn fork_refuses_when_four_children_are_busy() {
     match t.host.thread_fork(&who, fork_args("overflow")).await {
         SurfaceResult::Error { error } => assert_eq!(error.reason, "child_budget"),
         other => panic!("expected child budget refusal: {other:?}"),
+    }
+    assert_eq!(t.host.store().cards().len(), before);
+}
+
+#[tokio::test]
+async fn fork_from_ended_run_has_no_effect() {
+    let t = harness().await;
+    let who = live_caller(&t, &t.source).await;
+    let ended = Caller {
+        run_id: "run:ended".into(),
+        ..who
+    };
+    let before = t.host.store().cards().len();
+    match t.host.thread_fork(&ended, fork_args("ended")).await {
+        SurfaceResult::Error { error } => assert_eq!(error.reason, "no_active_run"),
+        other => panic!("expected ended run refusal: {other:?}"),
     }
     assert_eq!(t.host.store().cards().len(), before);
 }

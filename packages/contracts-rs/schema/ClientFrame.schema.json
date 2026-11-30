@@ -5,6 +5,15 @@
       "pattern": "^(?:/|[A-Za-z]:[/\\\\]|\\\\\\\\)[^\\x00]*$",
       "type": "string"
     },
+    "AgentToolListing": {
+      "description": "What `tools/list` shows agents (v1 `AgentToolListing`, `agentSurface/listing.ts:7-8`).",
+      "enum": [
+        "core",
+        "full",
+        "core_eval"
+      ],
+      "type": "string"
+    },
     "BlobRef": {
       "description": "Where a large body or attachment lives inside the thread folder.",
       "properties": {
@@ -553,6 +562,129 @@
           "required": [
             "op",
             "conversationThreadId"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McpSecretInput": {
+      "description": "Write-only secret value submitted in `UpsertMcpServer`.\n\n`Debug` is redacted and deserialization errors are fixed strings so secret material is never\nprinted or echoed.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Preserve the existing stored secret for this key.",
+          "properties": {
+            "kind": {
+              "const": "keep",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Write a new secret value (or preserve existing when equal to [SECRET_REDACTED]).",
+          "properties": {
+            "kind": {
+              "const": "value",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Store a P3-V [crate::SecretReference] (e.g. `op://...`) for this key.",
+          "properties": {
+            "kind": {
+              "const": "reference",
+              "type": "string"
+            },
+            "reference": {
+              "$ref": "#/$defs/SecretReference"
+            }
+          },
+          "required": [
+            "kind",
+            "reference"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "McpServerInput": {
+      "description": "Write-only external MCP server payload submitted in `ClientFrame::UpsertMcpServer`.\n\n`Debug` redacts all `env` and `headers` values; deserialization failures return a fixed error\nstring so secret inputs are never echoed.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "args": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "command": {
+              "type": "string"
+            },
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "env": {
+              "additionalProperties": {
+                "$ref": "#/$defs/McpSecretInput"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "transport": {
+              "const": "stdio",
+              "type": "string"
+            }
+          },
+          "required": [
+            "transport",
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "default": true,
+              "type": "boolean"
+            },
+            "headers": {
+              "additionalProperties": {
+                "$ref": "#/$defs/McpSecretInput"
+              },
+              "default": {},
+              "type": "object"
+            },
+            "transport": {
+              "const": "http",
+              "type": "string"
+            },
+            "url": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "transport",
+            "url"
           ],
           "type": "object"
         }
@@ -1376,6 +1508,26 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
+      "description": "Subscribe to this machine's paired phones (R-D, docs/design/mesh-phones.md): `phones` with the whole list on\nsubscribe and on every change, `phone_pairing` when a phone is waiting for the person, `phone_pairing_ended`\nfor every pairing's outcome (answered here, answered in another window, expired, full). On every subscribe\n(a reconnect included) the host sends the whole list, then one phone_pairing for each pairing still waiting, so\na client that drops its pending pairings when it subscribes and shows what follows neither loses nor repeats a\ncode; a pairing that ended while the client was away is simply not replayed. Local UI socket\nonly: refused on a Pen-delivered stream (peer or phone). A host that serves no phones answers\n`not_available`; host_status.phones says whether it does.",
+      "properties": {
+        "subId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "subscribe_phones",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "subId"
+      ],
+      "type": "object"
+    },
+    {
       "properties": {
         "subId": {
           "maxLength": 256,
@@ -1394,10 +1546,10 @@
       "type": "object"
     },
     {
-      "description": "Start the inbox feed (structure/71 I-1, v1 `DecisionFeed`): the host sends `inbox` with\nevery open item and again on each change, whole or (with `acceptParts`) in parts.",
+      "description": "Start the inbox feed (structure/71 I-1, v1 `DecisionFeed`): the host sends `inbox` with\nevery open item and again on each change, whole or (with `acceptParts`) in parts.\nA read failure (the host could not read the open items after a bounded retry) sends an\n`error` frame for this `subId` with code `store_error`, and the subscription stays open (C5-30):\nthe client keeps its previous list (dropping an unfinished snapshot, as on any `error` frame),\nthe host keeps retrying while the subscription is open, and the next good list replaces the\nold one. v1 retried a failed read for as long as anyone watched (DecisionFeed.ts:126-136 @\n916b5ccc1b2). The inbox is a whole-list feed, so it can recover in place; the attention feed\nis a cursor feed and ends on such a failure instead.\nApproval handoffs (`RequestKind::Handoff` open requests) are ordinary items in this list: GOAT 2\nhas no separate `handoffs` list or `handoffsTotal` (v1 DecisionInbox.ts:618, capped at 200 by\nopenApprovalHandoffs.ts:14); the list is bounded by parts instead.",
       "properties": {
         "acceptParts": {
-          "description": "`true`: this client understands `inbox` frames with `part` (C5-20; absent-only, null is\ninvalid). Absent or `false`: the host sends every `inbox` frame whole, as before, and\nnever a `part`; an inbox too large for one frame (the host chooses its outgoing message\nlimit; goat2-host uses [crate::limits::WS_MAX_CLIENT_MESSAGE_BYTES]) is never sent and\nnever cut: the subscription gets one `error` frame for this `subId` (code\n`not_available`) and stays open, the client keeps its previous list, and the host sends\nthe whole list again once one fits. A client that wants the list anyway subscribes again\nwith a new `subId` and `acceptParts: true`.",
+          "description": "`true`: this client understands `inbox` frames with `part` (C5-20; absent-only, null is\ninvalid). Absent or `false`: the host sends every `inbox` frame whole, as before, and\nnever a `part`; an inbox too large for one frame (the host chooses its outgoing message\nlimit; goat2-host uses [crate::limits::WS_MAX_CLIENT_MESSAGE_BYTES]) is never sent and\nnever cut: the subscription gets an `error` frame for this `subId` (code\n`not_available`, sent once until a list fits again) and stays open, the client keeps its\nprevious list, and the host sends the whole list again once one fits. A client that\nwants the list anyway unsubscribes and subscribes again with a new `subId` and\n`acceptParts: true`.",
           "type": "boolean"
         },
         "subId": {
@@ -1417,7 +1569,7 @@
       "type": "object"
     },
     {
-      "description": "Start the bot attention feed (structure/71 I-2, v1 channel attention stream): `attention`\nframes carry events whose `sequence` is greater than `afterSequence` (all when absent).\nA sequence never repeats.",
+      "description": "Start the bot attention feed (structure/71 I-2, v1 channel attention stream): `attention`\nframes carry events whose `sequence` is greater than `afterSequence` (all when absent).\nA sequence never repeats and only grows. Numbers may be skipped (after a restart the host\nskips unused reserved numbers), so a missing number alone is not a loss. Events the host no\nlonger keeps (it keeps a bounded recent window) or dropped are reported as an `attention`\nframe's `gap` (C5-22); the host reports one only when an event was really lost past the\nsubscription's position.",
       "properties": {
         "afterSequence": {
           "format": "uint64",
@@ -1724,10 +1876,32 @@
     {
       "description": "Change host settings; absent fields stay as they are. Answered by `command_result`.",
       "properties": {
+        "agentToolListing": {
+          "$ref": "#/$defs/AgentToolListing",
+          "description": "Sets [crate::HostSettings::agent_tool_listing]. Absent leaves it as it is; null is invalid."
+        },
         "clientRequestId": {
           "maxLength": 256,
           "minLength": 1,
           "type": "string"
+        },
+        "disabledBuiltInSkills": {
+          "description": "Sets [crate::HostSettings::disabled_built_in_skills]. Absent leaves it as it is; null is invalid.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "disabledGlobalSkills": {
+          "description": "Sets [crate::HostSettings::disabled_global_skills]. Absent leaves it as it is; null is invalid.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enableAgentThemeWrites": {
+          "description": "Sets [crate::HostSettings::enable_agent_theme_writes]. Absent leaves it as it is; null is invalid.",
+          "type": "boolean"
         },
         "goatBotAlerts": {
           "anyOf": [
@@ -1766,6 +1940,122 @@
         "type",
         "reqId",
         "clientRequestId"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Create or update an external MCP server (W4-3). Secret `env`/`headers` values are write-only,\npersisted in `FileSecretStore` only, digested in the command dedupe cache, and never stored in\n`settings.json` or echoed on `HostFrame::Settings`.",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "server": {
+          "$ref": "#/$defs/McpServerInput"
+        },
+        "type": {
+          "const": "upsert_mcp_server",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "name",
+        "server"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Remove an external MCP server and delete all of its stored secrets from `FileSecretStore`.",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "remove_mcp_server",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "name"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Rescan `<dataDir>/skills` and return the current global skills inventory.",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "rescan_global_skills",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Remove a global skill (`goat:<folder>`) from `<dataDir>/skills` without following symlinks\nand return the updated inventory.",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "remove_global_skill",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "name"
       ],
       "type": "object"
     },
@@ -1987,6 +2277,12 @@
           "$ref": "#/$defs/ItemId"
         },
         "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "runId": {
+          "description": "The run whose `item.completed` to return (C5-27). Item ids can repeat across runs in\nolder logs (ACP before P2-B's fix); pass `runId` to address one turn's item. Absent:\nthe newest `item.completed` with that `itemId`, as before. Absent-only (null invalid),\n1..=256 UTF-16 units like the other client frame ids (serde; the schema's `maxLength`\ncounts code points, so it admits up to 256 supplementary characters that serde refuses).",
           "maxLength": 256,
           "minLength": 1,
           "type": "string"
@@ -2479,6 +2775,35 @@
       "type": "object"
     },
     {
+      "description": "Remove a user-added provider instance (extra account or ACP agent), its stored settings\nand its per-instance credentials. Refused for built-in default instances.",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "instanceId": {
+          "$ref": "#/$defs/ProviderInstanceId"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "delete_provider_instance",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "instanceId"
+      ],
+      "type": "object"
+    },
+    {
       "description": "Start `subscribeCards`. No cursor means \"from the start\".",
       "properties": {
         "after": {
@@ -2563,7 +2888,7 @@
       "type": "object"
     },
     {
-      "description": "Older lines for scroll-back: up to `limit` lines with `seq < before`.",
+      "description": "Older lines for scroll-back: up to `limit` lines with `seq < before`.\nA page also stops before [crate::limits::REPLAY_MAX_BYTES] of encoded lines (v1\nthreadHistoryPaging.ts:16-21 @ 916b5ccc1b2), except that its first line always goes, so a\npage is at most that budget plus one line. Item text above the blob threshold is kept in a\nblob, so a line near [crate::limits::HOST_FRAME_MAX_BYTES] is not expected. If a page's first\nline would still put the page over the cap, the request gets an `error` frame with its\n`reqId` and code `payload_too_large` (C5-28 rule 3). Known limit: scroll-back cannot pass that\nline; nothing is cut or skipped silently.",
       "properties": {
         "before": {
           "format": "uint64",
@@ -3070,6 +3395,45 @@
     },
     {
       "additionalProperties": false,
+      "description": "Browse the host's folders by a typed path (C5-23, P5-U's Add project; v1 `filesystem.browse`,\n`FilesystemBrowseInput` filesystem.ts:29-33 @ 916b5ccc1b2). Closed. `partialPath` and `cwd`\nare trimmed (ECMAScript whitespace, as v1 `TrimmedNonEmptyString`), non-empty and at most\n[crate::limits::BROWSE_PATH_MAX_UTF16] UTF-16 units (serde is authoritative; the schema's\n`maxLength` counts code points before trimming). Answer: `command_result` with\n`directoryBrowse`.\n\nThe host follows v1 `WorkspaceEntries.ts` (`resolveBrowseTarget` :131-155, `browse`\n:245-310): `~`, `~/` and `~\\` expand to the host's home, in `partialPath` and in `cwd`\n(not `~user`); `/` and `\\` are both separators on every host. A relative `partialPath`\n(`.`, `..`, or starting with `./`, `../`, `.\\`, `..\\`) resolves against `cwd`; without\n`cwd` it is refused. GOAT 2: so is a bare name such as `foo` without `cwd` (v1 resolved it\nagainst the server process's folder); with `cwd` it resolves against `cwd`. A `partialPath`\nthat ends in a separator, or is `~`, lists that folder; any other lists its parent, keeping\nnames that start with the last segment of the resolved path, compared case-insensitively\n(no Unicode normalization: a client filters its own results too). Entries starting with `.`\nare listed only when a folder is listed (separator or `~`) or the prefix starts with `.`.\nOnly folders and symlinks to folders are listed: a symlink's target is checked with a 1 s\ntimeout, at most 2 checks at once on the whole host, and a link past that limit or that does\nnot answer is left out. Entries are sorted by name in natural order (case-insensitive, runs\nof digits compared as numbers; GOAT 2's fixed stand-in for v1's `localeCompare` with\n`numeric: true`). A folder the host may not read (EACCES, EPERM) answers an empty list. At\nmost [crate::limits::BROWSE_ENTRIES_MAX] entries are kept, the first in that order, with\n`truncated` set; a client that sees `truncated` while it filters a listed folder itself sends\nthe typed name without the trailing separator, so the host does the filtering.\n\nRefusals (`code` / `reason`; v1 `FilesystemBrowseFailure`): `invalid_request` /\n`windows_path_unsupported` (a Windows `partialPath` on a host that is not Windows; `cwd` is\nnot checked), `failed_precondition` / `current_project_required` (a relative or bare\n`partialPath` without `cwd`), `not_found` / `path_missing` (the folder does not exist; v1's\n`pathMissing` flag on `read_directory_failed`), `failed_precondition` /\n`read_directory_failed` (any other read failure, as the files module refuses an unreadable\nfolder). A message never carries the path. It is a read: the `clientRequestId` is reserved\nwith its arguments (another command or other arguments on it are an `idempotency_conflict`),\nbut each identical frame reads afresh and is never replayed. A host build that does not\nserve it yet answers `unavailable` / `not_available` (passing: a resend runs again once it\ndoes).",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "cwd": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "partialPath": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "browse_directory",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "partialPath"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
       "description": "Read a file of a workspace (lane P3-F; v1 `projects.readFile`, `ProjectReadFileInput`\nproject.ts:454-460 @ 916b5ccc1b2). `relativePath` is relative to `cwd`, or an absolute host\npath as v1 allows for reads (only workspace-relative paths are writable); non-empty, at most\n[crate::limits::WORKSPACE_FILE_PATH_MAX_UTF16] UTF-16 units (serde is authoritative: the JSON\nSchema's `maxLength` counts code points, an accepted residual). `range` (new) reads one page.\nAnswer: `command_result` with `workspaceFile`; a refusal's `error.reason` is a v1\n`ProjectFileFailure` tag (see [CommandError]). As v1: a binary file (a NUL byte) is refused\nwith `binary_file`; text that is not UTF-8 is answered, decoded lossily, with\n`textFormat.encoding` `unsupported`. The answer always fits one frame: the host ends\n`contents` early (`truncated`, `nextOffset` = the next unread byte) rather than exceed it, and\nrefuses with `payload_too_large` when the request id leaves no room for any text. The\n`clientRequestId` is reserved with these arguments (another command or other arguments on it\nare an `idempotency_conflict`), but each identical frame reads the file afresh: never replayed.",
       "properties": {
         "allowMissing": {
@@ -3237,7 +3601,7 @@
       "type": "object"
     },
     {
-      "description": "Watch exactly these open folders of a workspace (lane P3-F). Sending it again with the same\n`subId` replaces the set; `unsubscribe` (or closing the connection) drops every watch. At most\n[crate::limits::WORKSPACE_WATCH_DIRS_MAX] folders. The host answers `workspace_watching` once\nthe new folders are watched, then `workspace_changed` when a folder's listing may differ.",
+      "description": "Watch exactly these open folders of a workspace (lane P3-F). Sending it again with the same\n`subId` replaces the set; `unsubscribe` (or closing the connection) drops every watch. At most\n[crate::limits::WORKSPACE_WATCH_DIRS_MAX] folders. The host answers `workspace_watching` once\nthe new folders are watched, then `workspace_changed` when a folder's listing may differ or a\nfile directly in it was written (its contents and git status; metadata-only changes are not\nreported).",
       "properties": {
         "cwd": {
           "type": "string"
@@ -3379,7 +3743,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "Submit a fork's selected completed run to its direct origin as a system followup.\nAn absent runId selects the latest stable run. Retries use clientRequestId;\nchanging source, target or requested run with the same key conflicts.\nA clientRequestId is honoured for 7 days; after that it is a new request.\nRefusals include `not_allowed` for a source that is not a direct fork, a missing or\nmismatched origin epoch, different projects when both have one, or an archived target.\nOlder forks without an epoch in `ForkedFrom` cannot merge back. A selected source run\nthat is not completed yields `failed_precondition` / `run_not_completed`; a missing\nrequested run yields `failed_precondition` / `run_not_found`, and a source that moved past\nthe selection yields `conflict` / `stale_run`. Other reasons include `thread_not_found`,\n`idempotency_conflict`, `unknown_outcome` when durable keys or reservation fail, and\n`not_available` for a transient preparation failure after its reservation is released.\nStored rejections (missing source or target, lineage, archived target, invalid run) replay\nfor seven days with the same `clientRequestId`; after fixing the cause, such as unarchiving\nthe target, use a fresh ID. Pass-through refusals (`run_not_completed`, `not_found`,\n`invalid_request`, `permission_denied`) are not stored and re-evaluate on retry.\nThe summary can also yield `payload_too_large` or `invalid_request`.",
+      "description": "Submit a fork's selected completed run to its direct origin as a system followup.\nAn absent runId selects the latest stable run. Retries use clientRequestId;\nchanging source, target or requested run with the same key conflicts.\nA clientRequestId is honoured for 7 days; after that it is a new request.\nRefusals include `not_allowed` for a source that is not a direct fork, a missing or\nmismatched origin epoch, different projects when both have one, or an archived target.\nOlder forks without an epoch in `ForkedFrom` cannot merge back. A selected source run\nthat is not completed yields `failed_precondition` / `run_not_completed`; a missing\nrequested run yields `failed_precondition` / `run_not_found`, and a source that moved past\nthe selection yields `conflict` / `stale_run`. Other reasons include `thread_not_found`,\n`idempotency_conflict`, `unknown_outcome` when durable keys or reservation fail, and\n`not_available` for a transient preparation failure after its reservation is released.\nMCP callers receive `failed_precondition` / `no_active_run` if their calling run is no\nlonger active; this refusal is not stored and a retry may run again.\nStored rejections (missing source or target, lineage, archived target, invalid run) replay\nfor seven days with the same `clientRequestId`; after fixing the cause, such as unarchiving\nthe target, use a fresh ID. Pass-through refusals (`run_not_completed`, `not_found`,\n`invalid_request`, `permission_denied`) are not stored and re-evaluate on retry.\nThe summary can also yield `payload_too_large` or `invalid_request`.",
       "properties": {
         "clientRequestId": {
           "maxLength": 256,
@@ -3481,6 +3845,12 @@
               "type": "null"
             }
           ]
+        },
+        "projectId": {
+          "description": "The project the thread belongs to (C5-22, P5-W; v1 `thread.create` `projectId`).\nAbsent-only (null is invalid), same id rule as the MCP inputs' `projectId`. The host\nrefuses an unknown project with `not_found` / `project_not_found` (the reason the\nproject frames use) and an archived one with `failed_precondition` /\n`project_archived` (a GOAT 2 reason, new with this field); when `cwd` is absent the\nthread starts in the project's `workspaceRoot`. The thread records it as\n`thread.created` `projectId`. A host\nbuild without that wiring answers a frame carrying it with `unavailable` /\n`not_available` (passing: a resend with the same `clientRequestId` runs again),\nnever by starting a thread without its project.",
+          "minLength": 1,
+          "pattern": "\\S",
+          "type": "string"
         },
         "reqId": {
           "maxLength": 256,
@@ -4116,6 +4486,104 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
+      "description": "\"Pair a device\" (R-D; R-E's Settings > Machines): a new Pen service invite for this machine, answered by\ncommand_result with value.phoneInvite {inviteId, qr, expiresAt}. It replaces this machine's live invite (one\nat a time; the old QR stops pairing). Code `resource_exhausted`, reason `phones_full` when MAX_PHONES (8)\nphones are listed. The QR text carries the invite secret: local UI socket only (refused on a Pen-delivered\nstream, not an MCP entry), never logged and never echoed. `not_available` (passing) on a host that serves no\nphones. Authority: the person at this machine's local UI (never a Pen-delivered stream or an MCP caller); the host\nlogs it as the local UI's, without the QR. Deduplicated by clientRequestId without keeping the secret for a\nreplay: a resend with the same clientRequestId is refused with code `conflict`, reason\n`invite_already_created` (fixed text, never the QR) and makes no second invite, so the QR already shown stays\nvalid until it expires or a later call replaces it; a client that lost the answer sends a new clientRequestId\nto get a fresh invite (lane C P1). That refusal holds only while the host's dedupe entry for the key lives\n(the cache is bounded and in memory): once it is gone (evicted, or the host restarted) a same-key resend makes\na fresh invite that replaces the earlier one, so the earlier QR stops pairing. The QR is never replayed. A\nclient uses a new clientRequestId for every \"Pair a device\".",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "create_phone_invite",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The person's answer to a phone_pairing after comparing the six-digit code with the phone (R-D). Accept lists\nthe phone (the Pen client list changes and the phone's pairing gets its answer); decline refuses it. Local UI\nsocket only, and only for a pairing still waiting on the current invite. Code `conflict`, reason\n`already_answered` when it was answered (here or in another window); code `not_found`, reason\n`pairing_not_found` when no such pairing waits (expired or replaced); code `resource_exhausted`, reason\n`phones_full` when accepting would list a ninth phone. Every outcome also ends the pairing with\nphone_pairing_ended. Success: command_result with an empty value; deduplicated by clientRequestId.",
+      "properties": {
+        "accept": {
+          "type": "boolean"
+        },
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "pairingId": {
+          "pattern": "^[a-z2-7]{26}$",
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "answer_phone_pairing",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "pairingId",
+        "accept"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Remove phones from this machine (R-D; R-E's row \"Remove\" and \"Revoke all others\" send one frame): each listed\nphone's key leaves the Pen client list in one change and its open streams close at once. A lost phone's revoke\nis this command, and it never fails toward keeping access: the phones are dropped and their streams closed even\nwhen the list cannot be saved, and the save failure is reported after (code `internal`, reason\n`phones_not_saved`). When the Pen node does not take the smaller list (unreachable or refused), the phones are\nstill dropped here and refused by this host's phone router, the host keeps sending the list until the node takes\nit, and the command answers code `unavailable`, reason `phones_not_revoked_at_node`, retryable, passing (a\nresend runs again and reports the node's state then). Ids not listed are ignored (removing is idempotent).\nLocal UI socket only. Success: command_result with an empty value; deduplicated by clientRequestId.",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "phoneIds": {
+          "items": {
+            "pattern": "^[a-z2-7]{26}$",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "remove_phones",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "phoneIds"
+      ],
+      "type": "object"
+    },
+    {
       "properties": {
         "archived": {
           "type": "boolean"
@@ -4209,7 +4677,7 @@
       "type": "object"
     },
     {
-      "description": "Change engine settings or follow-up mode; written as `thread.changed`, applies from the\nnext run.",
+      "description": "Change engine settings or follow-up mode; written as `thread.changed`, applies from the\nnext run.\nOn a started thread, a `modelSelection` on another instance is a provider move (G16): the\nhost writes `provider.switched` and hands the context off (see [crate::ProviderSwitched]),\nonly when `providers.providerHandoff` is true and both instances support it. A move asked\nfor during a run waits until the run ends; a second move while one is pending is refused\nwith `conflict` / `handoff_pending`.",
       "properties": {
         "clientRequestId": {
           "maxLength": 256,

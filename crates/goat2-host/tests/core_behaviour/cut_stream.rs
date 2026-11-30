@@ -321,3 +321,273 @@ async fn stop_keeps_cut_off_answer_reasoning_and_plan_before_run_finished() {
         "live streams cleared"
     );
 }
+
+/// Every ThreadLive message waiting on the receiver.
+fn drained(
+    rx: &mut tokio::sync::broadcast::Receiver<goat2_host::api::ThreadLive>,
+) -> Vec<goat2_host::api::ThreadLive> {
+    let mut out = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        out.push(msg);
+    }
+    out
+}
+
+fn position(
+    msgs: &[goat2_host::api::ThreadLive],
+    what: impl Fn(&goat2_host::api::ThreadLive) -> bool,
+) -> Option<usize> {
+    msgs.iter().position(what)
+}
+
+fn text_done(item: &str) -> impl Fn(&goat2_host::api::ThreadLive) -> bool + '_ {
+    move |m| matches!(m, goat2_host::api::ThreadLive::TextDone { item_id } if item_id.as_str() == item)
+}
+
+fn completed_line(item: &str) -> impl Fn(&goat2_host::api::ThreadLive) -> bool + '_ {
+    move |m| {
+        matches!(m, goat2_host::api::ThreadLive::Line(line)
+        if matches!(&line.event, LogEvent::ItemCompleted(c) if c.item.id.as_str() == item))
+    }
+}
+
+/// A driver's trailing delta after the item completed never starts the item's stream again:
+/// no live text after its item.completed (slice 2 design, condition 1).
+#[tokio::test]
+async fn a_delta_after_the_item_completed_never_starts_its_stream_again() {
+    let t = setup(manual()).await;
+    let (id, turn) = streamed(
+        &t,
+        "late-delta",
+        "g-1",
+        ContentStreamKind::AssistantText,
+        &["first"],
+    )
+    .await;
+    let mut rx = t.host.watch_thread(&id).0;
+    t.fake.emit(
+        &id,
+        EngineEvent::ItemCompleted {
+            turn_id: turn.clone(),
+            item: Box::new(assistant_item(&id, &ItemId::new("g-1"), &turn, "first")),
+            locator: None,
+        },
+    );
+    eventually("completed", || count(&t, &id, "item.completed") == 1).await;
+    assert!(t.fake.content_delta(
+        &id,
+        ItemId::new("g-1"),
+        ContentStreamKind::AssistantText,
+        " and late"
+    ));
+    // A later delta of another item: once it is live, the late one has been handled.
+    assert!(t.fake.content_delta(
+        &id,
+        ItemId::new("g-2"),
+        ContentStreamKind::AssistantText,
+        "next"
+    ));
+    eventually("next streaming", || {
+        t.host
+            .watch_thread(&id)
+            .1
+            .iter()
+            .any(|s| s.item_id.as_str() == "g-2")
+    })
+    .await;
+    assert!(
+        !t.host
+            .watch_thread(&id)
+            .1
+            .iter()
+            .any(|s| s.item_id.as_str() == "g-1"),
+        "the completed item streams again"
+    );
+    let msgs = drained(&mut rx);
+    assert!(
+        !msgs.iter().any(|m| matches!(m, goat2_host::api::ThreadLive::Text { item_id, .. } if item_id.as_str() == "g-1")),
+        "{msgs:?}"
+    );
+}
+
+/// The host ends a stream before it appends the line that ends it: on the live feed the
+/// item's TextDone comes before its item.completed, and at a Stop every open stream's TextDone
+/// comes before the cut item and run.finished; no text of the ended run follows.
+#[tokio::test]
+async fn a_stream_leaves_the_live_set_before_its_ending_line() {
+    let t = setup(manual()).await;
+    let (id, turn) = streamed(
+        &t,
+        "order",
+        "o-1",
+        ContentStreamKind::AssistantText,
+        &["done soon"],
+    )
+    .await;
+    let mut rx = t.host.watch_thread(&id).0;
+    t.fake.emit(
+        &id,
+        EngineEvent::ItemCompleted {
+            turn_id: turn.clone(),
+            item: Box::new(assistant_item(&id, &ItemId::new("o-1"), &turn, "done soon")),
+            locator: None,
+        },
+    );
+    eventually("completed", || count(&t, &id, "item.completed") == 1).await;
+    let msgs = drained(&mut rx);
+    let done = position(&msgs, text_done("o-1")).expect("TextDone");
+    let line = position(&msgs, completed_line("o-1")).expect("item.completed");
+    assert!(done < line, "{msgs:?}");
+
+    assert!(t.fake.content_delta(
+        &id,
+        ItemId::new("o-2"),
+        ContentStreamKind::CommandOutput,
+        "running"
+    ));
+    assert!(t.fake.content_delta(
+        &id,
+        ItemId::new("o-3"),
+        ContentStreamKind::AssistantText,
+        "cut here"
+    ));
+    eventually("streaming", || t.host.watch_thread(&id).1.len() == 2).await;
+    let _ = drained(&mut rx);
+    stop(&t, &id, "stop-order").await;
+    // Deltas of the ended run: dropped.
+    let _ = t.fake.content_delta(
+        &id,
+        ItemId::new("o-3"),
+        ContentStreamKind::AssistantText,
+        " and more",
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let msgs = drained(&mut rx);
+    let finished = position(&msgs, |m| {
+        matches!(m, goat2_host::api::ThreadLive::Line(line)
+        if matches!(line.event, LogEvent::RunFinished(_)))
+    })
+    .expect("run.finished");
+    let cut = position(&msgs, completed_line("o-3")).expect("cut item");
+    for item in ["o-2", "o-3"] {
+        let done = position(&msgs, text_done(item)).expect("TextDone");
+        assert!(done < cut && done < finished, "{item}: {msgs:?}");
+    }
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| matches!(m, goat2_host::api::ThreadLive::Text { .. })),
+        "{msgs:?}"
+    );
+    assert!(t.host.watch_thread(&id).1.is_empty());
+}
+
+/// The item completes while the thread has no live entry yet (no subscriber, no delta so far):
+/// a trailing delta still never starts its stream (slice 2 review P1).
+#[tokio::test]
+async fn a_completed_item_with_no_live_entry_never_streams_on_a_late_delta() {
+    let t = setup(manual()).await;
+    let id = start_user_thread(&t, "late-no-entry", Some("go")).await;
+    eventually("running", || running(&t, &id)).await;
+    let turn = t.fake.active_turn(&id).unwrap();
+    t.fake.emit(
+        &id,
+        EngineEvent::ItemCompleted {
+            turn_id: turn.clone(),
+            item: Box::new(assistant_item(&id, &ItemId::new("n-1"), &turn, "whole")),
+            locator: None,
+        },
+    );
+    eventually("completed", || count(&t, &id, "item.completed") == 1).await;
+    assert!(t.fake.content_delta(
+        &id,
+        ItemId::new("n-1"),
+        ContentStreamKind::AssistantText,
+        " trailing"
+    ));
+    assert!(t.fake.content_delta(
+        &id,
+        ItemId::new("n-2"),
+        ContentStreamKind::AssistantText,
+        "next"
+    ));
+    eventually("next streaming", || {
+        t.host
+            .watch_thread(&id)
+            .1
+            .iter()
+            .any(|s| s.item_id.as_str() == "n-2")
+    })
+    .await;
+    assert!(
+        !t.host
+            .watch_thread(&id)
+            .1
+            .iter()
+            .any(|s| s.item_id.as_str() == "n-1"),
+        "the completed item streams again"
+    );
+}
+
+/// An ACP agent relaunched on its resumed session numbers its turns from 1 again (engine-acp
+/// turn ids `acp-turn-<session>-<n>`), so after an engine exit cut an item off, a later session
+/// can reuse that turn and item id. The later run's own item is stored; the cut-off record of the
+/// dead session does not drop it as a late copy (owner P1, duplicate item ids across runs).
+#[tokio::test]
+async fn a_later_session_reusing_a_cut_off_item_id_keeps_its_own_item() {
+    let t = setup(manual()).await;
+    let (turn, item) = ("acp-turn-s-2", "acp-turn-s-2:assistant:1");
+    t.fake.push_next_turn_result(TurnStartResult::Accepted {
+        turn_id: turn.into(),
+    });
+    let (id, first_turn) = streamed(
+        &t,
+        "reuse-cut",
+        item,
+        ContentStreamKind::AssistantText,
+        &["FIRST ", "RUN"],
+    )
+    .await;
+    assert_eq!(first_turn, turn);
+    assert!(t.fake.crash(&id, "agent exited"));
+    eventually("run 1 ended", || count(&t, &id, "run.finished") == 1).await;
+    assert_eq!(
+        items(&events(&t, &id), item).len(),
+        1,
+        "run 1's cut-off text"
+    );
+
+    // The relaunched agent: a new engine session, the same turn id, the same item id.
+    t.fake.push_turn_result(
+        &id,
+        TurnStartResult::Accepted {
+            turn_id: turn.into(),
+        },
+    );
+    send(&t, &id, "reuse-cut-2", "again", InputMode::Followup).await;
+    eventually("running again", || running(&t, &id)).await;
+    assert_eq!(t.fake.active_turn(&id).as_deref(), Some(turn));
+    t.fake.emit(
+        &id,
+        EngineEvent::ItemCompleted {
+            turn_id: turn.into(),
+            item: Box::new(assistant_item(&id, &ItemId::new(item), turn, "SECOND RUN")),
+            locator: None,
+        },
+    );
+    t.fake.emit(
+        &id,
+        EngineEvent::TurnFinished {
+            turn_id: turn.into(),
+            outcome: TurnOutcome::Done,
+        },
+    );
+    eventually("run 2 ended", || count(&t, &id, "run.finished") == 2).await;
+    let kept = items(&events(&t, &id), item);
+    assert_eq!(kept.len(), 2, "run 2's item stored: {kept:#?}");
+    assert!(matches!(&kept[0].body,
+        TurnItemBody::AssistantMessage { text, .. } if text == "FIRST RUN"));
+    assert!(matches!(&kept[1].body,
+        TurnItemBody::AssistantMessage { text, .. } if text == "SECOND RUN"));
+    assert_ne!(kept[0].run_id, kept[1].run_id);
+}

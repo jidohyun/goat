@@ -181,12 +181,22 @@ Newest at the bottom.
 - **Bots always wear GOAT's own face** (Jun 2026-11-30): every bot avatar on desktop, mobile app and mobile Paper boards is drawn
   with GOAT 1's face engine (`client-runtime/src/goatBot/face.ts`, `faceHead.ts`, `GoatBotFace.tsx`; mobile
   `features/goat-bot/GoatBotFace.tsx` @ 916b5ccc1b2), never initials, emoji or generic avatars.
-- **Desktop thread rows are three lines, like GOAT 1 mobile ThreadListV2** (Jun 2026-11-30, deliberate difference from v1
-  desktop's one-line SidebarThreadRow): line 1 title (one line, ellipsis) with the status/time slot on the right (Working 3m /
-  Waiting / Approval / Input / Done or time; only Input/Approval blue); line 2 one-line preview of the latest answer or of what it
-  waits on; line 3 meta (project icon 15 · branch · machine · provider logo). Same in the sidebar Threads list and the agents
-  list rows. Row paddings/fonts from mobile `thread-list-v2-row-appearance.ts` scaled to desktop.
+- **Thread rows: desktop and mobile are SEPARATE, each GOAT 1's own row as is** (Jun 2026-11-30, 20:45; corrects the
+  same-day "three lines" entry and the "desktop = mobile card" entry, both the owner's mistakes). **Desktop** = GOAT 1 desktop
+  `apps/web/src/components/sidebar/SidebarThreadRow.tsx` `variant="card"` @916b5ccc1b2 (already lifted; variant chosen as v1
+  Sidebar.tsx `resolveNestedRowVariant`): line 1 provider icon, title, hover actions (PR, snooze, settle), blue needs-you dot;
+  line 2 project folder name, origin, PR badge, globe + short device name for remote rows; "▸ N threads" under a parent.
+  **Mobile** = GOAT 1 mobile `ThreadListV2` card (thread-list-v2-items.tsx) as is, with one deliberate change (Jun 20:55): the
+  status slot is icon-only like desktop (spinner for working, v1 desktop's icons for waiting/failed/done; no 'Working 3m' text,
+  no live duration); visible text stays only for Approval and Input, as on desktop. The two rows differ, but are equally simple.
+  Neither gets a preview line or extra badges.
 - **Home gets a "Now" strip on top** (owner decision on Jun's "홈은 위에 하나 더", 2026-11-30): above the pinned bots on the
   desktop bot home and the mobile Bots tab, one row of up to 3 compact cards across all machines: things that need you first
   (blue dot, the question in one line, Answer), then running threads (live "Working 3m", machine, provider logo). Tap opens it.
   Hidden when nothing needs you and nothing runs. No new data: it reads the existing cards/inbox feeds.
+- **Model picker lists the whole catalog** (owner 2026-11-30, from Jun's screenshot of picker v2 showing only the selected
+  rail provider's models): with an empty search the list holds every enabled provider's models in one scrolling list, a
+  header per provider in rail order (Favorites first, then providers; a locked-out provider only when it needs sign-in).
+  A rail icon jumps to its section and the rail selection follows the scroll position; search filters across every
+  section, still a header per provider; arrow keys move through the whole list. The provider lock, the current model's
+  check, stars, the effort column and the speed row stay as before. `apps/web/src/providers/ModelChip.tsx`.

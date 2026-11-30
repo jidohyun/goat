@@ -34,8 +34,17 @@ fn guards() -> GuardOptions {
 
 /// A host with test options changed by \`change\`.
 async fn setup_opts(change: impl FnOnce(&mut HostOptions)) -> T {
+    setup_prepared(|_| {}, change).await
+}
+
+/// A host whose data folder `prep` changed before it opened.
+async fn setup_prepared(
+    prep: impl FnOnce(&std::path::Path),
+    change: impl FnOnce(&mut HostOptions),
+) -> T {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
+    prep(&path);
     let (store, _) = LaneAStore::open(&path).unwrap();
     let stall = StallRecorder::open(&path).unwrap();
     let fake = FakeEngine::new(FakeScript {
@@ -82,6 +91,21 @@ async fn setup() -> T {
 }
 
 async fn setup_with(steering: bool) -> T {
+    setup_steering_opts(steering, |_| {}).await
+}
+
+/// Guard timers far beyond the test: no host line can land on a loaded machine (for tests that
+/// are not about the timers).
+fn quiet(o: &mut HostOptions) {
+    o.bot_guards.ack_after = Duration::from_secs(300);
+    o.bot_guards.fixed_after = Duration::from_secs(600);
+}
+
+async fn setup_quiet() -> T {
+    setup_opts(quiet).await
+}
+
+async fn setup_steering_opts(steering: bool, change: impl FnOnce(&mut HostOptions)) -> T {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
     let (store, _) = LaneAStore::open(&path).unwrap();
@@ -93,13 +117,9 @@ async fn setup_with(steering: bool) -> T {
     if !steering {
         fake.without_steering();
     }
-    let host = Host::open(
-        options(path, 1),
-        Arc::new(store),
-        Arc::new(fake.clone()),
-        stall,
-    )
-    .unwrap();
+    let mut opts = options(path, 1);
+    change(&mut opts);
+    let host = Host::open(opts, Arc::new(store), Arc::new(fake.clone()), stall).unwrap();
     host.set_mcp_url("http://127.0.0.1:1/mcp".into());
     host.start(&[]).await.unwrap();
     T { host, fake, dir }
@@ -679,7 +699,7 @@ async fn the_first_turn_of_a_bot_session_carries_the_brief() {
 
 #[tokio::test]
 async fn notes_are_in_the_brief_and_a_changed_note_rotates_the_session() {
-    let t = setup().await;
+    let t = setup_quiet().await;
     let (b, id) = bot(&t);
     let path = notes::notes_path(t.dir.path(), b.bot_id.as_str());
     notes::append(&path, "The person's name is Jun", "2026-11-28", None, None).unwrap();
@@ -800,7 +820,7 @@ async fn hello_gets_one_answer_and_the_first_turn_carries_the_brief() {
 
 #[tokio::test]
 async fn ack_first_then_result_and_no_second_ack() {
-    let t = setup().await;
+    let t = setup_quiet().await;
     let (_, id) = bot(&t);
     say(&t, &id, "fix-1", "fix the tests in this repo").await;
     eventually("running", || running(&t, &id)).await;
@@ -912,6 +932,36 @@ async fn a_message_during_a_bot_turn_is_steered_in_when_the_engine_can() {
             .any(|c| matches!(c, FakeCall::Steer { thread_id, .. } if thread_id == &id))
     })
     .await;
+    // The engine is told the message arrived mid-turn; the log keeps the person's words.
+    let steered = t
+        .fake
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            FakeCall::Steer {
+                thread_id, texts, ..
+            } if thread_id == id => Some(texts),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        steered,
+        [format!(
+            "{}\n\nalso, what time is it?",
+            goat2_host::bot::STEERED_MESSAGE
+        )]
+    );
+    assert!(
+        t.host
+            .store()
+            .read_after(&id, 0)
+            .unwrap()
+            .iter()
+            .any(|l| matches!(
+                &l.event,
+                LogEvent::InputAccepted(i) if i.text == "also, what time is it?"
+            ))
+    );
     // Each message gets its own ack and its own result in the same run, oldest first.
     let me = caller(&t, &id).await;
     for (kind, text) in [
@@ -941,24 +991,28 @@ async fn a_message_during_a_bot_turn_is_steered_in_when_the_engine_can() {
 
 #[tokio::test]
 async fn without_steering_a_queued_message_gets_the_queued_line_at_20s() {
-    let t = setup_with(false).await;
+    // The 20 s line is the subject (300 ms here); the 55 s line stays out of the way on a loaded
+    // machine.
+    let t = setup_steering_opts(false, |o| {
+        o.bot_guards.fixed_after = Duration::from_secs(600);
+    })
+    .await;
     let (_, id) = bot(&t);
     say(&t, &id, "q-1", "start the long thing").await;
     eventually("running", || running(&t, &id)).await;
-    let me = caller(&t, &id).await;
-    assert!(
-        send_to_user(&t, &me, NotifyKind::Ack, "Starting.")
-            .await
-            .is_ok()
-    );
     say_default(&t, &id, "q-2", "and another thing").await;
-    eventually("queued line", || notified(&t, &id).len() == 2).await;
-    let sent = notified(&t, &id);
+    // Decided by the line itself: the first message's own guard may write its line too on a
+    // loaded machine, so the count is not the signal.
+    let queued = |t: &T| {
+        notified(t, &id)
+            .into_iter()
+            .find(|n| n.text.contains("finish the one before it"))
+    };
+    eventually("queued line", || queued(&t).is_some()).await;
     assert!(
-        sent[1].text.contains("finish the one before it"),
-        "{sent:?}"
+        queued(&t).unwrap().run_id.is_none(),
+        "the queued message is in no run"
     );
-    assert!(sent[1].run_id.is_none());
     assert!(
         !t.fake
             .calls()
@@ -1236,9 +1290,16 @@ async fn an_ack_in_the_start_window_is_the_messages_receipt() {
     );
 }
 
+/// v1 ChannelSessionFirst observe: the session's first message, once a work step follows it, is
+/// the person's ack (source session); the 20 s line never comes, a later goat_send_to_user ack
+/// is already_sent, and the final answer leaves out the line the person already read.
 #[tokio::test]
-async fn commentary_counts_as_answering_like_v1() {
-    let t = setup().await;
+async fn the_sessions_first_message_before_work_is_its_ack_like_v1() {
+    let t = setup_opts(|o| {
+        o.bot_guards.ack_after = Duration::from_secs(300);
+        o.bot_guards.fixed_after = Duration::from_secs(600);
+    })
+    .await;
     let (_, id) = bot(&t);
     say(&t, &id, "cm-1", "check the build").await;
     eventually("running", || running(&t, &id)).await;
@@ -1255,19 +1316,126 @@ async fn commentary_counts_as_answering_like_v1() {
             locator: None,
         },
     );
+    assert_eq!(goat2_host::bot::guards::owed(&t.host), 1, "not sealed yet");
     t.fake.emit(&id, command_item(&t, &id, "cargo build"));
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    // Decided by source, not by time: on a loaded machine the sleep can pass the 55 s (here
-    // 900 ms) mark, so the fixed line may already be there; the 20 s progress line never is.
-    assert!(
-        notified(&t, &id)
-            .iter()
-            .all(|n| n.source != Some(goat2_contracts::NotificationSource::Fallback)),
-        "no 20 s line while answering: {:?}",
-        notified(&t, &id)
+    eventually("the session's line", || !notified(&t, &id).is_empty()).await;
+    let sent = notified(&t, &id);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].kind, NotifyKind::Ack);
+    assert_eq!(sent[0].text, "Let me look.");
+    assert_eq!(
+        sent[0].source,
+        Some(goat2_contracts::NotificationSource::Session)
     );
-    eventually("fixed line", || !notified(&t, &id).is_empty()).await;
-    assert_eq!(notified(&t, &id)[0].text, SESSION_WORKING);
+    assert_eq!(goat2_host::bot::guards::owed(&t.host), 0);
+    let me = caller(&t, &id).await;
+    let again = send_to_user(&t, &me, NotifyKind::Ack, "Checking the build.").await;
+    assert!(
+        matches!(again, SurfaceResult::Error { ref error } if error.reason == "already_sent"),
+        "{again:?}"
+    );
+    t.fake.finish_turn(&id, "Let me look. The build passes.");
+    eventually("result", || notified(&t, &id).len() == 2).await;
+    let result = &notified(&t, &id)[1];
+    assert_eq!(result.kind, NotifyKind::Result);
+    assert_eq!(result.text, "The build passes.");
+}
+
+/// A session that acked through goat_send_to_user first: its later first message is not a
+/// second ack.
+#[tokio::test]
+async fn an_ack_sent_by_tool_is_not_repeated_by_the_first_message() {
+    let t = setup_opts(|o| {
+        o.bot_guards.ack_after = Duration::from_secs(300);
+        o.bot_guards.fixed_after = Duration::from_secs(600);
+    })
+    .await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "cm-2", "check the build").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    assert!(
+        send_to_user(&t, &me, NotifyKind::Ack, "Checking the build.")
+            .await
+            .is_ok()
+    );
+    let turn_id = t.fake.active_turn(&id).unwrap();
+    let note = assistant_item(
+        &id,
+        &ItemId::new("c-2"),
+        &turn_id,
+        "Running cargo build now.",
+    );
+    t.fake.emit(
+        &id,
+        EngineEvent::ItemCompleted {
+            turn_id,
+            item: Box::new(note),
+            locator: None,
+        },
+    );
+    t.fake.emit(&id, command_item(&t, &id, "cargo build"));
+    t.fake.finish_turn(&id, "The build passes.");
+    eventually("result", || notified(&t, &id).len() == 2).await;
+    let sent = notified(&t, &id);
+    assert_eq!(sent[0].text, "Checking the build.");
+    assert_eq!(sent[1].kind, NotifyKind::Result);
+}
+
+/// Lane E: the publish hook passes on only a bot session thread's items; a burst of completed
+/// items on a worker thread copies and sends nothing.
+#[tokio::test]
+async fn only_bot_session_items_reach_the_first_message_observer() {
+    use goat2_host::bot::guards::seen_batches;
+    let t = setup_quiet().await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "ob-1", "start one").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    let worker = start_worker(&t, &me, "Work").await;
+    eventually("worker running", || running(&t, &worker)).await;
+    let before = seen_batches(&t.host);
+    for i in 0..20 {
+        let turn_id = t.fake.active_turn(&worker).unwrap();
+        let mut item = assistant_item(&worker, &ItemId::new(format!("w-{i}")), &turn_id, "");
+        item.body = TurnItemBody::CommandExecution {
+            input: format!("step {i}"),
+            command_actions: None,
+            output: None,
+            output_omitted: None,
+            output_indicates_failure: None,
+            exit_code: Some(0),
+        };
+        t.fake.emit(
+            &worker,
+            EngineEvent::ItemCompleted {
+                turn_id,
+                item: Box::new(item),
+                locator: None,
+            },
+        );
+    }
+    eventually("worker items stored", || {
+        t.host
+            .store()
+            .read_after(&worker, 0)
+            .unwrap()
+            .iter()
+            .filter(|l| matches!(l.event, LogEvent::ItemCompleted(_)))
+            .count()
+            >= 20
+    })
+    .await;
+    assert_eq!(
+        seen_batches(&t.host),
+        before,
+        "nothing from a worker thread"
+    );
+    t.fake.emit(&id, command_item(&t, &id, "ls"));
+    eventually("the bot's item is passed on", || {
+        seen_batches(&t.host) > before
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1822,6 +1990,74 @@ async fn a_bot_lists_and_answers_its_workers_decision() {
     );
 }
 
+/// C5-21 (lane E): decision.list and decision.read return clamped items, but the parent can
+/// still answer with an option the clamp left out (answers are checked against the full item).
+#[tokio::test]
+async fn an_option_beyond_the_wire_clamp_is_listed_cut_but_still_answerable() {
+    let t = setup().await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "cl-1", "plan it").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    let worker = start_worker(&t, &me, "Pick one").await;
+    eventually("worker running", || running(&t, &worker)).await;
+    let wme = caller(&t, &worker).await;
+    let mut ask = decision_args("Which of 25?");
+    ask.options = (0..25)
+        .map(|i| goat2_contracts::DecisionOption {
+            id: format!("o{i}"),
+            label: format!("Option {i}"),
+            consequence: String::new(),
+        })
+        .collect();
+    assert!(matches!(
+        t.host.request_ask(&wme, ask).await,
+        SurfaceResult::NeedsHuman { .. }
+    ));
+    let items = listed(&t, &me).await;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["truncated"], true);
+    assert_eq!(
+        items[0]["options"].as_array().unwrap().len(),
+        goat2_contracts::limits::DECISION_OPTIONS_MAX
+    );
+    let item_id = items[0]["id"].as_str().unwrap().to_owned();
+    let read = t
+        .host
+        .decision_read(
+            &me,
+            goat2_host::bot::decisions::DecisionReadArgs {
+                id: item_id.clone(),
+            },
+        )
+        .await;
+    let SurfaceResult::Ok { value, .. } = read else {
+        panic!("{read:?}")
+    };
+    assert_eq!(value["item"]["truncated"], true);
+    assert!(
+        !value["item"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["id"] == "o24")
+    );
+    let done = t
+        .host
+        .decision_answer(
+            &me,
+            goat2_contracts::DecisionAnswerInput {
+                id: item_id,
+                option_id: Some("o24".into()),
+                answers: None,
+                decision: None,
+                reason: "the last one".into(),
+            },
+        )
+        .await;
+    assert!(done.is_ok(), "{done:?}");
+}
+
 #[tokio::test]
 async fn a_dismissed_bot_ask_tells_the_bot_it_was_withdrawn() {
     let t = setup().await;
@@ -1978,6 +2214,128 @@ async fn an_unanswered_routed_item_goes_to_the_person_when_the_bots_turn_ends() 
     }
 }
 
+/// Routed to the parent at open; when a person lowers the parent's mode below the worker's while
+/// the wake is live, the item is the person's at once (decisions review round 1, finding 3).
+#[tokio::test]
+async fn a_parent_whose_mode_drops_below_the_workers_hands_the_item_to_the_person() {
+    let t = setup().await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "md-1", "go").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    let worker = start_worker(&t, &me, "Do it").await;
+    eventually("worker running", || running(&t, &worker)).await;
+    let wme = caller(&t, &worker).await;
+    t.host.request_ask(&wme, decision_args("Ship today?")).await;
+    eventually("routed to the bot", || {
+        t.host.store().read_after(&id, 0).unwrap().iter().any(|l| {
+            matches!(&l.event, LogEvent::InputAccepted(i) if i.text.contains("asked you to decide"))
+        })
+    })
+    .await;
+    assert_eq!(listed(&t, &me).await[0]["routedTo"], "parent");
+    command(&t, serde_json::json!({
+        "type": "change_thread", "reqId": "r", "clientRequestId": "md-2", "threadId": id, "runtimeMode": "auto",
+    })).await.unwrap();
+    let items = listed(&t, &me).await;
+    assert_eq!(items[0]["routedTo"], "person", "{}", items[0]);
+}
+
+/// A worker's ask whose route was never written (the host stopped before the routing task ran)
+/// gets its route at the next start; the wake is the same idempotent input, never a second one.
+#[tokio::test]
+async fn an_open_worker_ask_without_a_route_is_routed_again_at_start() {
+    use goat2_host::bot::routing;
+    let t = setup().await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "rr-1", "go").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    let worker = start_worker(&t, &me, "Do it").await;
+    eventually("worker running", || running(&t, &worker)).await;
+    let wme = caller(&t, &worker).await;
+    t.host.request_ask(&wme, decision_args("Ship today?")).await;
+    let item = loop {
+        if let Some(i) = listed(&t, &me).await.first() {
+            break i["id"].as_str().unwrap().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    eventually("routed", || routing::route(&t.host, &item).is_some()).await;
+    let wakes = |t: &T| {
+        t.host
+            .store()
+            .read_after(&id, 0)
+            .unwrap()
+            .iter()
+            .filter(|l| matches!(&l.event, LogEvent::InputAccepted(i) if i.text.contains("asked you to decide")))
+            .count()
+    };
+    assert_eq!(wakes(&t), 1);
+    t.fake.finish_turn(&id, "Working.");
+    eventually("wake turn", || {
+        running(&t, &id) && t.fake.turn_texts(&id).len() >= 2
+    })
+    .await;
+    t.fake.finish_turn(&id, "Waiting.");
+    eventually("bot idle again", || !running(&t, &id)).await;
+    // As if the routing task never ran: no route on disk (nothing routes again before restart).
+    let routes = t.dir.path().join("decision-routes.json");
+    eventually("route on disk", || {
+        std::fs::read_to_string(&routes).is_ok_and(|s| s.contains(&item))
+    })
+    .await;
+    std::fs::remove_file(&routes).unwrap();
+    let t = reopen(t).await;
+    eventually("routed again", || routing::route(&t.host, &item).is_some()).await;
+    assert_eq!(wakes(&t), 1, "the wake is not sent twice");
+}
+
+/// The other unrouted case: no wake was ever sent (here the parent's mode was too low at open,
+/// then raised). At the next start the parent is woken once and asked first.
+#[tokio::test]
+async fn an_unrouted_ask_with_no_wake_wakes_the_parent_at_start() {
+    use goat2_host::bot::routing;
+    let t = setup().await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "nw-1", "go").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    let worker = start_worker(&t, &me, "Do it").await;
+    eventually("worker running", || running(&t, &worker)).await;
+    command(&t, serde_json::json!({
+        "type": "change_thread", "reqId": "r", "clientRequestId": "nw-2", "threadId": id, "runtimeMode": "auto",
+    })).await.unwrap();
+    let wme = caller(&t, &worker).await;
+    t.host.request_ask(&wme, decision_args("Ship today?")).await;
+    let item = loop {
+        if let Some(i) = listed(&t, &me).await.first() {
+            break i["id"].as_str().unwrap().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        routing::route(&t.host, &item).is_none(),
+        "too wide for the parent: not routed"
+    );
+    command(&t, serde_json::json!({
+        "type": "change_thread", "reqId": "r", "clientRequestId": "nw-3", "threadId": id, "runtimeMode": "full-access",
+    })).await.unwrap();
+    t.fake.finish_turn(&id, "Working.");
+    eventually("bot idle", || !running(&t, &id)).await;
+    let t = reopen(t).await;
+    eventually("routed at start", || {
+        routing::route(&t.host, &item).is_some()
+    })
+    .await;
+    eventually("the bot is woken", || {
+        t.host.store().read_after(&id, 0).unwrap().iter().any(|l| {
+            matches!(&l.event, LogEvent::InputAccepted(i) if i.text.contains("asked you to decide"))
+        })
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn approvals_never_go_to_the_parent_and_a_wider_worker_needs_the_person() {
     let t = setup().await;
@@ -2037,6 +2395,95 @@ async fn approvals_never_go_to_the_parent_and_a_wider_worker_needs_the_person() 
     );
 }
 
+/// Lane E (v1 DecisionFeed.ts:120 parity): a log that cannot be read makes the inbox an error,
+/// never an item missing its question; a deleted thread is simply gone.
+#[tokio::test]
+async fn an_unreadable_log_makes_the_inbox_an_error_not_a_wrong_item() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = setup_quiet().await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "ie-1", "ask me").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    let mut ask = decision_args("unused");
+    ask.kind = goat2_host::api::AskKind::Question;
+    ask.options = Vec::new();
+    ask.summary = "Which branch?".into();
+    ask.questions = vec![question("branch", &["main", "dev"])];
+    t.host.request_ask(&me, ask).await;
+    eventually("the question is listed", || {
+        goat2_host::bot::decisions::inbox(&t.host).is_ok_and(|read| read.items.len() == 1)
+    })
+    .await;
+    let log = walk(t.dir.path())
+        .into_iter()
+        .find(|p| p.ends_with("goat.jsonl") && p.to_string_lossy().contains(id.as_str()))
+        .expect("the bot thread's log");
+    let mode = std::fs::metadata(&log).unwrap().permissions();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let read = goat2_host::bot::decisions::inbox(&t.host);
+    std::fs::set_permissions(&log, mode).unwrap();
+    assert!(read.is_err(), "an unreadable log is an error: {read:?}");
+}
+
+/// cc-03 P1: a thread the store holds as damaged (its log replaced outside the store) costs only
+/// its own items: the inbox still lists the others and names the damaged thread.
+#[tokio::test]
+async fn a_damaged_thread_does_not_take_the_inbox_down() {
+    let t = setup_quiet().await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "dm-1", "go").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    let question = |summary: &str| {
+        let mut ask = decision_args("unused");
+        ask.kind = goat2_host::api::AskKind::Question;
+        ask.options = Vec::new();
+        ask.summary = summary.into();
+        ask.questions = vec![question("q", &["Yes", "No"])];
+        ask
+    };
+    let worker = start_worker(&t, &me, "Do it").await;
+    eventually("worker running", || running(&t, &worker)).await;
+    let wme = caller(&t, &worker).await;
+    t.host.request_ask(&me, question("Bot's?")).await;
+    t.host.request_ask(&wme, question("Worker's?")).await;
+    eventually("both listed", || {
+        goat2_host::bot::decisions::inbox(&t.host).is_ok_and(|read| read.items.len() == 2)
+    })
+    .await;
+    let log = walk(t.dir.path())
+        .into_iter()
+        .find(|p| p.ends_with("goat.jsonl") && p.to_string_lossy().contains(id.as_str()))
+        .expect("the bot thread's log");
+    // Replaced outside the store: the store quarantines the thread until a restart.
+    std::fs::write(&log, b"").unwrap();
+    let read = goat2_host::bot::decisions::inbox(&t.host).expect("the inbox still reads");
+    let titles: Vec<_> = read.items.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["Worker's?"], "the other thread's item stays");
+    assert_eq!(
+        read.unreadable,
+        std::slice::from_ref(&id),
+        "the damaged thread is named"
+    );
+    // Again: the damage stays, the answer is the same (no all-or-nothing error).
+    let again = goat2_host::bot::decisions::inbox(&t.host).unwrap();
+    assert_eq!((again.items.len(), again.unreadable.len()), (1, 1));
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
 #[tokio::test]
 async fn the_inbox_lists_resend_holds_and_routing_changes_signal_it() {
     let t = setup().await;
@@ -2055,7 +2502,7 @@ async fn the_inbox_lists_resend_holds_and_routing_changes_signal_it() {
         .await
         .unwrap()
         .unwrap();
-    let items = goat2_host::bot::decisions::inbox(&t.host);
+    let items = goat2_host::bot::decisions::inbox(&t.host).unwrap().items;
     assert_eq!(items.len(), 1);
     assert_eq!(
         items[0].routed_to,
@@ -2075,6 +2522,8 @@ async fn the_inbox_lists_resend_holds_and_routing_changes_signal_it() {
     })).await.unwrap();
     eventually("resend listed", || {
         goat2_host::bot::decisions::inbox(&t.host)
+            .unwrap()
+            .items
             .iter()
             .any(|i| i.id.starts_with(&format!("pending:{worker}:resend")))
     })
@@ -2246,7 +2695,7 @@ async fn inbox_items_carry_kind_bot_counted_and_dock() {
     else {
         panic!()
     };
-    let items = goat2_host::bot::decisions::inbox(&t.host);
+    let items = goat2_host::bot::decisions::inbox(&t.host).unwrap().items;
     let item = items.iter().find(|i| i.title == "Mine?").unwrap();
     assert_eq!(item.kind, Some(goat2_contracts::RequestKind::Decision));
     assert_eq!(item.bot_id.as_ref(), Some(&b.bot_id));
@@ -2338,7 +2787,7 @@ async fn attention_events_for_new_asks_and_worker_results_with_dedupe_and_settin
         .await
         .unwrap()
         .unwrap();
-    let events = alerts::events_after(&t.host, 0);
+    let events = alerts::events_after(&t.host, 0).unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].kind, ChannelAttentionKind::Question);
     assert_eq!(events[0].bot_id, b.bot_id);
@@ -2349,12 +2798,14 @@ async fn attention_events_for_new_asks_and_worker_results_with_dedupe_and_settin
     t.fake.finish_turn(&worker, "Done.");
     eventually("finished event", || {
         alerts::events_after(&t.host, first)
+            .unwrap()
             .iter()
             .any(|e| e.kind == ChannelAttentionKind::Finished && e.thread_id == worker)
     })
     .await;
     assert!(
         alerts::events_after(&t.host, 0)
+            .unwrap()
             .windows(2)
             .all(|w| w[0].sequence < w[1].sequence)
     );
@@ -2363,7 +2814,7 @@ async fn attention_events_for_new_asks_and_worker_results_with_dedupe_and_settin
     let stored = std::fs::read_to_string(t.dir.path().join("attention.jsonl")).unwrap();
     assert_eq!(
         stored.lines().count(),
-        alerts::events_after(&t.host, 0).len()
+        alerts::events_after(&t.host, 0).unwrap().len()
     );
     alerts::set_alerts_mode(&t.host, GoatBotAlerts::Off).unwrap();
     assert_eq!(alerts::alerts_mode(&t.host), GoatBotAlerts::Off);
@@ -2371,7 +2822,7 @@ async fn attention_events_for_new_asks_and_worker_results_with_dedupe_and_settin
 
 #[tokio::test]
 async fn unread_follows_the_bots_messages_and_mark_read_survives_a_restart() {
-    let t = setup().await;
+    let t = setup_quiet().await;
     let (_, id) = bot(&t);
     let served = |t: &T| t.host.serve_card(t.host.store().card(&id).unwrap());
     say(&t, &id, "u-1", "hello").await;
@@ -2405,13 +2856,16 @@ async fn attention_events_survive_a_restart_and_sequences_continue() {
         t.host.request_ask(&me, decision_args("First?")).await,
         SurfaceResult::NeedsHuman { .. }
     ));
-    eventually("one event", || alerts::events_after(&t.host, 0).len() == 1).await;
-    let first = alerts::events_after(&t.host, 0)[0].clone();
+    eventually("one event", || {
+        alerts::events_after(&t.host, 0).unwrap().len() == 1
+    })
+    .await;
+    let first = alerts::events_after(&t.host, 0).unwrap()[0].clone();
     t.fake.finish_turn(&id, "Asked.");
     eventually("idle", || !running(&t, &id)).await;
     // Shutdown writes what the writer thread still holds.
     let t = reopen(t).await;
-    let kept = alerts::events_after(&t.host, 0);
+    let kept = alerts::events_after(&t.host, 0).unwrap();
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert_eq!(kept[0].event_id, first.event_id);
     say(&t, &id, "ar-2", "again").await;
@@ -2421,10 +2875,270 @@ async fn attention_events_survive_a_restart_and_sequences_continue() {
         t.host.request_ask(&me, decision_args("Second?")).await,
         SurfaceResult::NeedsHuman { .. }
     ));
-    eventually("two events", || alerts::events_after(&t.host, 0).len() == 2).await;
-    let events = alerts::events_after(&t.host, 0);
+    eventually("two events", || {
+        alerts::events_after(&t.host, 0).unwrap().len() == 2
+    })
+    .await;
+    let events = alerts::events_after(&t.host, 0).unwrap();
     assert!(
         events[1].sequence > first.sequence,
         "the sequence never repeats"
     );
+}
+
+/// Lane E (C5-22): lost_through counts events retention removed (here at load), survives a
+/// restart, and is not raised by the numbers a restart's reservation block skips.
+#[tokio::test]
+async fn lost_through_counts_retention_and_survives_a_restart_but_not_a_skipped_block() {
+    use goat2_host::bot::alerts;
+    let old = goat2_contracts::ChannelAttentionEvent {
+        bot_id: goat2_contracts::BotId::new("goat"),
+        thread_id: ThreadId::new("thr_old"),
+        request_id: None,
+        request: None,
+        event_id: "thr_old:1:finished:r".into(),
+        sequence: 5,
+        kind: goat2_contracts::ChannelAttentionKind::Finished,
+        generation: 1,
+        occurred_at: "2000-01-01T00:00:00.000Z".into(),
+        bot_name: "GOAT".into(),
+    };
+    let line = format!("{}\n", serde_json::to_string(&old).unwrap());
+    let t = setup_prepared(
+        move |dir| std::fs::write(dir.join("attention.jsonl"), &line).unwrap(),
+        quiet,
+    )
+    .await;
+    let b = alerts::bounds(&t.host).unwrap();
+    assert_eq!((b.oldest_kept, b.newest, b.lost_through), (None, 5, 5));
+    assert_eq!(*alerts::watch(&t.host).borrow(), 5);
+    let t = reopen(t).await;
+    let b = alerts::bounds(&t.host).unwrap();
+    assert_eq!(b.lost_through, 5, "kept across the restart");
+    // The lost range itself is kept: a client from the start is told 1..=5 is gone, in the
+    // same page.
+    let page = alerts::page_after(&t.host, 0).unwrap();
+    assert_eq!(page.gap, Some((1, 5)));
+    assert!(page.events.is_empty());
+    let (_, id) = bot(&t);
+    say(&t, &id, "lt-1", "ask me").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    t.host.request_ask(&me, decision_args("After?")).await;
+    eventually("one event", || {
+        alerts::events_after(&t.host, 0).unwrap().len() == 1
+    })
+    .await;
+    let e = alerts::events_after(&t.host, 0).unwrap()[0].clone();
+    assert!(
+        e.sequence > 1000,
+        "a restart skips a reserved block: {}",
+        e.sequence
+    );
+    assert_eq!(
+        alerts::bounds(&t.host).unwrap().lost_through,
+        5,
+        "a skipped block is not lost"
+    );
+    let page = alerts::page_after(&t.host, 5).unwrap();
+    assert_eq!(page.gap, None, "the skipped block is no gap");
+    assert_eq!(page.events.len(), 1);
+}
+
+/// Lane E P2: a store that loads after a failed preload moves the watch to its newest at once,
+/// with no new event.
+#[tokio::test]
+async fn a_late_load_moves_the_watch_to_the_newest() {
+    use goat2_host::bot::alerts;
+    let t = setup_prepared(
+        |dir| {
+            std::fs::create_dir(dir.join("attention.jsonl")).unwrap();
+            std::fs::write(dir.join("attention.seq"), r#"{"reserved":1000,"newest":7}"#).unwrap();
+        },
+        quiet,
+    )
+    .await;
+    assert_eq!(*alerts::watch(&t.host).borrow(), 0, "preload failed");
+    assert!(alerts::bounds(&t.host).is_err());
+    std::fs::remove_dir(t.dir.path().join("attention.jsonl")).unwrap();
+    assert_eq!(alerts::bounds(&t.host).unwrap().newest, 7);
+    assert_eq!(*alerts::watch(&t.host).borrow(), 7);
+}
+
+/// Lane E: an event store that cannot be read at start loses no attention event: the ask waits
+/// in memory, and once the file is readable the 2 s settle numbers it with no client reading
+/// the feed.
+#[tokio::test]
+async fn an_unreadable_store_at_start_keeps_events_until_it_can_be_read() {
+    use goat2_host::bot::alerts;
+    let t = setup_prepared(
+        |dir| std::fs::create_dir(dir.join("attention.jsonl")).unwrap(),
+        quiet,
+    )
+    .await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "ur-1", "ask me").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    assert!(matches!(
+        t.host.request_ask(&me, decision_args("Kept?")).await,
+        SurfaceResult::NeedsHuman { .. }
+    ));
+    eventually("the ask is logged", || {
+        t.host
+            .store()
+            .read_after(&id, 0)
+            .unwrap()
+            .iter()
+            .any(|l| matches!(&l.event, LogEvent::RequestOpened(r) if r.summary == "Kept?"))
+    })
+    .await;
+    assert_eq!(*alerts::watch(&t.host).borrow(), 0, "nothing numbered yet");
+    std::fs::remove_dir(t.dir.path().join("attention.jsonl")).unwrap();
+    let mut feed = alerts::watch(&t.host);
+    tokio::time::timeout(Duration::from_secs(10), feed.wait_for(|s| *s > 0))
+        .await
+        .expect("the settle numbered it without a client read")
+        .unwrap();
+    let events = alerts::events_after(&t.host, 0).unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0].kind,
+        goat2_contracts::ChannelAttentionKind::Question
+    );
+}
+
+/// Lane E / lane C (C5-22): a failed append must not let a restart hand its sequence out again,
+/// and the feed's watch starts at the newest sequence the store knows.
+#[tokio::test]
+async fn a_failed_append_never_reuses_its_sequence_after_a_restart() {
+    use goat2_host::bot::alerts::{self, AlertBounds};
+    let t = setup().await;
+    let (_, id) = bot(&t);
+    assert_eq!(
+        *alerts::watch(&t.host).borrow(),
+        0,
+        "nothing handed out yet"
+    );
+    say(&t, &id, "fa-1", "ask me").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    assert!(matches!(
+        t.host.request_ask(&me, decision_args("First?")).await,
+        SurfaceResult::NeedsHuman { .. }
+    ));
+    eventually("one event", || {
+        alerts::events_after(&t.host, 0).unwrap().len() == 1
+    })
+    .await;
+    let first = alerts::events_after(&t.host, 0).unwrap()[0].clone();
+    alerts::flush(&t.host);
+    // The events file cannot be appended to: the next event lives in memory only.
+    let path = t.dir.path().join("attention.jsonl");
+    let aside = t.dir.path().join("attention.jsonl.aside");
+    std::fs::rename(&path, &aside).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        t.host.request_ask(&me, decision_args("Second?")).await,
+        SurfaceResult::NeedsHuman { .. }
+    ));
+    eventually("two events", || {
+        alerts::events_after(&t.host, 0).unwrap().len() == 2
+    })
+    .await;
+    let lost = alerts::events_after(&t.host, 0).unwrap()[1].clone();
+    assert_eq!(
+        alerts::bounds(&t.host).unwrap(),
+        AlertBounds {
+            oldest_kept: Some(first.sequence),
+            newest: lost.sequence,
+            // A failed append is not lost to the store's account: no gap is reported for it.
+            lost_through: 0,
+        }
+    );
+    assert_eq!(*alerts::watch(&t.host).borrow(), lost.sequence);
+    alerts::flush(&t.host);
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(&aside, &path).unwrap();
+    t.fake.finish_turn(&id, "Asked.");
+    eventually("idle", || !running(&t, &id)).await;
+    let t = reopen(t).await;
+    let kept = alerts::events_after(&t.host, 0).unwrap();
+    assert_eq!(kept.len(), 1, "only the written event is back: {kept:?}");
+    assert_eq!(*alerts::watch(&t.host).borrow(), first.sequence);
+    say(&t, &id, "fa-2", "again").await;
+    eventually("running", || running(&t, &id)).await;
+    let me = caller(&t, &id).await;
+    assert!(matches!(
+        t.host.request_ask(&me, decision_args("Third?")).await,
+        SurfaceResult::NeedsHuman { .. }
+    ));
+    eventually("two events", || {
+        alerts::events_after(&t.host, 0).unwrap().len() == 2
+    })
+    .await;
+    let next = alerts::events_after(&t.host, 0).unwrap()[1].clone();
+    assert!(
+        next.sequence > lost.sequence,
+        "{} came after the lost {}: a sequence never repeats",
+        next.sequence,
+        lost.sequence
+    );
+}
+
+/// A bot run stopped mid-answer reports the answer it was cut off in (the cut item), not an
+/// earlier message of the run (G12 persist review P3, cc-01).
+#[tokio::test]
+async fn a_bot_run_stopped_mid_answer_reports_the_cut_answer() {
+    let t = setup().await;
+    let (_, id) = bot(&t);
+    say(&t, &id, "cut-1", "do the thing").await;
+    eventually("running", || running(&t, &id)).await;
+    let turn = t.fake.active_turn(&id).unwrap();
+    assert!(t.fake.emit(
+        &id,
+        EngineEvent::ItemCompleted {
+            turn_id: turn.clone(),
+            item: Box::new(assistant_item(
+                &id,
+                &goat2_contracts::ItemId::from("first"),
+                &turn,
+                "an earlier message",
+            )),
+            locator: None,
+        },
+    ));
+    assert!(t.fake.content_delta(
+        &id,
+        goat2_contracts::ItemId::from("answer"),
+        goat2_contracts::ContentStreamKind::AssistantText,
+        "the answer, cut"
+    ));
+    eventually("streaming", || {
+        t.host
+            .watch_thread(&id)
+            .1
+            .iter()
+            .any(|s| s.item_id.as_str() == "answer")
+    })
+    .await;
+    command(
+        &t,
+        serde_json::json!({"type": "stop_thread", "reqId": "r", "clientRequestId": "cut-stop", "threadId": id}),
+    )
+    .await
+    .unwrap();
+    eventually("stopped", || !running(&t, &id)).await;
+    eventually("reported", || {
+        notified(&t, &id)
+            .iter()
+            .any(|n| n.kind == NotifyKind::Result)
+    })
+    .await;
+    let results: Vec<_> = notified(&t, &id)
+        .into_iter()
+        .filter(|n| n.kind == NotifyKind::Result)
+        .collect();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].text, "the answer, cut");
 }
