@@ -11,6 +11,8 @@ export type SettingsPath =
   | "/settings/general"
   | "/settings/diagnostics"
   | "/settings/appearance"
+  | "/settings/notifications"
+  | "/settings/machines"
   | "/settings/keybindings"
   | "/settings/snap-shot"
   | "/settings/providers"
@@ -77,6 +79,8 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/projects": msg("Project"),
   "/settings/general": msg("General"),
   "/settings/appearance": msg("Appearance"),
+  "/settings/notifications": msg("Notifications"),
+  "/settings/machines": msg("Machines"),
   "/settings/keybindings": msg("Keybindings"),
   "/settings/snap-shot": msg("SnapShots"),
   "/settings/providers": msg("Providers"),
@@ -96,7 +100,10 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
 const PROVIDER_ROWS = {
   providers: { id: "providers", title: "Providers" },
   "provider-health-interval": { id: "provider-health-interval", title: "Provider health checks" },
-  // P5-N: the Thread notifications row (v1 settingsSearch.ts:531-536).
+} as const;
+
+// P5-N: the Thread notifications row (v1 settingsSearch.ts:531-536), routed to live /settings/notifications.
+const NOTIFICATION_ROWS = {
   "thread-notifications": { id: "thread-notifications", title: "Thread notifications" },
 } as const;
 
@@ -105,14 +112,18 @@ const TIMELINE_ROWS = {
   "tool-call-visibility": { id: "tool-call-visibility", title: msg("Tool calls in chat") },
 } as const;
 
-export type SettingsSearchItemId = keyof typeof PROVIDER_ROWS | keyof typeof TIMELINE_ROWS | (string & {});
+export type SettingsSearchItemId =
+  | keyof typeof PROVIDER_ROWS
+  | keyof typeof NOTIFICATION_ROWS
+  | keyof typeof TIMELINE_ROWS
+  | (string & {});
 
 export function searchableSetting(id: SettingsSearchItemId): { readonly id: string; readonly title: string } {
-  const row = ({ ...PROVIDER_ROWS, ...TIMELINE_ROWS } as Record<string, { id: string; title: string }>)[id];
+  const row = ({ ...PROVIDER_ROWS, ...NOTIFICATION_ROWS, ...TIMELINE_ROWS } as Record<string, { id: string; title: string }>)[id];
   return row ?? { id, title: id };
 }
 
-// The seam indexes the two rows already exposed to the provider settings page.
+// The seam indexes the two rows exposed to the provider settings page.
 export const PROVIDER_SEARCH_ITEMS: ReadonlyArray<SettingsSearchItem> = Object.values(PROVIDER_ROWS).map(
   (row) => ({
     ...row,
@@ -159,14 +170,19 @@ export const LIVE_SETTINGS_SEARCH_ITEMS: ReadonlyArray<SettingsSearchItem> = [
   {
     id: "notifications",
     title: "Notifications",
-    to: "/settings/decision-inbox",
-    targetId: "notifications",
+    to: "/settings/notifications",
     searchTerms: ["notifications", "alerts", "sound", "dock badge"],
   },
   {
-    id: "connections",
+    ...NOTIFICATION_ROWS["thread-notifications"],
+    to: "/settings/notifications",
+    targetId: "thread-notifications",
+    searchTerms: ["thread notifications", "notifications", "alerts", "sound", "dock badge", "completed", "needs you"],
+  },
+  {
+    id: "machines",
     title: "Machines",
-    to: "/settings/connections",
+    to: "/settings/machines",
     searchTerms: ["machines", "connections", "fleet", "remote", "pairing", "phone"],
   },
   {

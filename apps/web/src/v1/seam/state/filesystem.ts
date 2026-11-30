@@ -20,8 +20,11 @@ interface BrowseTarget {
   readonly input: FilesystemBrowseInput;
 }
 
-// Tracks a global browse capability refusal (e.g. demo host returning code="not_available") so v1's
-// CommandPalette renders its role="alert" banner via useFilesystemReadAccess, without blocking path-specific errors.
+// Tracks a global browse capability refusal (e.g. demo host / host without browse returning
+// { code: "unavailable", reason: "not_available", message } or { code: "not_available", message })
+// so v1's CommandPalette renders its role="alert" banner via useFilesystemReadAccess.
+// Never cleared in browseFamily's finalizer (which would oscillate when canReadFiles flips false);
+// cleared on browse success and whenever PaletteHostPort changes / reconnects.
 let browseAccessRefusal: string | null = null;
 const refusalListeners = new Set<() => void>();
 function setBrowseAccessRefusal(next: string | null): void {
@@ -41,13 +44,20 @@ function subscribeBrowseAccessRefusal(listener: () => void): () => void {
   };
 }
 
+function isBrowseCapabilityUnavailable(error: { readonly code?: string; readonly reason?: string }): boolean {
+  return (
+    error.reason === "not_available" ||
+    error.code === "unavailable" ||
+    error.code === "not_available"
+  );
+}
+
 const browseFamily = Atom.family((key: string) =>
   Atom.make((get): AsyncResult.AsyncResult<FilesystemBrowseResult, Error> => {
     const target = JSON.parse(key) as BrowseTarget & { readonly gen: number };
     let live = true;
     get.addFinalizer(() => {
       live = false;
-      setBrowseAccessRefusal(null);
     });
     const port = currentPalettePort();
     if (target.environmentId !== GOAT2_ENVIRONMENT_ID || port === null) {
@@ -59,7 +69,7 @@ const browseFamily = Atom.family((key: string) =>
         if (!live) return;
         if ("error" in response) {
           const message = browseErrorMessage(response.error);
-          if (response.error.code === "not_available" && message !== null) {
+          if (isBrowseCapabilityUnavailable(response.error) && message !== null) {
             setBrowseAccessRefusal(message);
           }
           get.setSelf(AsyncResult.failure(Cause.fail(new Error(message ?? response.error.message))));

@@ -63,7 +63,13 @@ export const threadEnvironment: {
     const body = resolveBody(input.requestId, { ...input.answers }, dockRequests(thread.open, thread.items));
     return body ? { threadId: input.threadId, requestId: input.requestId, ...body } : openTheThread;
   }),
-  stopSession: { label: "environment-data:commands:thread:stop-session", run: async () => AsyncResult.failure(Cause.fail(new Error(GOAT2_REFS_UNAVAILABLE))) },
+  stopSession: {
+    label: "environment-data:commands:thread:stop-session",
+    run: async () =>
+      AsyncResult.failure(
+        Cause.fail(new Error("Restarting an agent session from the palette is not wired on this host yet.")),
+      ),
+  },
   updateMetadata: { label: "environment-data:commands:thread:update-metadata", run: async () => AsyncResult.failure(Cause.fail(new Error(GOAT2_REFS_UNAVAILABLE))) },
   visit: { label: "environment-data:commands:thread:visit", run: async () => AsyncResult.success(undefined) },
 };

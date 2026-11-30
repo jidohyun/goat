@@ -12,6 +12,7 @@ import { Planned, plannedProps } from "./planned/Planned.tsx";
 import { useUi, type UiStore } from "./ui-state/uiState.ts";
 import { bindUiHistory } from "./ui-state/history.ts";
 import { readDomShortcutContext, resolveDailyShortcut, visibleSidebarThreadIds } from "./ui-state/shortcuts.ts";
+import { resolveV1Navigation } from "./ui-state/v1Navigation.ts";
 import { useReadBaselines } from "./threads/useReadBaselines.ts";
 import { clock, duration, shortTime } from "./lib/format.ts";
 import { botChatRows } from "./bot-home/botChatRows.ts";
@@ -116,23 +117,14 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
       settingsSearch: target.view ? { view: target.view } : target.instanceId ? { instanceId: target.instanceId } : {} }));
     return () => setProvidersOpener(null);
   }, [setUi]);
-  // Where lifted v1 code navigates (v1 useNavigate / Link): settings paths open Settings, v1's thread route
-  // "/<environmentId>/<threadId>" opens the thread in thread mode (or its bot if it is a bot's home thread).
+  // Where lifted v1 code navigates (v1 useNavigate / Link): settings paths open Settings (bare /settings -> General,
+  // /settings/connections -> Machines), /projects/<key> opens Projects settings, /fleet opens Fleet, /decisions opens
+  // Inbox, and "/<environmentId>/<threadId>" opens the thread (or its bot if it is a bot's home thread).
   useEffect(() => {
     setV1Navigator((to) => {
-      // v1's decision inbox route (DecisionInboxSidebarRow links to it): GOAT 2's inbox mode (gap G6).
-      if (to.pathname === "/decisions") { setUi({ mode: "inbox" }); return; }
-      if (to.pathname.startsWith("/settings")) {
-        setUi({ mode: "settings", settingsPath: to.pathname, settingsSearch: to.search as Record<string, string> });
-        return;
-      }
-      const thread = /^\/[^/]+\/([^/]+)$/.exec(to.pathname);
-      if (thread) {
-        const decoded = decodeURIComponent(thread[1]!);
-        const matchBot = shortcutStateRef.current.rows.find((r) => r.threadId === decoded);
-        if (matchBot) setUi({ mode: "bots", botId: matchBot.botId, panelThreadId: null });
-        else setUi({ mode: "threads", threadId: decoded });
-      }
+      const cur = shortcutStateRef.current;
+      const patch = resolveV1Navigation(to, { bots: cur.rows, projects: cur.projects });
+      if (patch) setUi(patch);
     });
   }, [setUi]);
   // Where lifted v1 code reads it is (v1 useLocation): the open settings page, so v1 settings parts (page lead, search
@@ -159,8 +151,8 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
   const openPalette = useCallback(() => openCommandPalette(), []);
 
   const toggleSidebar = useCallback(() => setUi((s) => ({ sidebarOpen: !s.sidebarOpen })), [setUi]);
-  const shortcutStateRef = useRef({ ui, rows, main, bot, cards: hostState.cards });
-  shortcutStateRef.current = { ui, rows, main, bot, cards: hostState.cards };
+  const shortcutStateRef = useRef({ ui, rows, main, bot, cards: hostState.cards, projects });
+  shortcutStateRef.current = { ui, rows, main, bot, cards: hostState.cards, projects };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const cur = shortcutStateRef.current;
@@ -180,8 +172,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
       if (!action) return;
       switch (action.type) {
         case "open_command_palette":
-          // Lifted GOAT 1 CommandPalette owns Cmd+K/Ctrl+K directly; only block it while a confirm dialog is active.
-          if (isConfirmDialogActive()) e.preventDefault();
+          // Lifted GOAT 1 CommandPalette owns Cmd+K/Ctrl+K directly; V1CommandPalette's capture-phase guard blocks it over ConfirmDialog.
           return;
         case "toggle_sidebar":
           e.preventDefault();
@@ -359,21 +350,11 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
       bots={paletteBots}
       cwd={activePaletteCwd}
       activeThreadId={activePaletteThreadId}
-      onToggleSidebar={toggleSidebar}
       onToggleRightPanel={() => {
         if (shortcutStateRef.current.ui.mode === "threads") {
           toggleThreadRightPanel(shortcutStateRef.current.ui.threadId);
         } else {
           setUi((s) => ({ panelOpen: !s.panelOpen }));
-        }
-      }}
-      onToggleDiff={() => {
-        const cur = shortcutStateRef.current.ui;
-        if (cur.mode === "threads") {
-          toggleThreadDiffPanel(cur.threadId);
-        } else {
-          setUi({ mode: "threads" });
-          if (cur.threadId) toggleThreadDiffPanel(cur.threadId);
         }
       }}
     />

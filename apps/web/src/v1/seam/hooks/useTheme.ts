@@ -5,6 +5,7 @@
 // GOAT 2's shell CSS and lifted [data-v1] @variant dark rules switch live together.
 // Listed in docs/PROVENANCE.md (v1 bridge table).
 import { useSyncExternalStore } from "react";
+import { toastManager } from "../../components/ui/toast";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedAppearance = "light" | "dark";
@@ -203,8 +204,13 @@ export function getThemeMode(): ThemeMode {
 export function setTheme(next: ThemeMode | (string & {})): boolean {
   const parsed = parseThemeMode(next);
   if (parsed === null) {
-    // Named color palettes (e.g. Ember/Iris) are not yet installed in GOAT 2's theme engine;
-    // keep the current appearance mode cleanly without reporting a save failure.
+    // Named color palettes (e.g. Ember/Iris) are not yet installed in GOAT 2's theme token engine;
+    // inform the user honestly instead of silently doing nothing.
+    toastManager.add({
+      type: "info",
+      title: "Color palettes are not available yet",
+      description: "Switch between System, Light, and Dark in Settings › Appearance.",
+    });
     return true;
   }
   const normalized = parsed;

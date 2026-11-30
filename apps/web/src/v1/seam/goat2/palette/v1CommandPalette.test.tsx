@@ -6,7 +6,14 @@ import type { DirectoryBrowse, Project, ThreadCard } from "@goat2/contracts-rs";
 import { openCommandPalette } from "../../../commandPaletteBus";
 import { __resetThemeStoreForTests, getThemeMode } from "../../hooks/useTheme";
 import { setGoat2Navigator } from "../../npm/tanstack-react-router";
-import { setGoat2HostProjects } from "../newThreadDraft";
+import { threadEnvironment } from "../../state/threads";
+import {
+  requestConfirmDialog,
+  resetConfirmDialogForTests,
+  subscribeConfirmDialogHost,
+} from "../confirmDialog";
+import { GOAT2_ENVIRONMENT_ID } from "../environment";
+import { GOAT2_SCRATCH_PROJECT_ID, readNewThreadDraft, setGoat2HostProjects } from "../newThreadDraft";
 import { clearPalettePortStateForTests } from "./palettePort";
 import type { HostThreadSearcher } from "./search";
 import { V1CommandPalette, type V1CommandPaletteProps } from "./V1CommandPalette";
@@ -176,6 +183,7 @@ describe("V1CommandPalette (G20 verbatim GOAT 1 CommandPalette)", () => {
     });
     container.remove();
     clearPalettePortStateForTests();
+    resetConfirmDialogForTests();
     setGoat2HostProjects([], null);
     __resetThemeStoreForTests();
     vi.useRealTimers();
@@ -468,7 +476,7 @@ describe("V1CommandPalette (G20 verbatim GOAT 1 CommandPalette)", () => {
     expect(navigated.some((n) => n.pathname === "/settings/appearance")).toBe(true);
   });
 
-  it("opens the project's latest unsettled thread when open_project_folder returns created=false and surfaces demo browse refusals", async () => {
+  it("opens the project's latest unsettled thread when open_project_folder returns created=false and surfaces real wire demo browse refusals without oscillating", async () => {
     const openThread = vi.fn();
     const openNewThread = vi.fn();
     const openProjectFolder = vi.fn(async (workspaceRoot: string) => ({
@@ -484,9 +492,11 @@ describe("V1CommandPalette (G20 verbatim GOAT 1 CommandPalette)", () => {
       },
       created: false,
     }));
+    // Real wire error shape emitted by fakeHost.ts / host when browse_directory is unavailable.
     const browse = vi.fn(async () => ({
       error: {
-        code: "not_available",
+        code: "unavailable",
+        reason: "not_available",
         message: "Browsing the host's folders is not available in this demo.",
       },
     }));
@@ -517,9 +527,14 @@ describe("V1CommandPalette (G20 verbatim GOAT 1 CommandPalette)", () => {
       await Promise.resolve();
       await Promise.resolve();
     });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
 
     const alert = palette.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain("Browsing the host's folders is not available in this demo.");
+    // Must not re-subscribe / oscillate after canReadFiles flips false.
+    expect(browse).toHaveBeenCalledTimes(1);
 
     // Submitting an already-known folder still succeeds via open_project_folder and opens its latest unsettled thread.
     const browseInput = palette.querySelector("input")!;
@@ -537,5 +552,126 @@ describe("V1CommandPalette (G20 verbatim GOAT 1 CommandPalette)", () => {
     expect(openProjectFolder).toHaveBeenCalledWith("/Users/you/api-server");
     expect(openThread).toHaveBeenCalledWith("t-api-latest");
     expect(openNewThread).not.toHaveBeenCalled();
+  });
+
+  it("blocks Cmd+K and Cmd+P via capture-phase guard while a ConfirmDialog is active", async () => {
+    renderPalette();
+    const unsubscribeHost = subscribeConfirmDialogHost(() => {});
+    const pendingConfirm = requestConfirmDialog("Delete this thread?");
+    expect(pendingConfirm).toBeDefined();
+
+    await act(async () => {
+      dispatchKey(window, "k", { metaKey: true });
+      dispatchKey(window, "p", { metaKey: true });
+    });
+    expect(document.querySelectorAll('[data-testid="command-palette"]')).toHaveLength(0);
+
+    // Once the confirm dialog closes, Cmd+K opens cleanly again.
+    unsubscribeHost();
+    await pendingConfirm;
+    await act(async () => {
+      dispatchKey(window, "k", { metaKey: true });
+    });
+    expect(document.querySelectorAll('[data-testid="command-palette"]')).toHaveLength(1);
+  });
+
+  it("routes Notifications and Machines settings items to live /settings/notifications and /settings/machines", async () => {
+    renderPalette();
+    await act(async () => {
+      dispatchKey(window, "k", { metaKey: true });
+    });
+    const palette = document.querySelector('[data-testid="command-palette"]')!;
+    const input = palette.querySelector("input")!;
+
+    await act(async () => {
+      setInputValue(input, "Thread notifications");
+    });
+    const notifOption = Array.from(palette.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes("Thread notifications"),
+    ) as HTMLElement | undefined;
+    expect(notifOption).toBeDefined();
+    await act(async () => {
+      notifOption!.click();
+    });
+    expect(navigated.some((n) => n.pathname === "/settings/notifications")).toBe(true);
+
+    await act(async () => {
+      dispatchKey(window, "k", { metaKey: true });
+    });
+    const palette2 = document.querySelector('[data-testid="command-palette"]')!;
+    const input2 = palette2.querySelector("input")!;
+    await act(async () => {
+      setInputValue(input2, "Machines");
+    });
+    const machinesOption = Array.from(palette2.querySelectorAll('[role="option"]')).find(
+      (el) => el.textContent?.includes("Machines") && el.textContent?.includes("Settings"),
+    ) as HTMLElement | undefined;
+    expect(machinesOption).toBeDefined();
+    await act(async () => {
+      machinesOption!.click();
+    });
+    expect(navigated.some((n) => n.pathname === "/settings/machines")).toBe(true);
+  });
+
+  it("navigates to new thread screen on 'New thread without a project'", async () => {
+    const openNewThread = vi.fn();
+    renderPalette({ openNewThread });
+
+    await act(async () => {
+      dispatchKey(window, "k", { metaKey: true });
+    });
+    const palette = document.querySelector('[data-testid="command-palette"]')!;
+    const input = palette.querySelector("input")!;
+
+    await act(async () => {
+      setInputValue(input, ">New thread without a project");
+    });
+    const scratchOption = Array.from(palette.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes("New thread without a project"),
+    ) as HTMLElement | undefined;
+    expect(scratchOption).toBeDefined();
+
+    await act(async () => {
+      scratchOption!.click();
+      await Promise.resolve();
+    });
+    expect(readNewThreadDraft().projectId).toBe(GOAT2_SCRATCH_PROJECT_ID);
+    expect(openNewThread).toHaveBeenCalledTimes(1);
+  });
+
+  it("exposes 'Toggle right panel' when activeThreadId is set and reports honest stopSession refusal", async () => {
+    const onToggleRightPanel = vi.fn();
+    renderPalette({ activeThreadId: "thread-auth", onToggleRightPanel });
+
+    await act(async () => {
+      dispatchKey(window, "k", { metaKey: true });
+    });
+    const palette = document.querySelector('[data-testid="command-palette"]')!;
+    const input = palette.querySelector("input")!;
+
+    await act(async () => {
+      setInputValue(input, ">Toggle right panel");
+    });
+    const togglePanelOption = Array.from(palette.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes("Toggle right panel"),
+    ) as HTMLElement | undefined;
+    expect(togglePanelOption).toBeDefined();
+
+    await act(async () => {
+      togglePanelOption!.click();
+      await Promise.resolve();
+    });
+    expect(onToggleRightPanel).toHaveBeenCalledTimes(1);
+
+    // Verify stopSession fails with an honest session-restart message rather than branch/refs error.
+    const result = await threadEnvironment.stopSession.run(null as never, {
+      environmentId: GOAT2_ENVIRONMENT_ID,
+      input: { threadId: "thread-auth" },
+    });
+    expect(result._tag).toBe("Failure");
+    if (result._tag === "Failure") {
+      expect(String(result.cause)).toContain("Restarting an agent session from the palette is not wired");
+      expect(String(result.cause)).not.toContain("branch");
+    }
   });
 });

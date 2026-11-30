@@ -30,9 +30,7 @@ export interface PaletteHostPort {
   readonly bots: ReadonlyArray<PaletteBotEntry>;
   readonly cwd?: string | null;
   readonly activeThreadId?: string | null;
-  readonly onToggleSidebar?: () => void;
   readonly onToggleRightPanel?: () => void;
-  readonly onToggleDiff?: () => void;
 }
 
 export interface CreatedProjectAlias {
