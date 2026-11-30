@@ -2357,6 +2357,22 @@ pub enum HostFrame {
         #[schemars(length(max = 256), extend("uniqueItems" = true))]
         remotes_truncated: Vec<RemoteCardsTruncated>,
     },
+    /// The first frame of every PEER stream (R-D; lane C review 2026-11-30): sent exactly once by the peer router
+    /// (path /mesh/cards over the Pen 2 service stream goat2) before any other frame. Never sent on the UI socket;
+    /// a UI client that ever sees one ignores it. `hello` is the sender's protocol range and capabilities: a
+    /// receiver whose range does not overlap refuses the link (logged), never attaches it partly; capabilities are
+    /// an open set (an unknown flag is kept and ignored, a missing flag means not supported). `machine` is the
+    /// sender's own MachineRef (its R-E device id; `name` is display only, nothing is keyed on it). The receiving
+    /// host checks it and never takes it on trust: the stream is Pen-proved to the node it dialed, and a device id
+    /// stays bound to the first node it arrived through (the host's disk-only binding table; trust on first use): a device id
+    /// another node holds, a device id other than the one this node presented before, or a device id that already
+    /// has a live link (the newer link is refused, both node ids logged) refuses the link, and the fleet shows a
+    /// fleet alert of kind identity. A second mesh_hello, or any frame before it, closes the link; the receiver
+    /// waits at most 10 s for it. Unknown fields inside are ignored (mesh record, R-C3).
+    MeshHello {
+        hello: crate::MeshHello,
+        machine: crate::MachineRef,
+    },
     /// Drop everything held for this thread; replay from the latest checkpoint follows.
     ThreadReset {
         /// Forwarded origin; absent for this host.

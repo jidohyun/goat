@@ -1,0 +1,36 @@
+{
+  "root": "host_frame",
+  "input": {
+    "hello": {
+      "capabilities": [
+        "text_append_replace",
+        "from_a_newer_host"
+      ],
+      "hostVersion": "2",
+      "minProtocolVersion": 1,
+      "protocolVersion": 2,
+      "future": true
+    },
+    "machine": {
+      "name": "Machine A",
+      "nodeId": "machine-a"
+    },
+    "type": "mesh_hello"
+  },
+  "output": {
+    "hello": {
+      "capabilities": [
+        "text_append_replace",
+        "from_a_newer_host"
+      ],
+      "hostVersion": "2",
+      "minProtocolVersion": 1,
+      "protocolVersion": 2
+    },
+    "machine": {
+      "name": "Machine A",
+      "nodeId": "machine-a"
+    },
+    "type": "mesh_hello"
+  }
+}
