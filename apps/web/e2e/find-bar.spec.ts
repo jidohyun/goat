@@ -34,3 +34,15 @@ test("the menu opens find on another thread", async ({ page }) => {
   await expect(page.locator('[data-timeline="t-copy"]')).toBeVisible();
   await expect(page.getByRole("searchbox", { name: "Find in thread" })).toBeFocused();
 });
+
+test("starts at the first match at or after the viewport", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 500 });
+  await page.goto("/?fake=v1-minimap");
+  const timeline = page.locator('[data-timeline="t-billing"]');
+  const middle = timeline.locator('[data-timeline-row-kind="message"]').filter({ hasText: "Also check the thread list on narrow windows." });
+  await expect(middle).toBeVisible();
+  await middle.scrollIntoViewIfNeeded();
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+f" : "Control+f");
+  await page.getByRole("searchbox", { name: "Find in thread" }).fill("keyed");
+  await expect(page.locator("[data-thread-find-bar]")).toContainText("2/3");
+});

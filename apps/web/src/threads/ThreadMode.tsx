@@ -797,7 +797,7 @@ export function ThreadColumn({ card, onStarted, sideChatOf, empty, onSideCommand
           <div className="relative flex min-h-0 flex-1 flex-col bg-background">
           <V1ThreadTimeline enableFind threadId={card.id} lines={view.lines} streaming={fenced ? NO_STREAMING : view.streaming} stopped={fenced} streamKinds={view.streamKinds} running={fenced ? NO_RUNNING : view.running} onOpenThread={onStarted} rowsFilter={rowsFilter}
             cwd={card.engine.cwd} awaitingUser={dock.active === "approval" ? "approval" : dock.active === "question" ? "input" : null}
-            history={{ hasOlder: thread.hasOlder, loading: view.pageReqId !== null, onLoadOlder: () => client.readOlder(card.id) }}
+            history={{ hasOlder: thread.hasOlder, loading: view.pageReqId !== null, error: view.pageError ?? null, onLoadOlder: () => client.readOlder(card.id) }}
             pending={pending}
             starting={!fenced && !prepFailed && thread.starting.length > 0}
             // P5-W: a failed workspace preparation's Retry re-prepares the run without a new message (retry_thread).
