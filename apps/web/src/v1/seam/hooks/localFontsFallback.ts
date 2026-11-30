@@ -162,14 +162,22 @@ export function installLocalFontsFallback(targetWindow?: WindowWithLocalFonts): 
       value: wrapped,
     });
   } catch {
-    win.queryLocalFonts = wrapped;
+    try {
+      win.queryLocalFonts = wrapped;
+    } catch {
+      // Frozen or non-writable host window; leave native/absent property untouched.
+    }
   }
 
   // jsdom lacks document.fonts; provide a minimal EventTarget so verbatim makeFontDefaultFamiliesCache works in unit tests.
   if (typeof document !== "undefined" && !document.fonts) {
-    const stubFonts = new EventTarget() as EventTarget & { readonly status: string };
-    Object.defineProperty(stubFonts, "status", { value: "loaded", enumerable: true });
-    Object.defineProperty(document, "fonts", { configurable: true, value: stubFonts });
+    try {
+      const stubFonts = new EventTarget() as EventTarget & { readonly status: string };
+      Object.defineProperty(stubFonts, "status", { value: "loaded", enumerable: true });
+      Object.defineProperty(document, "fonts", { configurable: true, value: stubFonts });
+    } catch {
+      // Non-configurable document.fonts; ignore cleanly.
+    }
   }
 
   fallbackInstalled = true;

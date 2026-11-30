@@ -84,6 +84,13 @@ export function useReducedMotion(): boolean {
   return useSyncExternalStore(subscribeReducedMotion, getReducedMotion, () => false);
 }
 
+function sanitizeFontFamilyInput(value: unknown): string {
+  if (typeof value !== "string") return "";
+  // Strip ASCII control characters, backslashes, and stray quote characters so corrupted localStorage
+  // values cannot throw or inject unexpected CSS syntax when applyAppearanceFontVariables runs.
+  return value.replace(/[\u0000-\u001f\u007f\\"'`]/g, "").trim();
+}
+
 /** Syncs all live appearance CSS custom properties and data attributes to document.documentElement. */
 export function applyAppearanceDom(): void {
   if (typeof document === "undefined") return;
@@ -92,13 +99,13 @@ export function applyAppearanceDom(): void {
 
   const settings = getClientSettings();
   applyAppearanceFontVariables(root, {
-    sans: settings.fontFamilySans,
-    code: settings.fontFamilyCode,
-    composer: settings.fontFamilyComposer,
+    sans: sanitizeFontFamilyInput(settings.fontFamilySans),
+    code: sanitizeFontFamilyInput(settings.fontFamilyCode),
+    composer: sanitizeFontFamilyInput(settings.fontFamilyComposer),
     sizeInterface: settings.fontSizeInterface,
     sizePrompt: settings.fontSizePrompt,
     sizeCode: settings.fontSizeCode,
-    smoothing: settings.fontSmoothing,
+    smoothing: Boolean(settings.fontSmoothing),
     separate: readTypographyAdvanced(),
   });
 

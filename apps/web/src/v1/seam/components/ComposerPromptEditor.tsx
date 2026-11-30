@@ -43,7 +43,7 @@ export function ComposerPromptEditor({
       disabled={disabled ?? false}
       placeholder={placeholder}
       className={cn(
-        "[font-family:var(--font-composer,var(--font-sans))] [font-size:var(--font-size-prompt,var(--text-sm))]",
+        "[font-family:var(--font-composer,var(--font-sans))] text-[length:var(--font-size-prompt,var(--text-sm))] leading-normal",
         className,
       )}
       onChange={(nextValue) => onChange(nextValue, nextValue.length)}

@@ -265,9 +265,47 @@ describe("Appearance font persistence and live CSS custom properties", () => {
     expect(root.style.getPropertyValue("--font-mono")).toBe("");
     expect(root.style.getPropertyValue("--goat2-font-mono")).toBe("");
   });
+
+  it("survives corrupted non-string localStorage font values and strips unsafe control/quote/backslash chars", () => {
+    const corrupted = {
+      ...DEFAULT_CLIENT_SETTINGS,
+      fontFamilySans: 12345 as unknown as string,
+      fontFamilyCode: { bad: true } as unknown as string,
+      fontFamilyComposer: ["not-a-string"] as unknown as string,
+    };
+    using _corrupted = __setClientSettingsForTests(corrupted);
+    localStorage.setItem(TYPOGRAPHY_ADVANCED_STORAGE_KEY, "true");
+
+    expect(() => initializeAppearance()).not.toThrow();
+    const root = document.documentElement;
+    expect(root.style.getPropertyValue("--font-sans")).toBe("");
+    expect(root.style.getPropertyValue("--font-mono")).toBe("");
+    expect(root.style.getPropertyValue("--font-composer")).toBe("");
+
+    // Also verify control characters, backslashes, and stray quotes are stripped cleanly.
+    using _dirty = __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      fontFamilySans: 'Geor\u0000gia\\"\'`',
+      fontFamilyCode: "Men\nlo\\'",
+    });
+    expect(() => applyAppearanceDom()).not.toThrow();
+    expect(root.style.getPropertyValue("--font-sans")).toContain("Georgia");
+    expect(root.style.getPropertyValue("--font-sans")).not.toContain("\\");
+    expect(root.style.getPropertyValue("--font-mono")).toContain("Menlo");
+    expect(root.style.getPropertyValue("--font-mono")).not.toContain("\\");
+  });
 });
 
 describe("Verbatim TypographySection & FontFamilyPicker", () => {
+  it("strips text-[14px] and applies text-[length:var(--font-size-prompt,var(--text-sm))] in PromptFontPreview", async () => {
+    const container = await renderTypographySection();
+    const tiptap = container.querySelector<HTMLElement>(".composer-tiptap");
+    expect(tiptap).not.toBeNull();
+    const classes = tiptap!.className.split(/\s+/);
+    expect(classes).not.toContain("text-[14px]");
+    expect(classes).toContain("text-[length:var(--font-size-prompt,var(--text-sm))]");
+    expect(classes).toContain("leading-normal");
+  });
   it("searches, selects, persists, and resets UI & Monospace font families", async () => {
     const container = await renderTypographySection();
 

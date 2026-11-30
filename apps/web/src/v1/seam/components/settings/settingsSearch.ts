@@ -1,5 +1,6 @@
 // Seam for v1 apps/web/src/components/settings/settingsSearch.ts (goat 916b5ccc1b2): v1's settings search registry
 // (1,397 lines across every settings page) is not carried; the provider page's rows keep v1's anchor ids and titles.
+import type { KeybindingCommand } from "@goat/contracts";
 import * as Schema from "effect/Schema";
 import { msg } from "gt-react";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../../appearanceFonts";
@@ -125,11 +126,21 @@ const TYPOGRAPHY_ROWS = {
   "word-wrap": { id: "word-wrap", title: msg("Word wrap") },
 } as const;
 
+// W6-W4: Settings › Shortcuts (KeybindingsSettingsPanel) anchor & title.
+const KEYBINDINGS_ROWS = {
+  keybindings: { id: "keybindings", title: msg("Keybindings") },
+} as const;
+
+export function keybindingSearchAnchorId<Command extends KeybindingCommand>(command: Command) {
+  return `keybinding-${command}` as const;
+}
+
 export type SettingsSearchItemId =
   | keyof typeof PROVIDER_ROWS
   | keyof typeof NOTIFICATION_ROWS
   | keyof typeof TIMELINE_ROWS
   | keyof typeof TYPOGRAPHY_ROWS
+  | keyof typeof KEYBINDINGS_ROWS
   | (string & {});
 
 export function searchableSetting(id: SettingsSearchItemId): { readonly id: string; readonly title: string } {
@@ -138,6 +149,7 @@ export function searchableSetting(id: SettingsSearchItemId): { readonly id: stri
     ...NOTIFICATION_ROWS,
     ...TIMELINE_ROWS,
     ...TYPOGRAPHY_ROWS,
+    ...KEYBINDINGS_ROWS,
   } as Record<string, { id: string; title: string }>)[id];
   return row ?? { id, title: id };
 }
@@ -191,6 +203,12 @@ export const LIVE_SETTINGS_SEARCH_ITEMS: ReadonlyArray<SettingsSearchItem> = [
     title: "Notifications",
     to: "/settings/notifications",
     searchTerms: ["notifications", "alerts", "sound", "dock badge"],
+  },
+  {
+    id: "keybindings",
+    title: "Shortcuts",
+    to: "/settings/keybindings",
+    searchTerms: ["shortcuts", "keybindings", "keyboard", "hotkeys", "commands", "bindings"],
   },
   {
     ...NOTIFICATION_ROWS["thread-notifications"],
