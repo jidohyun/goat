@@ -1616,10 +1616,13 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
             "remote machines are not available yet",
         )),
         // R-D phones: reached only on a host that serves no phones (with phones the command path above makes it)
-        Command::CreatePhoneInvite { .. } => Err(Refused::passing(
-            Reason::NotAvailable,
-            "phones are not available on this host",
-        )),
+        // slice 4's host part serves cancel_phone_invite; until then it passes, so a resend runs again then
+        Command::CreatePhoneInvite { .. } | Command::CancelPhoneInvite { .. } => {
+            Err(Refused::passing(
+                Reason::NotAvailable,
+                "phones are not available on this host",
+            ))
+        }
         Command::AnswerPhonePairing {
             pairing_id, accept, ..
         } => match host.inner.phones.get() {
@@ -2536,6 +2539,9 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
             agent_tool_listing,
             enable_agent_theme_writes,
             disabled_built_in_skills,
+            snooze_presets,
+            snooze_limited_threads,
+            auto_resume_limited_threads,
             ..
         } => {
             host.inner
@@ -2564,6 +2570,16 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
                     }
                     if let Some(disabled) = disabled_built_in_skills {
                         s.disabled_built_in_skills = disabled;
+                    }
+                    // C5-32: snooze presets and usage-limit snooze settings (v1 SnoozeSettingsPatchFields).
+                    if let Some(presets) = snooze_presets {
+                        s.snooze_presets = presets.into_iter().map(Into::into).collect();
+                    }
+                    if let Some(on) = snooze_limited_threads {
+                        s.snooze_limited_threads = on;
+                    }
+                    if let Some(on) = auto_resume_limited_threads {
+                        s.auto_resume_limited_threads = on;
                     }
                 })
                 .map_err(|why| command_error(Reason::NotAllowed, why))?;
@@ -3616,6 +3632,10 @@ impl WsHost for Host {
 
     fn phones(&self) -> Option<Arc<crate::phones::Phones>> {
         self.inner.phones.get().cloned()
+    }
+
+    fn screen_relay(&self) -> Option<Arc<crate::screen::relay::TabRelay>> {
+        Some(self.inner.screen_relay.clone())
     }
 
     fn fleet(&self) -> Option<Result<goat2_contracts::FleetSnapshot, String>> {
