@@ -38,6 +38,8 @@ pub struct BotState {
     pub(crate) alerts_seq: tokio::sync::watch::Sender<u64>,
     /// Bumped when routing changes what the inbox shows ([decisions::watch]).
     pub(crate) inbox_gen: tokio::sync::watch::Sender<u64>,
+    /// Run items for the session-first receipt task ([guards::start]); None until host start.
+    pub(crate) seen: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<guards::Seen>>>>,
 }
 
 impl Default for BotState {
@@ -50,6 +52,7 @@ impl Default for BotState {
             alerts: Mutex::default(),
             alerts_seq: tokio::sync::watch::channel(0).0,
             inbox_gen: tokio::sync::watch::channel(0).0,
+            seen: Mutex::default(),
         }
     }
 }
@@ -69,6 +72,7 @@ pub(crate) fn start(host: &Host) {
     expiry::start(host);
     models::start(host);
     routing::reconcile(host);
+    guards::start(host);
 }
 
 /// Whether the bot thread's engine can steer a message into a running turn (v1 capability flag
