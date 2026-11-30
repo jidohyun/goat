@@ -2,22 +2,33 @@
 // providerThreadId (see ../PROTOCOL.md).
 import type { HelperItem } from "./protocol.ts";
 
-/** The tail of a tool's output an item keeps; the store caps and redacts it again (owner data rule 2026-12-01). */
-export const OUTPUT_TAIL_CHARS = 256 * 1024;
+/**
+ * The largest tool output an item carries, as UTF-8 bytes of its JSON string: the store's read bound
+ * (goat2_contracts::limits::TOOL_OUTPUT_READ_MAX_BYTES, lane E slice 1; local until that constant is
+ * on goat2). Up to it the output goes whole and uncut, command and tool alike: the store reads all of
+ * it through the secret rules, then makes the one cut (a command keeps its end as v1
+ * CommandOutputHub.ts:85-101, a tool its start as v1 WireProjection.ts truncateDetail). A cut here
+ * could start inside a quoted secret and hide it from those rules (lane E, 2026-12-01).
+ */
+export const TOOL_OUTPUT_READ_MAX_BYTES = 64 * 1024 * 1024;
 
 /**
- * The last `max` UTF-16 units of `text`. The cut never starts inside a surrogate pair: a lone low
- * surrogate serializes as an escape the Rust driver cannot parse, and the whole record would be
- * dropped. When the text was cut, the tail starts after the first whitespace in its first KiB, so a
- * token cut in half (which redaction could no longer match) is not kept.
+ * The output fields for a finished tool: the whole output, or, over the bound, none and
+ * `outputOmitted: true` (as the store does over its bound). Measured as the JSON-encoded string, so
+ * the item line stays within the driver's record limit however the text escapes.
  */
-export function outputTail(text: string, max = OUTPUT_TAIL_CHARS): string {
-  if (text.length <= max) return text;
-  let tail = text.slice(-max);
-  const space = tail.slice(0, 1024).search(/\s/);
-  if (space >= 0) tail = tail.slice(space + 1);
-  else if (/^[\udc00-\udfff]/.test(tail)) tail = tail.slice(1);
-  return tail;
+export function toolOutputFields(text: string | undefined, maxBytes = TOOL_OUTPUT_READ_MAX_BYTES): { output?: string; outputOmitted?: true } {
+  if (text === undefined || text.length === 0) return {};
+  if (text.length * 6 + 2 > maxBytes && Buffer.byteLength(JSON.stringify(text), "utf8") > maxBytes) return { outputOmitted: true };
+  return { output: text };
+}
+
+/** As {@link toolOutputFields} for a tool's JSON result (MCP content): whole, or omitted over the bound. */
+export function toolValueFields<T>(value: T | undefined, maxBytes = TOOL_OUTPUT_READ_MAX_BYTES): { output?: T; outputOmitted?: true } {
+  if (value === undefined) return {};
+  const json = JSON.stringify(value);
+  if (json !== undefined && json.length * 3 > maxBytes && Buffer.byteLength(json, "utf8") > maxBytes) return { outputOmitted: true };
+  return { output: value };
 }
 
 type Item<T extends HelperItem["type"]> = Extract<HelperItem, { type: T }>;

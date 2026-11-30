@@ -1,14 +1,18 @@
 // Decides whether the unified composer renders as a compact 1-line pill
 // (+ / single-line editor / controls / send) or auto-expands to the 2-row tray.
-// Adapted from Synara's useComposerSingleRow hysteresis model (MIT) + GOAT 1 isComposerResting:
+// Adapted from Synara's useComposerSingleRow hysteresis model (MIT, Copyright 2026 T3 Tools Inc.
+// and Emanuele Di Pietro; docs/PROVENANCE.md) + GOAT 1 isComposerResting:
 // - Expands immediately on newline, multi-block content, wrapped line, large-paste chips,
-//   open dock/drawer, editing state, attachments/review comments, or narrow width (< 460px).
+//   open dock/drawer, editing state, attachments/review comments, cramped editor slot (< 190px),
+//   0px editor slot, or narrow surface width (< 460px).
 // - Records single-row chrome width & rejected input so expanding to the wider 2-row editor
 //   never oscillates back into compact mode while typing near the right edge.
+// - Defers layout flips during active CJK IME composition (compositionstart..compositionend).
 // - Collapses cleanly back to the 1-line pill when cleared or shortened well below slot width.
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 
 const EDITOR_SELECTOR = '[data-testid="composer-editor"]';
+const EDITOR_CONTAINER_SELECTOR = '[data-composer-editor-container="true"]';
 const SURFACE_SELECTOR = "[data-chat-composer-surface]";
 const LARGE_PASTE_SELECTOR = "[data-large-paste-chip]";
 const CHIP_SELECTOR =
@@ -16,6 +20,8 @@ const CHIP_SELECTOR =
 
 /** Minimum composer surface width (px) required for the compact 1-line pill layout. */
 export const COMPACT_COMPOSER_MIN_WIDTH_PX = 460;
+/** Minimum usable inline editor slot width (px) required to stay in compact 1-line mode. */
+export const MIN_COMPACT_EDITOR_SLOT_PX = 190;
 /** Share of the surface assumed to be row chrome before the compact row has ever been measured. */
 const UNMEASURED_ROW_CHROME_SHARE = 0.52;
 /** Required clearance (px) between line width and editor slot to stay in 1-line compact mode. */
@@ -84,6 +90,8 @@ export function useComposerSingleRow(input: {
   promptRef.current = prompt;
   const singleRowRef = useRef(singleRow);
   singleRowRef.current = singleRow;
+  // Defer layout flips while an IME composition (CJK / dead keys) is in progress.
+  const isComposingRef = useRef(false);
 
   // Input rejected by the compact row, so the wider 2-row editor never falsely flips back to compact.
   const rowRejectedInputRef = useRef<{
@@ -94,9 +102,11 @@ export function useComposerSingleRow(input: {
   const attachmentRef = useRef<{
     readonly form: HTMLDivElement;
     readonly editor: HTMLElement;
+    readonly editorContainer: HTMLElement;
     readonly surface: HTMLElement;
     readonly resizeObserver: ResizeObserver | null;
     readonly mutationObserver: MutationObserver | null;
+    readonly detachComposition: () => void;
     readonly sync: () => void;
   } | null>(null);
 
@@ -107,25 +117,31 @@ export function useComposerSingleRow(input: {
       attached !== null &&
       attached.form === form &&
       attached.editor.isConnected &&
+      attached.editorContainer.isConnected &&
       attached.surface.isConnected
     ) {
       return;
     }
     attached?.resizeObserver?.disconnect();
     attached?.mutationObserver?.disconnect();
+    attached?.detachComposition();
     attachmentRef.current = null;
 
     const editor = form?.querySelector<HTMLElement>(EDITOR_SELECTOR);
     const surface = form?.querySelector<HTMLElement>(SURFACE_SELECTOR);
     if (!form || !editor || !surface) return;
+    const editorContainer = form.querySelector<HTMLElement>(EDITOR_CONTAINER_SELECTOR) ?? editor;
 
     const sync = () => {
+      // Never flip compact <-> expanded mid-IME composition (preserves active CJK candidate window).
+      if (isComposingRef.current) return;
+
       const externalPrompt = promptRef.current;
       if (externalPrompt !== undefined && externalPrompt.includes("\n")) {
         setFits(false);
         return;
       }
-      if (form.querySelector(LARGE_PASTE_SELECTOR) !== null) {
+      if (editorContainer.querySelector(LARGE_PASTE_SELECTOR) !== null) {
         setFits(false);
         return;
       }
@@ -135,22 +151,34 @@ export function useComposerSingleRow(input: {
       }
 
       const surfaceWidth = surface.getBoundingClientRect().width;
-      if (surfaceWidth > 0 && surfaceWidth < COMPACT_COMPOSER_MIN_WIDTH_PX) {
+      // Unmeasured environment (e.g. jsdom with 0px surface rect): structural checks above already passed.
+      if (surfaceWidth <= 0) {
+        rowRejectedInputRef.current = null;
+        setFits(true);
+        return;
+      }
+      if (surfaceWidth < COMPACT_COMPOSER_MIN_WIDTH_PX) {
         setFits(false);
         return;
       }
 
       const editorWidth = editor.getBoundingClientRect().width;
-      // Unmeasured environment (e.g. jsdom with 0px rects) or hidden pane:
-      // structural checks above already passed, so single-row fits.
-      if (surfaceWidth <= 0 || editorWidth <= 0) {
-        rowRejectedInputRef.current = null;
-        setFits(true);
+      // Measured surface with zero-width editor slot cannot render a usable 1-line pill -> expand.
+      if (editorWidth <= 0) {
+        setFits(false);
         return;
       }
 
       if (singleRowRef.current) {
         rowChromeWidthRef.current = Math.max(0, surfaceWidth - editorWidth);
+      }
+
+      const recordedChrome = rowChromeWidthRef.current ?? 0;
+      const usableSlotWidth = recordedChrome > 0 ? surfaceWidth - recordedChrome : editorWidth;
+      // Even when empty, require a minimum usable editor slot width so cramped coding composers fall back to 2-row.
+      if (usableSlotWidth < MIN_COMPACT_EDITOR_SLOT_PX) {
+        setFits(false);
+        return;
       }
 
       if (isEditorEmpty(editor)) {
@@ -201,19 +229,44 @@ export function useComposerSingleRow(input: {
     resizeObserver?.observe(editor);
     resizeObserver?.observe(surface);
 
+    // Scoped strictly to the editor container so live timers / tooltip hovers / trigger highlights never reflow.
     const mutationObserver =
       typeof MutationObserver === "undefined"
         ? null
         : new MutationObserver(() => {
             sync();
           });
-    mutationObserver?.observe(form, {
+    mutationObserver?.observe(editorContainer, {
       childList: true,
       subtree: true,
       characterData: true,
     });
 
-    attachmentRef.current = { form, editor, surface, resizeObserver, mutationObserver, sync };
+    const onCompositionStart = () => {
+      isComposingRef.current = true;
+    };
+    const onCompositionEnd = () => {
+      isComposingRef.current = false;
+      sync();
+    };
+    editorContainer.addEventListener("compositionstart", onCompositionStart);
+    editorContainer.addEventListener("compositionend", onCompositionEnd);
+    const detachComposition = () => {
+      isComposingRef.current = false;
+      editorContainer.removeEventListener("compositionstart", onCompositionStart);
+      editorContainer.removeEventListener("compositionend", onCompositionEnd);
+    };
+
+    attachmentRef.current = {
+      form,
+      editor,
+      editorContainer,
+      surface,
+      resizeObserver,
+      mutationObserver,
+      detachComposition,
+      sync,
+    };
     sync();
   });
 
@@ -226,6 +279,7 @@ export function useComposerSingleRow(input: {
     () => () => {
       attachmentRef.current?.resizeObserver?.disconnect();
       attachmentRef.current?.mutationObserver?.disconnect();
+      attachmentRef.current?.detachComposition();
       attachmentRef.current = null;
     },
     [],

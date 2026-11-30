@@ -3,7 +3,7 @@
 // with a stable non-unmounting DOM layout that switches seamlessly between:
 // - Compact 1-line resting pill (~48-52px, rounded-[24px]) when single-line & unobstructed & width >= 460px
 // - Auto-expanded 2-row tray (rounded-2xl, auto-growing up to max-h-52) on multiline/wrap/dock/editing/chips/narrow width.
-import { useRef, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useRef, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import type { RuntimeMode } from "@goat/contracts";
 import { ComposerSurface } from "../../../components/chat/ComposerSurface";
 import { ComposerAttachButton } from "../../../components/chat/ComposerAttachAction";
@@ -14,6 +14,9 @@ import { V1Boundary } from "../../V1Boundary.tsx";
 import { useComposerSingleRow } from "./useComposerSingleRow.ts";
 
 const noop = () => {};
+
+const INTERACTIVE_COMPOSER_DESCENDANT =
+  'button, a, input, select, textarea, [role="button"], [role="combobox"], [role="menuitem"], [role="option"], [data-slot="select-trigger"], [data-chat-composer-top-drawer]';
 
 export function V1ThreadComposer(props: {
   readonly variant?: "thread" | "bot" | undefined;
@@ -51,6 +54,19 @@ export function V1ThreadComposer(props: {
     prompt: props.prompt,
   });
 
+  // Clicking empty padding on the composer pill/surface focuses the inline TipTap editor without disturbing controls.
+  const handleSurfaceMouseDown = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.closest('[data-testid="composer-editor"]')) return;
+    if (target.closest(INTERACTIVE_COMPOSER_DESCENDANT)) return;
+    const editor = formRef.current?.querySelector<HTMLElement>('[data-testid="composer-editor"]');
+    if (!editor || editor.getAttribute("aria-disabled") === "true") return;
+    event.preventDefault();
+    editor.focus();
+  }, []);
+
   const boundaryStyle: CSSProperties =
     variant === "bot"
       ? {
@@ -63,10 +79,10 @@ export function V1ThreadComposer(props: {
           ["--chat-content-max-width" as string]: "40.75rem",
         }
       : {
-          backgroundColor: "transparent",
+          backgroundColor: "var(--background)",
           boxSizing: "border-box",
           paddingBottom: 20,
-          paddingInline: 48,
+          paddingInline: "var(--goat2-chat-gutter, clamp(16px, 4.5cqi, 48px))",
           paddingTop: 8,
         };
 
@@ -102,6 +118,7 @@ export function V1ThreadComposer(props: {
                     <div
                       data-chat-composer-surface="true"
                       data-composer-layout={isCompactSingleRow ? "compact" : "expanded"}
+                      onMouseDown={handleSurfaceMouseDown}
                       className={cn(
                         "transition-[background-color,border-radius] duration-150",
                         isCompactSingleRow ? "rounded-[24px]" : "rounded-2xl",
@@ -114,7 +131,7 @@ export function V1ThreadComposer(props: {
                         className={cn(
                           "grid min-w-0",
                           isCompactSingleRow
-                            ? "min-h-[48px] grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-1.5 px-2.5 py-1.5 sm:px-3"
+                            ? "min-h-[48px] cursor-text grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-1.5 px-2.5 py-1.5 sm:px-3"
                             : "grid-cols-1",
                         )}
                       >

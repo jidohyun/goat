@@ -8,7 +8,10 @@ import { useThreadComposerState } from "./useThreadComposerState.ts";
 import { __resetComposerDraftStoreForTests } from "./composerDraftStore.ts";
 import { __resetPromptHistoryForTests } from "./composerPromptHistory.ts";
 import { __resetPromptStashForTests } from "./promptStashStore.ts";
-import { COMPACT_COMPOSER_MIN_WIDTH_PX } from "./useComposerSingleRow.ts";
+import {
+  COMPACT_COMPOSER_MIN_WIDTH_PX,
+  MIN_COMPACT_EDITOR_SLOT_PX,
+} from "./useComposerSingleRow.ts";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -228,10 +231,134 @@ describe("V1ThreadComposer compact 1-line auto-growing layout & variant='bot'", 
     act(() => triggerResize(surface));
     expect(composerRoot.getAttribute("data-composer-layout")).toBe("expanded");
 
-    // Widening back to >= 460px collapses cleanly to compact
+    // Widening back to >= 460px with usable editor slot (>= 190px) collapses cleanly to compact
     surfaceWidth = COMPACT_COMPOSER_MIN_WIDTH_PX + 100;
     act(() => triggerResize(surface));
     expect(composerRoot.getAttribute("data-composer-layout")).toBe("compact");
+  });
+
+  it("expands when editor slot is 0px or cramped (< 190px) on a measured surface, and defers flips during IME composition", () => {
+    let surfaceWidth = 500;
+    let editorWidth = 260;
+
+    function CrampedHarness() {
+      const [value, setValue] = useState("");
+      return createElement(V1ThreadComposer, {
+        variant: "thread",
+        prompt: value,
+        runtimeMode: "full-access",
+        onRuntimeModeChange: () => {},
+        attachments: { title: "Attach files" },
+        picker: createElement("span", null, "Model"),
+        send: createElement("button", { type: "button" }, "Send"),
+        input: createElement(ComposerPromptEditor, {
+          value,
+          placeholder: "Ask anything",
+          onChange: setValue,
+          onSubmit: () => {},
+        }),
+      });
+    }
+
+    act(() => root.render(createElement(CrampedHarness)));
+
+    const composerRoot = host.querySelector<HTMLElement>("[data-goat2-composer]")!;
+    const surface = host.querySelector<HTMLElement>("[data-chat-composer-surface]")!;
+    const editor = host.querySelector<HTMLElement>('[data-testid="composer-editor"]')!;
+    const editorContainer = host.querySelector<HTMLElement>('[data-composer-editor-container="true"]')!;
+
+    vi.spyOn(surface, "getBoundingClientRect").mockImplementation(
+      () => ({ width: surfaceWidth, height: 48, top: 0, left: 0, right: surfaceWidth, bottom: 48, x: 0, y: 0, toJSON: () => ({}) }),
+    );
+    vi.spyOn(editor, "getBoundingClientRect").mockImplementation(
+      () => ({ width: editorWidth, height: 28, top: 0, left: 0, right: editorWidth, bottom: 28, x: 0, y: 0, toJSON: () => ({}) }),
+    );
+
+    // Healthy slot (500px surface, 260px editor >= 190px) -> compact
+    act(() => triggerResize(surface));
+    expect(composerRoot.getAttribute("data-composer-layout")).toBe("compact");
+
+    // 0px editor slot on measured surface -> expands (never locks compact)
+    editorWidth = 0;
+    act(() => triggerResize(surface));
+    expect(composerRoot.getAttribute("data-composer-layout")).toBe("expanded");
+
+    // Restore healthy slot -> collapses cleanly back to compact
+    editorWidth = MIN_COMPACT_EDITOR_SLOT_PX + 70;
+    act(() => triggerResize(surface));
+    expect(composerRoot.getAttribute("data-composer-layout")).toBe("compact");
+
+    // Cramped empty editor slot (500px surface, 100px editor < 190px) -> expands to 2-row tray
+    editorWidth = 100;
+    act(() => triggerResize(surface));
+    expect(composerRoot.getAttribute("data-composer-layout")).toBe("expanded");
+
+    // Restore healthy width (700px surface, 300px editor) -> compact
+    surfaceWidth = 700;
+    editorWidth = 300;
+    act(() => triggerResize(surface));
+    expect(composerRoot.getAttribute("data-composer-layout")).toBe("compact");
+
+    // Active IME composition defers layout flip until compositionend
+    act(() => {
+      editorContainer.dispatchEvent(new Event("compositionstart", { bubbles: true }));
+    });
+    surfaceWidth = 400;
+    act(() => triggerResize(surface));
+    expect(composerRoot.getAttribute("data-composer-layout")).toBe("compact");
+
+    act(() => {
+      editorContainer.dispatchEvent(new Event("compositionend", { bubbles: true }));
+    });
+    expect(composerRoot.getAttribute("data-composer-layout")).toBe("expanded");
+  });
+
+  it("focuses the inline editor when clicking empty padding on the compact pill surface", () => {
+    function FocusHarness() {
+      const [value, setValue] = useState("");
+      return createElement(V1ThreadComposer, {
+        variant: "bot",
+        prompt: value,
+        attachments: { title: "Attach files" },
+        picker: createElement("button", { type: "button", "data-test-picker-btn": "" }, "Model"),
+        send: createElement("button", { type: "button", "data-test-send-btn": "" }, "Send"),
+        input: createElement(ComposerPromptEditor, {
+          value,
+          placeholder: "Message GOAT",
+          ariaLabel: "Message GOAT",
+          onChange: setValue,
+          onSubmit: () => {},
+        }),
+      });
+    }
+
+    act(() => root.render(createElement(FocusHarness)));
+
+    const surface = host.querySelector<HTMLElement>("[data-chat-composer-surface]")!;
+    const grid = host.querySelector<HTMLElement>("[data-chat-composer-layout-grid]")!;
+    const editor = host.querySelector<HTMLElement>('[data-testid="composer-editor"]')!;
+    const pickerBtn = host.querySelector<HTMLButtonElement>("[data-test-picker-btn]")!;
+
+    expect(document.activeElement).not.toBe(editor);
+
+    // Clicking empty padding on the compact pill focuses the TipTap editor
+    act(() => {
+      grid.dispatchEvent(new MouseEvent("mousedown", { button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(editor);
+
+    // Clicking an interactive button does NOT steal focus back to the editor
+    act(() => {
+      pickerBtn.focus();
+      pickerBtn.dispatchEvent(new MouseEvent("mousedown", { button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(pickerBtn);
+
+    // Clicking outer surface padding focuses the editor again
+    act(() => {
+      surface.dispatchEvent(new MouseEvent("mousedown", { button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(editor);
   });
 
   it("renders variant='bot' without coding-only runtimeMode, supports per-bot draftKey, send/stop, and CJK IME keyCode 229 guard", () => {

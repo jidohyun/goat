@@ -51,7 +51,7 @@ fn command_execution() {
     assert!(v.get("output").is_none());
 }
 #[test]
-fn a_finished_command_carries_its_output_bounded_to_its_end() {
+fn a_finished_command_carries_its_output_whole_or_not_at_all() {
     // Owner data rule 2026-12-01: the finished item carries the output; the host keeps it in
     // the thread's blobs (no re-read from Codex needed once the session is gone).
     let v = project(
@@ -59,19 +59,23 @@ fn a_finished_command_carries_its_output_bounded_to_its_end() {
     );
     assert_eq!(v["output"], "a\nb\n");
     assert!(v.get("outputOmitted").is_none());
-    // Longer than the bound: its end is kept, after a marker, never cut inside a character
-    // (the cut is made after redaction, on the way out: crate::output::scrub_tool_call).
-    let long = format!("{}{}END", "é".repeat(200_000), "x".repeat(10));
-    let kept = goat2_engine_codex::items::kept_text(&long);
-    let kept = kept.as_str();
-    assert!(
-        kept.starts_with("[earlier output not kept]\n"),
-        "{}",
-        &kept[..40]
+    // Over the bound (limits::TOOL_OUTPUT_READ_MAX_BYTES): omitted, never cut (lane E); up to
+    // it, whole. The store makes the one visible cut after reading everything.
+    let bound = goat2_engine_codex::items::OUTPUT_KEEP_BYTES;
+    let at = "é".repeat(bound / 2);
+    assert_eq!(
+        goat2_engine_codex::items::kept_text(&at).map(|t| t.len()),
+        Some(bound)
     );
-    assert!(kept.ends_with("xxxxxxxxxxEND"));
-    assert!(kept.len() <= goat2_engine_codex::items::OUTPUT_KEEP_BYTES);
-    assert!(kept.len() > goat2_engine_codex::items::OUTPUT_KEEP_BYTES - 4);
+    assert_eq!(
+        goat2_engine_codex::items::kept_text(&format!("{at}x")),
+        None
+    );
+    let v = project(
+        json!({"type":"commandExecution","id":"c","command":"ls","status":"completed","aggregatedOutput":format!("{at}x")}),
+    );
+    assert!(v.get("output").is_none());
+    assert_eq!(v["outputOmitted"], true);
 }
 #[test]
 fn a_tool_output_too_large_to_keep_whole_is_left_to_codex() {
@@ -83,7 +87,7 @@ fn a_tool_output_too_large_to_keep_whole_is_left_to_codex() {
     assert!(small.get("outputOmitted").is_none());
     let big = project(
         json!({"type":"mcpToolCall","id":"m","server":"s","tool":"t","arguments":{},"status":"completed",
-        "result":{"content":[{"type":"text","text":"z".repeat(300_000)}]}}),
+        "result":{"content":[{"type":"text","text":"z".repeat(goat2_engine_codex::items::OUTPUT_KEEP_BYTES)}]}}),
     );
     assert!(big.get("output").is_none());
     assert_eq!(big["outputOmitted"], true);

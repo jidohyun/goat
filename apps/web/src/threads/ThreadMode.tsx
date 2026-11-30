@@ -421,7 +421,7 @@ export function ThreadMode({ ui, setUi, rail, lights, stamp, toggleSidebar }: {
       top={<>
         <div style={{ height: 40, flexShrink: 0 }} aria-hidden="true" />
         {(!snap.cardsCaughtUp || snap.fromCache) && <P.UpdatingLine text={snap.connection === "closed" ? "Not connected to GOAT host" : "Updating"} />}
-        {sidebarError && <div role="alert" data-sidebar-error="" style={{ color: "#5D5D5D", fontFamily: '"SF Pro", system-ui, sans-serif', fontSize: 12, lineHeight: "16px", padding: "0 12px 6px" }}>{sidebarError}</div>}
+        {sidebarError && <div role="alert" data-sidebar-error="" style={{ color: "var(--goat2-muted, #5D5D5D)", fontFamily: '"SF Pro", system-ui, sans-serif', fontSize: 12, lineHeight: "16px", padding: "0 12px 6px" }}>{sidebarError}</div>}
       </>}
       search={<V1Boundary data-thread-sidebar-header="" style={{ padding: 8 }}>
         {/* v1's top row (SidebarThreadHeader): search, the project filter (when there are projects) and new thread. */}
@@ -434,6 +434,14 @@ export function ThreadMode({ ui, setUi, rail, lights, stamp, toggleSidebar }: {
           onOpenThread={open}
           onPin={(threadId, orderKey) => command(orderKey !== null ? { type: "pin_thread", threadId, orderKey } : { type: "pin_thread", threadId }, "Could not pin")}
           onUnpin={(threadId) => command({ type: "unpin_thread", threadId }, "Could not unpin")}
+          onReorderPinned={(threadId, orderKey) => {
+            setSidebarError(null);
+            // v1's toast title for a refused pinned reorder (Sidebar.tsx:1935).
+            return client.command({ type: "reorder_pinned_thread", threadId, orderKey }).then((r) => {
+              if (!r.ok) setSidebarError("Failed to reorder pinned threads: " + (r.error?.message ?? "the host did not take this."));
+              return r.ok;
+            });
+          }}
           onRename={(threadId, title) => command({ type: "rename_thread", threadId, title }, "Could not rename")}
           onSettle={(threadId) => command({ type: "settle_thread", threadId }, "Could not settle")}
           onUnsettle={(threadId) => command({ type: "unsettle_thread", threadId }, "Could not un-settle")}
@@ -481,13 +489,13 @@ export function ThreadMode({ ui, setUi, rail, lights, stamp, toggleSidebar }: {
       threadPanel={selected ? <V1ThreadDetailsPopover key={selected.id} threadId={selected.id} card={selected} cards={snap.cards}
         agents={<V1AgentsDetailsSection threadId={selected.id} card={selected} cards={snap.cards} onOpenThread={open} />} /> : !opening ? <NewThreadDetailsToggle /> : undefined}
       header={selected ? <ThreadHeaderBreadcrumb project={threadProjectLabel(selected, hostProjects.projects)} title={selected.title} /> : null}
-      main={<div data-chat-column="" style={{ backgroundColor: "var(--goat2-bg, #FFFFFF)", display: "flex", flexDirection: "column", height: "100%", minHeight: 0, overflow: "clip", width: "100%" }}>
+      main={<div data-chat-column="" style={{ backgroundColor: "var(--goat2-canvas, #FFFFFF)", color: "var(--goat2-ink, #0D0D0D)", display: "flex", flexDirection: "column", height: "100%", minHeight: 0, overflow: "clip", width: "100%" }}>
         {/* An open thread whose card has not arrived yet (cold start without a cache, or after cards_reset): a blank pane
             until the cards catch up, never the new-thread hero; once caught up a thread id with no card is a new thread. */}
         {nativeAgent && nativeAgent.parentThreadId === ui.threadId
           ? <NativeAgentView key={nativeAgent.key} initial={nativeAgent} client={client} providers={providers ?? []} onParent={() => setNativeAgent(null)} />
           : opening
-          ? <div data-thread-opening="" role="status" style={{ alignItems: "center", color: "#8F8F8F", display: "flex", flex: 1, fontFamily: '"SF Pro", system-ui, sans-serif', fontSize: 12, justifyContent: "center", minHeight: 0 }}>
+          ? <div data-thread-opening="" role="status" style={{ alignItems: "center", color: "var(--goat2-faint, #8F8F8F)", display: "flex", flex: 1, fontFamily: '"SF Pro", system-ui, sans-serif', fontSize: 12, justifyContent: "center", minHeight: 0 }}>
               {snap.connection === "closed" ? "Not connected to GOAT host" : "Updating"}
             </div>
           : selected === null
@@ -862,7 +870,7 @@ export function ThreadColumn({ card, onStarted, sideChatOf, empty, onSideCommand
   ) : null;
   const send = (
     <div {...(btn(editing ? "Save queued message" : runningPrimary ? "Send (queues behind the running turn)" : "Send", () => void submit(), { "aria-disabled": !canSend }) as object)} data-send=""
-      style={{ alignItems: "center", backgroundColor: canSend ? "var(--goat2-ink, #0D0D0D)" : "color-mix(in srgb, var(--goat2-ink, #0D0D0D) 22%, transparent)", borderRadius: 9999, display: "flex", height: 28, justifyContent: "center", width: 28, flexShrink: 0 }}>
+      style={{ alignItems: "center", backgroundColor: canSend ? "var(--goat2-ink, #0D0D0D)" : "var(--goat2-primary-disabled, #0D0D0D33)", borderRadius: 9999, display: "flex", height: 28, justifyContent: "center", width: 28, flexShrink: 0 }}>
       <svg width="16" height="16" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="var(--goat2-primary-ink, #FFFFFF)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" /></svg>
     </div>
   );
