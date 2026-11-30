@@ -245,13 +245,28 @@ describe("BotChat V1ThreadTimeline upgrade & WorkerPanel markdown", () => {
       });
     });
 
-    // Scoped [data-v1] boundary wraps only the timeline, NOT the Paper composer shell!
+    // Scoped [data-v1] boundary wraps the timeline and unified BotChat V1ThreadComposer (variant="bot").
     const timeline = host.querySelector('[data-bot-timeline="t-bot-1"]');
     expect(timeline).not.toBeNull();
     expect(timeline?.hasAttribute("data-v1")).toBe(true);
     expect(timeline?.querySelector("[data-bot-calm-timeline]")).not.toBeNull();
-    const textarea = host.querySelector("textarea");
-    expect(textarea?.closest("[data-v1]")).toBeNull();
+    const composer = host.querySelector<HTMLElement>('[data-goat2-composer][data-composer-variant="bot"]');
+    expect(composer).not.toBeNull();
+    expect(composer?.getAttribute("data-composer-layout")).toBe("compact");
+    // Coding-only RuntimeMode selector is hidden in variant="bot"
+    expect(composer?.querySelector('[aria-label="Runtime mode"]')).toBeNull();
+    // No provider quota ring — context usage ring only
+    expect(composer?.querySelector("[data-provider-quota-ring]")).toBeNull();
+    const textbox = composer?.querySelector<HTMLElement>('[role="textbox"][aria-label="Message GOAT"]');
+    expect(textbox).not.toBeNull();
+
+    // CJK IME composition (isComposing & keyCode === 229) MUST NOT submit in BotChat composer
+    const sentBeforeIme = transport.sent.filter((f) => f.type === "send_input").length;
+    act(() => {
+      textbox!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }));
+      textbox!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }));
+    });
+    expect(transport.sent.filter((f) => f.type === "send_input").length).toBe(sentBeforeIme);
 
     // Stop button is shown while running and dispatches stop_thread
     const stopBtn = host.querySelector<HTMLElement>("[data-bot-stop]");
