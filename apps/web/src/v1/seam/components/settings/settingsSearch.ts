@@ -123,13 +123,67 @@ export const PROVIDER_SEARCH_ITEMS: ReadonlyArray<SettingsSearchItem> = Object.v
   }),
 );
 
+// Live GOAT 2 settings pages indexed for CommandPalette settings search (G20).
+export const LIVE_SETTINGS_SEARCH_ITEMS: ReadonlyArray<SettingsSearchItem> = [
+  ...PROVIDER_SEARCH_ITEMS,
+  {
+    id: "general",
+    title: "General",
+    to: "/settings/general",
+    searchTerms: ["general", "defaults", "composer", "snooze", "display", "model", "text generation"],
+  },
+  {
+    id: "appearance",
+    title: "Appearance",
+    to: "/settings/appearance",
+    searchTerms: ["appearance", "theme", "dark", "light", "system", "contrast", "diff colors", "typography", "font", "motion"],
+  },
+  {
+    id: "goat-bot",
+    title: "GOAT Bot",
+    to: "/settings/goat-bot",
+    searchTerms: ["goat bot", "bot", "assistant", "model", "purpose"],
+  },
+  {
+    id: "projects",
+    title: "Projects",
+    to: "/settings/projects",
+    searchTerms: ["projects", "workspace", "scripts", "default model"],
+  },
+  {
+    id: "integrations",
+    title: "Skills & MCP",
+    to: "/settings/integrations",
+    searchTerms: ["integrations", "skills", "mcp", "servers", "tools"],
+  },
+  {
+    id: "notifications",
+    title: "Notifications",
+    to: "/settings/decision-inbox",
+    targetId: "notifications",
+    searchTerms: ["notifications", "alerts", "sound", "dock badge"],
+  },
+  {
+    id: "connections",
+    title: "Machines",
+    to: "/settings/connections",
+    searchTerms: ["machines", "connections", "fleet", "remote", "pairing", "phone"],
+  },
+  {
+    id: "archived",
+    title: "Archived Threads",
+    to: "/settings/archived",
+    searchTerms: ["archived", "threads", "restore", "unarchive"],
+  },
+];
+
 export function isSettingsOverviewVisible(search: SettingsScopeSearch): boolean {
   const target = validateSettingsScopeSearch({ ...search });
   return Boolean(target.project);
 }
 
-// These provider rows have no platform restrictions.
-function settingsForThisPlatform(items: ReadonlyArray<SettingsSearchItem>): ReadonlyArray<SettingsSearchItem> {
+// These rows have no platform restrictions unless an item supplies isVisible.
+export function settingsForThisPlatform(items: ReadonlyArray<SettingsSearchItem>): ReadonlyArray<SettingsSearchItem> {
   return items.filter((item) => item.isVisible?.() ?? true);
 }
 

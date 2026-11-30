@@ -46,6 +46,8 @@ export const threadEnvironment: {
   // started thread's branch switch; GOAT 2 has no branch switching yet, so both fail with the reason.
   readonly stopSession: AtomCommand<{ readonly environmentId: EnvironmentId; readonly input: unknown }, void, Error>;
   readonly updateMetadata: AtomCommand<{ readonly environmentId: EnvironmentId; readonly input: unknown }, void, Error>;
+  // G20 (CommandPaletteThreadItems): records a palette search pick visit; GOAT 2 tracks read baselines locally.
+  readonly visit: AtomCommand<{ readonly environmentId: EnvironmentId; readonly input: unknown }, void, Error>;
 } = {
   loadEarlierHistory: {
     label: "thread:load-earlier-history",
@@ -63,6 +65,7 @@ export const threadEnvironment: {
   }),
   stopSession: { label: "environment-data:commands:thread:stop-session", run: async () => AsyncResult.failure(Cause.fail(new Error(GOAT2_REFS_UNAVAILABLE))) },
   updateMetadata: { label: "environment-data:commands:thread:update-metadata", run: async () => AsyncResult.failure(Cause.fail(new Error(GOAT2_REFS_UNAVAILABLE))) },
+  visit: { label: "environment-data:commands:thread:visit", run: async () => AsyncResult.success(undefined) },
 };
 
 interface Goat2LiveSubagent {

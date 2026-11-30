@@ -30,9 +30,7 @@ import { PlannedSettingsPage } from "./settings/PlannedSettingsPage.tsx";
 import { AppearanceSettingsMain, SETTINGS_APPEARANCE_PATH } from "./settings/AppearanceSettingsPage.tsx";
 import { NotificationsSettingsMain, SETTINGS_NOTIFICATIONS_PATH } from "./settings/NotificationsPage.tsx";
 import { ThreadNotifications } from "./notifications/ThreadNotifications.tsx";
-import { closeThreadRightPanelTab, GeneralSettingsScreen, Goat2BrowserHost, installProviderPort, isConfirmDialogActive, onOpenCommandPalette, openCommandPalette, RailAccountMenu, setV1Location, setV1Navigator, SkillsMcpSettingsScreen, toggleThreadDiffPanel, toggleThreadRightPanel, useV1InboxSummary, V1AppRootOverlay, V1Boundary, V1BotFaceAt, V1BotMarkdown, V1InboxScreen, V1ThreadTimeline } from "@v1/surfaces";
-import { CommandPalette } from "./palette/CommandPalette.tsx";
-import { resolveHostThreadSearcher } from "./palette/search.ts";
+import { closeThreadRightPanelTab, GeneralSettingsScreen, Goat2BrowserHost, installProviderPort, isConfirmDialogActive, openCommandPalette, RailAccountMenu, resolveHostThreadSearcher, setV1Location, setV1Navigator, SkillsMcpSettingsScreen, toggleThreadDiffPanel, toggleThreadRightPanel, usePublishHostProjects, useV1InboxSummary, V1AppRootOverlay, V1Boundary, V1BotFaceAt, V1BotMarkdown, V1CommandPalette, V1InboxScreen, V1ThreadTimeline } from "@v1/surfaces";
 import { ContextUsageRing } from "./threads/ContextUsageRing.tsx";
 import { deriveStatusBanners, StatusBanners } from "./threads/StatusBanners.tsx";
 import { useProviderUsage } from "./agents/useProviderUsage.ts";
@@ -108,7 +106,9 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
   const demo = useHostSelector((s) => s.demo, Object.is);
   const client = useClient();
   const { desktop, build, now } = useHostContext();
-  const { projects } = useHostProjects();
+  const { projects, unavailable: projectsUnavailable } = useHostProjects();
+  // Publish host projects at app root so lifted CommandPalette sees them across all modes (bots, threads, fleet, inbox, settings).
+  usePublishHostProjects(projects, projectsUnavailable);
   const hostSearcher = useMemo(() => resolveHostThreadSearcher(client), [client]);
   // The model picker's "Open Providers" and "+" (providers/navigation.ts).
   useEffect(() => {
@@ -117,7 +117,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
     return () => setProvidersOpener(null);
   }, [setUi]);
   // Where lifted v1 code navigates (v1 useNavigate / Link): settings paths open Settings, v1's thread route
-  // "/<environmentId>/<threadId>" opens the thread in thread mode.
+  // "/<environmentId>/<threadId>" opens the thread in thread mode (or its bot if it is a bot's home thread).
   useEffect(() => {
     setV1Navigator((to) => {
       // v1's decision inbox route (DecisionInboxSidebarRow links to it): GOAT 2's inbox mode (gap G6).
@@ -127,7 +127,12 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
         return;
       }
       const thread = /^\/[^/]+\/([^/]+)$/.exec(to.pathname);
-      if (thread) setUi({ mode: "threads", threadId: decodeURIComponent(thread[1]!) });
+      if (thread) {
+        const decoded = decodeURIComponent(thread[1]!);
+        const matchBot = shortcutStateRef.current.rows.find((r) => r.threadId === decoded);
+        if (matchBot) setUi({ mode: "bots", botId: matchBot.botId, panelThreadId: null });
+        else setUi({ mode: "threads", threadId: decoded });
+      }
     });
   }, [setUi]);
   // Where lifted v1 code reads it is (v1 useLocation): the open settings page, so v1 settings parts (page lead, search
@@ -151,28 +156,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
   const needsCount = rows.filter((r) => railCount(r) > 0).length;
   const [railSearch, setRailSearch] = useState(false);
   const [newBot, setNewBot] = useState(scene === "2PU-1");
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [paletteInitialQuery, setPaletteInitialQuery] = useState("");
-  const addProjectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const openPalette = useCallback((initialQuery = "") => {
-    setPaletteInitialQuery(initialQuery);
-    setPaletteOpen(true);
-  }, []);
-  const closePalette = useCallback(() => setPaletteOpen(false), []);
-  useEffect(() => {
-    return () => {
-      if (addProjectTimerRef.current !== null) clearTimeout(addProjectTimerRef.current);
-    };
-  }, []);
-  useEffect(
-    () =>
-      onOpenCommandPalette((detail) => {
-        // Leave P5-U's AddProjectPalette (`open: "add-project"`) untouched.
-        if (detail.open !== undefined) return;
-        openPalette(detail.query ?? "");
-      }),
-    [openPalette],
-  );
+  const openPalette = useCallback(() => openCommandPalette(), []);
 
   const toggleSidebar = useCallback(() => setUi((s) => ({ sidebarOpen: !s.sidebarOpen })), [setUi]);
   const shortcutStateRef = useRef({ ui, rows, main, bot, cards: hostState.cards });
@@ -196,10 +180,8 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
       if (!action) return;
       switch (action.type) {
         case "open_command_palette":
-          if (isConfirmDialogActive()) return;
-          e.preventDefault();
-          setPaletteInitialQuery("");
-          setPaletteOpen((open) => !open);
+          // Lifted GOAT 1 CommandPalette owns Cmd+K/Ctrl+K directly; only block it while a confirm dialog is active.
+          if (isConfirmDialogActive()) e.preventDefault();
           return;
         case "toggle_sidebar":
           e.preventDefault();
@@ -339,33 +321,44 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
     ? <P.Main chat={<BotChat key={bot.botId} bot={bot} onOpenTask={(id) => setUi({ panelThreadId: id, panelOpen: true })} />} panel={!ui.panelOpen ? null : ui.panelThreadId ? <WorkerPanel threadId={ui.panelThreadId} onBack={() => setUi({ panelThreadId: null })} onOpen={() => setUi((s) => ({ mode: "threads", threadId: s.panelThreadId, panelThreadId: null }))} /> : <Overview bot={bot} scene={scene} onOpenTask={(id) => setUi({ panelThreadId: id })} onEdit={() => setUi({ mode: "settings", settingsPath: SETTINGS_GOAT_BOT_PATH, settingsSearch: { botId: bot.botId } })} />} />
     : <P.Main chat={<Disconnected />} panel={null} />;
 
-  const triggerAddProject = useCallback(() => {
-    if (addProjectTimerRef.current !== null) clearTimeout(addProjectTimerRef.current);
-    if (shortcutStateRef.current.ui.mode !== "threads") {
-      setUi({ mode: "threads" });
-    }
-    addProjectTimerRef.current = setTimeout(() => {
-      addProjectTimerRef.current = null;
-      openCommandPalette({ open: "add-project" });
-    }, 0);
-  }, [setUi]);
+  const projectsUnavailableRef = useRef(projectsUnavailable);
+  projectsUnavailableRef.current = projectsUnavailable;
+  const paletteBots = useMemo(
+    () =>
+      rows.map((r) => ({
+        botId: r.botId,
+        name: r.name,
+        purpose: r.purpose,
+        role: r.role,
+        threadId: r.threadId,
+      })),
+    [rows],
+  );
+  const activePaletteThreadId = ui.mode === "threads" ? ui.threadId : null;
+  const activePaletteCwd =
+    activePaletteThreadId ? (hostState.cards[activePaletteThreadId]?.engine.cwd ?? null) : null;
 
   const commandPalette = (
-    <CommandPalette
-      open={paletteOpen}
-      initialQuery={paletteInitialQuery}
-      onClose={closePalette}
-      cards={hostState.cards}
-      projects={projects}
+    <V1CommandPalette
+      browse={async (partialPath, cwd) => {
+        const r = await client.command({ type: "browse_directory", partialPath, ...(cwd ? { cwd } : {}) });
+        return (r.ok ? r.value?.directoryBrowse : undefined) ?? { error: r.error ?? { message: "The host did not take this." } };
+      }}
+      openProjectFolder={async (workspaceRoot) => {
+        const r = await client.command({ type: "open_project_folder", workspaceRoot });
+        const opened = r.ok ? r.value?.projectOpened : undefined;
+        return opened ?? { error: r.error?.message ?? "The host did not take this." };
+      }}
+      cards={() => shortcutStateRef.current.cards}
+      openThread={(threadId) => setUi({ mode: "threads", threadId })}
+      openNewThread={() => setUi({ mode: "threads", threadId: null })}
+      openBot={(botId) => setUi({ mode: "bots", botId, panelThreadId: null })}
+      projectsUnavailable={() => projectsUnavailableRef.current}
+      searcher={hostSearcher}
       connected={connection === "open"}
-      hostSearcher={hostSearcher}
-      now={now}
-      onOpenThread={(threadId) => setUi({ mode: "threads", threadId })}
-      onOpenBot={(botId) => setUi({ mode: "bots", botId, panelThreadId: null })}
-      onSelectProject={(project) =>
-        setUi({ mode: "settings", settingsPath: SETTINGS_PROJECTS_PATH, settingsSearch: { projectId: project.id } })
-      }
-      onNewThread={() => setUi({ mode: "threads", threadId: null })}
+      bots={paletteBots}
+      cwd={activePaletteCwd}
+      activeThreadId={activePaletteThreadId}
       onToggleSidebar={toggleSidebar}
       onToggleRightPanel={() => {
         if (shortcutStateRef.current.ui.mode === "threads") {
@@ -383,12 +376,6 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
           if (cur.threadId) toggleThreadDiffPanel(cur.threadId);
         }
       }}
-      onAddProject={triggerAddProject}
-      onOpenInbox={() => setUi({ mode: "inbox" })}
-      onOpenAgents={() => setUi({ mode: "fleet" })}
-      onOpenBots={() => setUi({ mode: "bots", botId: main?.botId ?? "main", panelThreadId: null })}
-      onOpenProviders={() => setUi({ mode: "settings", settingsPath: SETTINGS_PROVIDERS_PATH, settingsSearch: {} })}
-      onOpenSettings={(path) => setUi({ mode: "settings", settingsPath: path, settingsSearch: {} })}
     />
   );
 
