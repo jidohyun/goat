@@ -43,6 +43,13 @@
   --goat2-primary-disabled: #0D0D0D33;
   --goat2-accent-blue: #0169CC;
   --goat2-track: #0D0D0D14;
+  --goat2-effort-track: #0D0D0D14;
+  --goat2-effort-fill: #0D0D0D;
+  --goat2-effort-dot-active: #FFFFFFB3;
+  --goat2-effort-dot-idle: #5D5D5D80;
+  --goat2-effort-thumb: #FFFFFF;
+  --goat2-banner-info-bg: #F4F7FE;
+  --goat2-danger-border: #F2C9C9;
   --goat2-ring-track: #DCDCE0;
   --goat2-shadow-popover: #0000001A 0px 12px 32px;
   --goat2-shadow-dialog: #00000029 0px 24px 64px, #0000000A 0px 0px 0px 1px;
@@ -96,6 +103,13 @@ html.dark {
   --goat2-primary-disabled: rgb(236 236 236 / 22%);
   --goat2-accent-blue: #339CFF;
   --goat2-track: rgb(255 255 255 / 14%);
+  --goat2-effort-track: #1A1A1A;
+  --goat2-effort-fill: #3E3E42;
+  --goat2-effort-dot-active: rgb(255 255 255 / 55%);
+  --goat2-effort-dot-idle: rgb(255 255 255 / 26%);
+  --goat2-effort-thumb: #ECECEC;
+  --goat2-banner-info-bg: rgb(51 156 255 / 12%);
+  --goat2-danger-border: rgb(239 68 68 / 32%);
   --goat2-ring-track: rgb(255 255 255 / 18%);
   --goat2-shadow-popover: rgb(0 0 0 / 50%) 0px 12px 32px;
   --goat2-shadow-dialog: rgb(0 0 0 / 65%) 0px 24px 64px, rgb(255 255 255 / 12%) 0px 0px 0px 1px;

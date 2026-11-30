@@ -61,7 +61,7 @@ export function NowStrip({ items, providers, onOpen }: {
                   <NeedsYouDot />
                   <span style={{ ...text(13, INK, 500), ...oneLine, flex: 1 }}>{item.question}</span>
                   <button type="button" data-now-answer="" aria-label={`Answer: ${item.question} (${card.title})`} onClick={(e) => { e.stopPropagation(); open(); }}
-                    style={{ ...text(12, INK, 500), backgroundColor: "var(--goat2-surface-muted, #FFFFFF)", border: "1px solid var(--goat2-card-border, #E2E2E2)", borderRadius: 999, cursor: "pointer", flexShrink: 0, padding: "1px 8px" }}>
+                    style={{ ...text(12, INK, 500), backgroundColor: "var(--goat2-surface, #FFFFFF)", border: "1px solid var(--goat2-card-border, #E2E2E2)", borderRadius: 999, cursor: "pointer", flexShrink: 0, padding: "1px 8px" }}>
                     Answer
                   </button>
                 </div>

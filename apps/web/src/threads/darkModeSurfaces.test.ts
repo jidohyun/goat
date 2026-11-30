@@ -72,6 +72,8 @@ describe("dark mode surface tokens", () => {
       "threads/StatusBanners.tsx",
       "threads/ContextUsageRing.tsx",
       "providers/ModelChip.tsx",
+      "providers/ProviderDetail.tsx",
+      "bot-home/NowStrip.tsx",
       "v1/seam/goat2/composer/V1ThreadComposer.tsx",
       "v1/seam/goat2/composer/ComposerPromptEditor.tsx",
       "App.tsx",
@@ -82,6 +84,9 @@ describe("dark mode surface tokens", () => {
       const matches = cleaned.match(forbiddenNeutralLightHex);
       expect(matches, `${file} still contains un-tokenized light hexes: ${matches?.join(", ")}`).toBeNull();
     }
+
+    const providerDetail = stripTokenFallbacksAndComments(readSrc("providers/ProviderDetail.tsx"));
+    expect(providerDetail).not.toMatch(/#F4F7FE|#F2C9C9/i);
   });
 
   it("wires semantic theme classes/vars on ThreadFrame, V1ThreadComposer, ComposerPromptEditor, and ModelChip", () => {

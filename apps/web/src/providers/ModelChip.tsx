@@ -261,15 +261,15 @@ function EffortColumn({ selection, model, onPick }: { selection: Selection; mode
         onValueChange={(value) => { const option = steps[value as number]; if (option && value !== index) onPick(withOption(sel, reasoning.id, option.id)); }}
         style={{ height: 166, marginTop: 6 }}>
         <SliderPrimitive.Control style={{ cursor: "pointer", display: "flex", height: "100%", justifyContent: "center", position: "relative", touchAction: "none", userSelect: "none", width: EFFORT }}>
-          <SliderPrimitive.Track style={{ backgroundColor: "var(--goat2-track, #0D0D0D14)", borderRadius: 99, height: "100%", overflow: "hidden", position: "relative", width: EFFORT }}>
-            <span aria-hidden="true" style={{ backgroundColor: INK, borderRadius: 99, bottom: 0, left: 0, position: "absolute", right: 0,
+          <SliderPrimitive.Track style={{ backgroundColor: "var(--goat2-effort-track, #0D0D0D14)", borderRadius: 99, height: "100%", overflow: "hidden", position: "relative", width: EFFORT }}>
+            <span aria-hidden="true" style={{ backgroundColor: "var(--goat2-effort-fill, #0D0D0D)", borderRadius: 99, bottom: 0, left: 0, position: "absolute", right: 0,
               height: `calc(${EFFORT}px + (100% - ${EFFORT}px) * ${effortStepFraction(index, steps.length)})` }} />
             {steps.map((option, i) => (
-              <span key={option.id} aria-hidden="true" style={{ backgroundColor: i < index ? "var(--goat2-primary-ink, #FFFFFF)" : FAINT, opacity: i < index ? 0.7 : 0.5, borderRadius: 99, bottom: stopPosition(i, steps.length), height: 4,
+              <span key={option.id} aria-hidden="true" style={{ backgroundColor: i < index ? "var(--goat2-effort-dot-active, #FFFFFFB3)" : "var(--goat2-effort-dot-idle, #5D5D5D80)", borderRadius: 99, bottom: stopPosition(i, steps.length), height: 4,
                 left: "50%", position: "absolute", transform: "translate(-50%, 50%)", width: 4 }} />
             ))}
             <SliderPrimitive.Thumb getAriaLabel={() => "Effort"} getAriaValueText={(_f, value) => steps[value]?.label ?? ""}
-              style={{ backgroundColor: "var(--goat2-primary-ink, #FFFFFF)", borderRadius: 99, boxShadow: "#0000001A 0px 4px 6px -1px, #0000001A 0px 2px 4px -2px, #00000014 0px 0px 0px 1px", height: EFFORT, width: EFFORT }} />
+              style={{ backgroundColor: "var(--goat2-effort-thumb, #FFFFFF)", borderRadius: 99, boxShadow: "#0000001A 0px 4px 6px -1px, #0000001A 0px 2px 4px -2px, #00000014 0px 0px 0px 1px", height: EFFORT, width: EFFORT }} />
           </SliderPrimitive.Track>
         </SliderPrimitive.Control>
       </SliderPrimitive.Root>

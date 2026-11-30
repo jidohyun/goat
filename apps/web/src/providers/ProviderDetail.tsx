@@ -145,7 +145,7 @@ function Banner({ e }: { e: ServerProviderEntry }) {
   const why = e.probe.auth.action?.message ?? hostWhy
     ?? `Sign in so GOAT can run ${titleParts(e).name}.`;
   return (
-    <div style={{ alignItems: "center", backgroundColor: "#F4F7FE", borderRadius: 10, display: "flex", gap: 10, marginTop: 10, paddingBlock: 12, paddingInline: 14 }}>
+    <div style={{ alignItems: "center", backgroundColor: "var(--goat2-banner-info-bg, #F4F7FE)", borderRadius: 10, display: "flex", gap: 10, marginTop: 10, paddingBlock: 12, paddingInline: 14 }}>
       <DotMark dot="blue" />
       <span style={text(13)}>{why}</span>
     </div>
@@ -157,7 +157,7 @@ function RepairCard({ e, onReinstall, busy }: { e: ServerProviderEntry; onReinst
   const [open, setOpen] = useState(false);
   const name = titleParts(e).name;
   return (
-    <div role="group" aria-label="Needs repair" style={{ borderRadius: 10, boxShadow: "#F2C9C9 0px 0px 0px 1px inset", display: "flex", flexDirection: "column", gap: 10, marginTop: 10, padding: 14 }}>
+    <div role="group" aria-label="Needs repair" style={{ borderRadius: 10, boxShadow: "var(--goat2-danger-border, #F2C9C9) 0px 0px 0px 1px inset", display: "flex", flexDirection: "column", gap: 10, marginTop: 10, padding: 14 }}>
       <div style={text(14, INK, 600)}>{name} can’t start{e.probe.message ? ": " + lower(e.probe.message) : "."}</div>
       <div style={text(13, MUTED)}>{onReinstall ? "Reinstalling keeps your settings and account. It takes about a minute." : `Reinstall ${name} on this Mac, then check again.`}</div>
       {onReinstall ? <div style={{ display: "flex", gap: 8 }}><Button primary onClick={onReinstall} disabled={busy}>Reinstall</Button></div> : null}
