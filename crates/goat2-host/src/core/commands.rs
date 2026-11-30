@@ -1398,7 +1398,6 @@ async fn execute(host: &Host, frame: Command, arrived: tokio::time::Instant) -> 
         }
         Command::OpenMachine { .. }
         | Command::SetMachineInterest { .. }
-        | Command::TrustMachine { .. }
         | Command::StartThread {
             machine: Some(_), ..
         } => Err(Refused::passing(
