@@ -13,6 +13,7 @@ import { Alert, AlertDescription, AlertTitle } from "../../components/ui/alert";
 import { Badge } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import { ScrollArea } from "../../components/ui/scroll-area";
+import { toastManager } from "../../components/ui/toast";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { cn } from "../../lib/utils";
 import { FallbackToastProviders } from "./V1AppRootOverlay";
@@ -122,9 +123,19 @@ export function DeveloperSettingsScreen({ data, onSnapshotCopied }: DeveloperSet
     [data.providers, data.providersUnavailable],
   );
 
-  const { copyToClipboard, isCopied } = useCopyToClipboard<void>({
+  const { copyToClipboard, isCopied } = useCopyToClipboard<string>({
     target: "diagnostic JSON",
     timeout: 1_800,
+    onCopy: (copiedJson) => {
+      onSnapshotCopied?.(copiedJson);
+    },
+    onError: (error) => {
+      toastManager.add({
+        type: "error",
+        title: "Could not copy diagnostic JSON",
+        description: error.message || "Clipboard access is unavailable.",
+      });
+    },
   });
 
   const handleCopySnapshot = () => {
@@ -132,8 +143,7 @@ export function DeveloperSettingsScreen({ data, onSnapshotCopied }: DeveloperSet
       ...data,
       sessionUptimeMs: data.sessionUptimeMs ?? Math.max(0, Date.now() - mountedAt),
     });
-    copyToClipboard(json);
-    onSnapshotCopied?.(json);
+    copyToClipboard(json, json);
   };
 
   const commitShort = data.build?.commit
@@ -338,12 +348,13 @@ export function DeveloperSettingsScreen({ data, onSnapshotCopied }: DeveloperSet
               hideScrollbars
               className="w-full max-w-full"
             >
-              <table className="w-full min-w-[520px] text-left text-xs" data-testid="developer-provider-table">
+              <table className="w-full min-w-[580px] text-left text-xs" data-testid="developer-provider-table">
                 <thead className="border-b border-border/60 text-2xs uppercase tracking-widest text-muted-foreground/70">
                   <tr>
                     <th className="whitespace-nowrap px-4 py-2.5 font-semibold sm:pl-5">Driver</th>
                     <th className="whitespace-nowrap px-3 py-2.5 text-right font-semibold">Ready</th>
                     <th className="whitespace-nowrap px-3 py-2.5 text-right font-semibold">Needs sign-in</th>
+                    <th className="whitespace-nowrap px-3 py-2.5 text-right font-semibold">Warning</th>
                     <th className="whitespace-nowrap px-3 py-2.5 text-right font-semibold">Error</th>
                     <th className="whitespace-nowrap px-3 py-2.5 text-right font-semibold">Disabled</th>
                     <th className="whitespace-nowrap px-4 py-2.5 text-right font-semibold sm:pr-5">Total</th>
@@ -371,6 +382,15 @@ export function DeveloperSettingsScreen({ data, onSnapshotCopied }: DeveloperSet
                         {row.needsSignIn > 0 ? (
                           <Badge variant="warning" size="sm">
                             {formatCount(row.needsSignIn)}
+                          </Badge>
+                        ) : (
+                          <span className="text-muted-foreground">0</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 text-right align-middle font-mono tabular-nums">
+                        {row.warning > 0 ? (
+                          <Badge variant="warning" size="sm">
+                            {formatCount(row.warning)}
                           </Badge>
                         ) : (
                           <span className="text-muted-foreground">0</span>

@@ -117,47 +117,85 @@ export interface RedactedDiagnosticSnapshot {
 }
 
 const SAFE_COMMIT_RE = /^[0-9a-fA-F]{4,64}$/;
-const SAFE_BRANCH_RE = /^[A-Za-z0-9._/@+-]{1,120}$/;
+const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/;
+const SECRET_PREFIX_RE = /^(?:sk-|gh[pousr]_|xox[baprs]-|AKIA|ASIA|eyJ|AIza|ya29\.|Bearer\b)/i;
 const SAFE_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
-const SAFE_DRIVER_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** Canonical GOAT provider driver allowlist (providerDriverMeta.ts + contracts). */
+export const KNOWN_PROVIDER_DRIVERS: ReadonlySet<string> = new Set([
+  "acpRegistry",
+  "antigravity",
+  "claudeAgent",
+  "claudeCloud",
+  "codex",
+  "cursor",
+  "cursorCloud",
+  "devinCloud",
+  "fx",
+  "grok",
+  "muse",
+  "omo",
+  "opencode",
+  "pi",
+]);
 
 function sanitizeCount(value: number): number {
   if (!Number.isFinite(value) || value < 0) return 0;
   return Math.floor(value);
 }
 
-function sanitizeCommit(value: string | null | undefined): string | null {
-  if (!value) return null;
+function sanitizeCommit(value: unknown): string | null {
+  if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return SAFE_COMMIT_RE.test(trimmed) ? trimmed : null;
 }
 
-function sanitizeBranch(value: string | null | undefined): string | null {
-  if (!value) return null;
+function sanitizeBranch(value: unknown): string | null {
+  if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  if (!SAFE_BRANCH_RE.test(trimmed) || trimmed.includes("://") || trimmed.includes("..")) {
+  if (!SAFE_BRANCH_RE.test(trimmed)) return null;
+  if (
+    trimmed.includes("@") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.includes("//") ||
+    trimmed.includes("..")
+  ) {
+    return null;
+  }
+  const segments = trimmed.split("/");
+  if (segments.some((segment) => segment.length === 0 || SECRET_PREFIX_RE.test(segment))) {
     return null;
   }
   return trimmed;
 }
 
-function sanitizeIsoTimestamp(value: string | null | undefined): string | null {
-  if (!value) return null;
+function sanitizeIsoTimestamp(value: unknown): string | null {
+  if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return SAFE_ISO_RE.test(trimmed) ? trimmed : null;
 }
 
-function sanitizeDriverId(value: string): string {
+export function sanitizeDriverId(value: unknown): string {
+  if (typeof value !== "string") return "unknown";
   const trimmed = value.trim();
-  return SAFE_DRIVER_RE.test(trimmed) ? trimmed : "unknown";
+  return KNOWN_PROVIDER_DRIVERS.has(trimmed) ? trimmed : "unknown";
+}
+
+export function sanitizeTransportState(value: unknown): DeveloperTransportState {
+  if (value === "open" || value === "connecting" || value === "closed") {
+    return value;
+  }
+  return "closed";
 }
 
 export function resolveConnectionStatus(input: {
   readonly transportState: DeveloperTransportState;
   readonly demoMode: boolean;
 }): DeveloperConnectionStatus {
-  if (input.transportState === "connecting") return "connecting";
-  if (input.transportState === "closed") return "disconnected";
+  const transportState = sanitizeTransportState(input.transportState);
+  if (transportState === "connecting") return "connecting";
+  if (transportState === "closed") return "disconnected";
   return input.demoMode ? "demo" : "connected";
 }
 
@@ -275,8 +313,9 @@ export function buildRedactedDiagnosticSnapshot(
   data: DeveloperDiagnosticsData,
   nowIso: string = new Date().toISOString(),
 ): RedactedDiagnosticSnapshot {
+  const transportState = sanitizeTransportState(data.transportState);
   const connectionStatus = resolveConnectionStatus({
-    transportState: data.transportState,
+    transportState,
     demoMode: data.demoMode,
   });
   const providers = summarizeProvidersByDriver(data.providers, data.providersUnavailable);
@@ -288,7 +327,7 @@ export function buildRedactedDiagnosticSnapshot(
     runtime: {
       surface: data.desktop ? "desktop" : "web",
       connectionStatus,
-      transportState: data.transportState,
+      transportState,
       demoMode: Boolean(data.demoMode),
       everConnected: Boolean(data.everConnected),
       disconnectCount: sanitizeCount(data.disconnectCount),

@@ -15,10 +15,13 @@ import {
   formatShortProcessName,
 } from "../../components/settings/DiagnosticsSettings.logic.ts";
 import { formatDuration } from "../../components/settings/diagnosticsDuration.ts";
+import { toastManager } from "../../components/ui/toast.tsx";
 import {
   buildRedactedDiagnosticSnapshot,
   classifyProviderHealth,
   resolveConnectionStatus,
+  sanitizeDriverId,
+  sanitizeTransportState,
   serializeRedactedDiagnosticSnapshot,
   summarizeProvidersByDriver,
   type DeveloperDiagnosticsData,
@@ -78,6 +81,9 @@ beforeEach(() => {
       unobserve() {}
       disconnect() {}
     };
+  }
+  if (typeof Element !== "undefined" && typeof Element.prototype.getAnimations !== "function") {
+    Element.prototype.getAnimations = () => [];
   }
 });
 
@@ -232,6 +238,102 @@ describe("Settings › Developer", () => {
     }
   });
 
+  it("rejects adversarial emails, absolute paths, API keys, and JWTs in build.branch", () => {
+    const adversarialBranches = [
+      "alice.private@corp.example.com",
+      "/Users/alice/.ssh/id_ed25519",
+      "sk-ant-api03-SECRETTOKEN9999",
+      "feature/sk-proj-secret123456",
+      "ghp_1234567890abcdefghijklmnop",
+      "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig",
+      "AIzaSyDummyKeyValue123456",
+      "feature/",
+      "a//b",
+      "../etc/passwd",
+    ];
+
+    for (const branch of adversarialBranches) {
+      const json = serializeRedactedDiagnosticSnapshot(
+        makeSampleData({
+          build: {
+            commit: "6b9be62e7cc",
+            branch,
+            builtAt: "2026-11-30T17:30:00Z",
+            dirty: false,
+          },
+        }),
+        "2026-11-30T17:50:00Z",
+      );
+      const parsed = JSON.parse(json) as ReturnType<typeof buildRedactedDiagnosticSnapshot>;
+      expect(parsed.build.branch).toBeNull();
+      expect(json).not.toContain(branch);
+    }
+
+    const valid = buildRedactedDiagnosticSnapshot(
+      makeSampleData({
+        build: {
+          commit: "6b9be62e7cc",
+          branch: "feat/developer-diag_v1.2",
+          builtAt: "2026-11-30T17:30:00Z",
+          dirty: false,
+        },
+      }),
+      "2026-11-30T17:50:00Z",
+    );
+    expect(valid.build.branch).toBe("feat/developer-diag_v1.2");
+  });
+
+  it("enforces strict runtime allowlists for driver IDs and transportState without throwing", () => {
+    expect(sanitizeDriverId("codex")).toBe("codex");
+    expect(sanitizeDriverId("acpRegistry")).toBe("acpRegistry");
+    expect(sanitizeDriverId("sk-proj-secret-driver-key")).toBe("unknown");
+    expect(sanitizeDriverId(null)).toBe("unknown");
+    expect(sanitizeDriverId(42)).toBe("unknown");
+
+    expect(sanitizeTransportState("open")).toBe("open");
+    expect(sanitizeTransportState("sk-live-transport-secret")).toBe("closed");
+    expect(sanitizeTransportState(undefined)).toBe("closed");
+
+    const poisoned = makeSampleData({
+      transportState: "sk-live-transport-secret" as DeveloperDiagnosticsData["transportState"],
+      providers: [
+        {
+          driver: "sk-proj-secret-driver-key",
+          enabled: true,
+          installed: true,
+          probeStatus: "ready",
+          authStatus: "authenticated",
+        },
+        {
+          driver: null as unknown as string,
+          enabled: true,
+          installed: true,
+          probeStatus: "ready",
+          authStatus: "authenticated",
+        },
+      ],
+    });
+
+    const json = serializeRedactedDiagnosticSnapshot(poisoned, "2026-11-30T17:50:00Z");
+    const parsed = JSON.parse(json) as ReturnType<typeof buildRedactedDiagnosticSnapshot>;
+
+    expect(parsed.runtime.transportState).toBe("closed");
+    expect(parsed.runtime.connectionStatus).toBe("disconnected");
+    expect(parsed.providers.byDriver).toEqual([
+      {
+        driver: "unknown",
+        total: 2,
+        ready: 2,
+        needsSignIn: 0,
+        warning: 0,
+        error: 0,
+        disabled: 0,
+      },
+    ]);
+    expect(json).not.toContain("sk-live-transport-secret");
+    expect(json).not.toContain("sk-proj-secret-driver-key");
+  });
+
   it("renders live connection, store, build, provider health, and honest P6-H notice", () => {
     const container = renderDeveloperScreen(makeSampleData());
 
@@ -297,6 +399,64 @@ describe("Settings › Developer", () => {
     expect(parsed.store.activeRunningThreads).toBe(3);
     expect(parsed.providers.totals.ready).toBe(2);
     expect(parsed.telemetryScope.hostProcessTelemetry).toBe("planned_p6_h");
+  });
+
+  it("shows an error toast and does not fire onSnapshotCopied when clipboard copy fails", async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error("Clipboard permission denied"));
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const execCommandSpy = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: execCommandSpy,
+    });
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const toastSpy = vi.spyOn(toastManager, "add");
+
+    const onCopied = vi.fn();
+    const container = renderDeveloperScreen(makeSampleData(), onCopied);
+    const button = container.querySelector<HTMLButtonElement>('[data-testid="developer-copy-json"]');
+    expect(button).not.toBeNull();
+
+    await act(async () => {
+      button!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(onCopied).not.toHaveBeenCalled();
+    expect(button!.textContent).toContain("Copy diagnostic JSON");
+    expect(toastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "error",
+        title: "Could not copy diagnostic JSON",
+      }),
+    );
+    expect(consoleErrorSpy).toHaveBeenCalled();
+  });
+
+  it("renders per-driver warning counts so status cells sum accurately to Total", () => {
+    const container = renderDeveloperScreen(
+      makeSampleData({
+        providers: [
+          { driver: "acpRegistry", enabled: true, installed: true, probeStatus: "ready", authStatus: "authenticated" },
+          { driver: "acpRegistry", enabled: true, installed: true, probeStatus: "warning", authStatus: "authenticated" },
+        ],
+      }),
+    );
+
+    const headers = [...container.querySelectorAll('[data-testid="developer-provider-table"] thead th')].map((th) =>
+      th.textContent?.trim(),
+    );
+    expect(headers).toEqual(["Driver", "Ready", "Needs sign-in", "Warning", "Error", "Disabled", "Total"]);
+
+    const acpRow = container.querySelector('[data-provider-driver="acpRegistry"]');
+    const cells = [...(acpRow?.querySelectorAll("td") ?? [])].slice(1).map((td) => Number(td.textContent?.trim()));
+    // [ready, needsSignIn, warning, error, disabled, total]
+    expect(cells).toEqual([1, 0, 1, 0, 0, 2]);
   });
 
   it("handles missing build metadata and loading/unavailable providers cleanly", () => {

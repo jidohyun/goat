@@ -265,6 +265,29 @@ export interface DeveloperSettingsScreenProps {
 }
 export declare const DeveloperSettingsScreen: ComponentType<DeveloperSettingsScreenProps>;
 
+/** Settings > Shortcuts (W6-W4): Verbatim GOAT 1 KeybindingsSettingsPanel backed by local custom overrides. */
+export declare const ShortcutsSettingsScreen: ComponentType;
+/** Resolves a keyboard event against the live merged keybindings (defaults + local custom overrides). */
+export declare function resolveKeybindingCommand(
+  event: {
+    readonly key: string;
+    readonly code?: string | undefined;
+    readonly metaKey: boolean;
+    readonly ctrlKey: boolean;
+    readonly altKey: boolean;
+    readonly shiftKey: boolean;
+    readonly repeat?: boolean | undefined;
+    readonly target?: EventTarget | null | undefined;
+  },
+  context: {
+    readonly platform: string;
+    readonly terminalFocus: boolean;
+    readonly editableFocus?: boolean | undefined;
+  },
+): string | null;
+/** True when a command's resolved bindings match its built-in defaults (used for Cmd+\ rightPanel.toggle fallback). */
+export declare function isDefaultKeybindingCommand(command: string): boolean;
+
 /** Reactive theme mode & appearance store (Wave 6-W3 / Wave 6-W2 Command Palette theme switching). */
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedAppearance = "light" | "dark";
@@ -290,6 +313,10 @@ export declare function onOpenCommandPalette(listener: (detail: CommandPaletteBu
 
 /** Bootstraps the reactive theme store and live appearance CSS variables on document.documentElement. */
 export declare function initializeAppearance(): void;
+
+/** GOAT 1's i18n provider (v1 I18nProvider + startI18n): the UI language follows Settings > General > Language.
+ * Mounted once at the app root; every V1Boundary also carries it. */
+export declare const V1I18n: ComponentType<{ readonly children: ReactNode }>;
 
 /** Settings > General: host general settings, client display/composer/snooze preferences, and unified ModelChip text-generation picker. */
 export declare const GeneralSettingsScreen: ComponentType<{
@@ -835,6 +862,9 @@ export declare const v1Notifications: {
   /** v1 createLiveRegion (hooks/useLiveRegion.ts): a polite live region written straight to the DOM. */
   createLiveRegion(): { attach(node: HTMLElement | null): void; announce(text: string): void; clear(): void };
 };
+/** Settings › About (P6-A): v1's About rows (version from the Dev build stamp, updates note, icon credits) and its
+ * open-source notices panel (OpenSourceLicenses.tsx). */
+export declare const AboutSettingsScreen: ComponentType;
 /** Settings › Notifications (P5-N): v1's Notifications section (SettingsPanels.tsx:818-835: the Thread notifications
  * row, NotificationSettings.tsx) with GOAT 2's results choice, and v1's Bot alerts section (GoatBotAlertSettings.tsx)
  * for this computer. */
