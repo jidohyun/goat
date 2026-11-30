@@ -4004,6 +4004,39 @@
       "type": "object"
     },
     {
+      "additionalProperties": false,
+      "description": "Forget a remote machine's identity binding (R-D; R-E's Machines \"Forget device\"). `nodeId` is either a\nmachine row's MachineRef.nodeId (the device id: its binding and its link are dropped, its cards go with one\nmachine-scoped reset) or an identity alert's machine.nodeId (the refused Pen node: the binding that blocked it\nand the alert are dropped). The machine is linked again on its next mesh hello. Answered by command_result\nwith an empty value; `not_available` on a host without the mesh, `not_found` when nothing is bound to or\nrefused for `nodeId`. Deduplicated by clientRequestId.",
+      "properties": {
+        "clientRequestId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "nodeId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "type": "string"
+        },
+        "reqId": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "type": {
+          "const": "forget_machine",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "reqId",
+        "clientRequestId",
+        "nodeId"
+      ],
+      "type": "object"
+    },
+    {
       "properties": {
         "archived": {
           "type": "boolean"

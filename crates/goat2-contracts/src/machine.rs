@@ -33,8 +33,8 @@ pub struct MeshCache {
     ///
     /// Recovery: a binding is dropped when its Pen node leaves the mesh membership (the same moment the machine's
     /// cards go), so a reinstalled machine that rejoins binds afresh. A reinstall that keeps its Pen node key but
-    /// gets a new device id (or the reverse) needs the owner's "forget machine" command (R-D / lane E, not built
-    /// yet); until it exists that refusal persists.
+    /// gets a new device id (or the reverse) needs the owner to forget it: R-E's "Forget device" in Machines sends
+    /// the forget_machine command (R-D), which drops the binding; until then that refusal persists.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -583,9 +583,12 @@ pub struct FleetSnapshot {
     /// Alerts only the host knows (R-D; lane C 2026-11-30): today FleetAlertKind identity, a machine whose mesh hello
     /// was refused. Alerts a client can derive from `machines` (connection, telemetry and the rest, v1
     /// fleetTelemetry.ts fleetAlerts) stay client-derived and are never sent here, so nothing shows twice; the client
-    /// shows the union keyed by `key`, the host's alert winning a clash. Absent when empty (null is invalid), at
+    /// shows the union keyed by `key`, the host's alert winning a clash. For an identity alert, `machine.nodeId` is the
+    /// refused Pen node id (a device id everywhere else) with the fixed name "Unknown machine", `key` is
+    /// "<penNodeId>:identity", and label and detail are fixed text (never a string the peer sent); `action` stays
+    /// absent (a forget-device action is a follow-up with R-E; the forget_machine command does it). Absent when empty (null is invalid), at
     /// most 256, sorted by key, keys unique, checked on read and on write. Kept in host memory only: an identity
-    /// alert clears when its binding is forgotten ("forget device" in Machines, R-E) or the node leaves the mesh.
+    /// alert clears when its binding is forgotten (R-E's "Forget device" in Machines, which sends forget_machine) or the node leaves the mesh.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",

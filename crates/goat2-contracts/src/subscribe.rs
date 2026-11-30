@@ -1601,6 +1601,27 @@ pub enum ClientFrame {
         client_request_id: String,
         thread_id: ThreadId,
     },
+    /// Forget a remote machine's identity binding (R-D; R-E's Machines "Forget device"). `nodeId` is either a
+    /// machine row's MachineRef.nodeId (the device id: its binding and its link are dropped, its cards go with one
+    /// machine-scoped reset) or an identity alert's machine.nodeId (the refused Pen node: the binding that blocked it
+    /// and the alert are dropped). The machine is linked again on its next mesh hello. Answered by command_result
+    /// with an empty value; `not_available` on a host without the mesh, `not_found` when nothing is bound to or
+    /// refused for `nodeId`. Deduplicated by clientRequestId.
+    #[serde(deserialize_with = "closed_forget_machine")]
+    #[schemars(extend("additionalProperties" = false))]
+    ForgetMachine {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        client_request_id: String,
+        #[schemars(
+            length(min = 1, max = 256),
+            regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+        )]
+        node_id: String,
+    },
     ArchiveThread {
         #[serde(deserialize_with = "client_frame_id")]
         #[schemars(length(min = 1, max = 256))]
@@ -1883,6 +1904,9 @@ impl ClientFrame {
                 client_request_id, ..
             }
             | Self::DeleteThread {
+                client_request_id, ..
+            }
+            | Self::ForgetMachine {
                 client_request_id, ..
             }
             | Self::RenameThread {
@@ -2924,6 +2948,10 @@ fn closed_delete_project<'de, D: serde::Deserializer<'de>>(
 closed_frame!(closed_retry_thread, (String, String, ThreadId), {
     #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id));
+closed_frame!(closed_forget_machine, (String, String, String), {
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String,
+    #[serde(deserialize_with = "crate::machine::read_id")] node_id: String
+}, |r: Raw| (r.req_id, r.client_request_id, r.node_id));
 closed_frame!(closed_delete_thread, (String, String, ThreadId), {
     #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id));
