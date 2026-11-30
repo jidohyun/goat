@@ -429,6 +429,15 @@ fn read_loaded(host: &Host) -> Result<Loaded, AlertsError> {
     if let Some(removed) = pruned.filter(|r| *r > 0) {
         add_range(&mut lost_ranges, (1, removed));
     }
+    // Events inside a lost range (retired by a fold before a restart, still in the file) are
+    // not loaded, so every read agrees with page_after.
+    let before = events.len();
+    events.retain(|e| {
+        !lost_ranges
+            .iter()
+            .any(|&(s, end)| e.sequence >= s && e.sequence <= end)
+    });
+    let retired = events.len() != before;
     let lost_through = lost_ranges.last().map_or(0, |r| r.1);
     let record = SeqFile {
         reserved,
@@ -441,7 +450,7 @@ fn read_loaded(host: &Host) -> Result<Loaded, AlertsError> {
         AlertsError::Reserve
     })?;
     // A torn line or events past retention leave the file: append never lands after a torn line.
-    if (pruned.is_some() || torn)
+    if (pruned.is_some() || torn || retired)
         && let Err(err) = rewrite_events(&file(host), &events)
     {
         tracing::warn!(%err, "attention.jsonl not rewritten");
@@ -831,13 +840,24 @@ pub fn page_after(host: &Host, sequence: u64) -> Result<AttentionPage, AlertsErr
 
 fn page_of(a: &Alerts, sequence: u64) -> AttentionPage {
     let ranges = &a.lost_ranges;
-    let (gap, from, until) = match ranges.iter().find(|r| r.1 > sequence) {
-        Some(&(start, end)) if start <= sequence + 1 => {
+    let next = ranges.iter().find(|r| r.1 > sequence).copied();
+    // The next lost range is this page's gap when nothing deliverable lies before it: it starts
+    // right after the position, or only numbers that never held an event (a restart's skipped
+    // block) lie between. Otherwise the page is the kept events up to it, and the gap comes next.
+    let gap_next = next.filter(|&(start, _)| {
+        start <= sequence + 1
+            || !a
+                .events
+                .iter()
+                .any(|e| e.sequence > sequence && e.sequence < start)
+    });
+    let (gap, from, until) = match (gap_next, next) {
+        (Some((start, end)), _) => {
             let after = ranges.iter().find(|r| r.0 > end).map(|r| r.0);
             (Some((start.max(sequence + 1), end)), end, after)
         }
-        Some(&(start, _)) => (None, sequence, Some(start)),
-        None => (None, sequence, None),
+        (None, Some((start, _))) => (None, sequence, Some(start)),
+        (None, None) => (None, sequence, None),
     };
     let events = a
         .events
@@ -943,6 +963,30 @@ mod tests {
         let p = page_of(&a, 129);
         assert_eq!((p.gap, seqs(&p)), (Some((130, 130)), vec![131]));
         assert_eq!(a.lost_through, 130);
+    }
+
+    /// cc-02 P1: a lost range behind numbers that never held an event (a restart's skipped
+    /// block) is the next gap; a client never stalls in front of it.
+    #[test]
+    fn a_lost_range_behind_skipped_numbers_is_the_next_gap() {
+        let mut a = with(&[5, 1003]);
+        record_lost(&mut a, (1001, 1002));
+        let p = page_of(&a, 5);
+        // The gap is the lost range itself; 6..1000 never held an event.
+        assert_eq!((p.gap, seqs(&p)), (Some((1001, 1002)), vec![1003]));
+        // Several skipped blocks and ranges in a row.
+        let mut a = with(&[5, 3001]);
+        record_lost(&mut a, (1001, 1002));
+        record_lost(&mut a, (2001, 2001));
+        let p = page_of(&a, 5);
+        assert_eq!((p.gap, seqs(&p)), (Some((1001, 1002)), vec![]));
+        let p = page_of(&a, 1002);
+        assert_eq!((p.gap, seqs(&p)), (Some((2001, 2001)), vec![3001]));
+        // A kept event before the range still comes first, without a gap.
+        let mut a = with(&[5, 900, 1003]);
+        record_lost(&mut a, (1001, 1002));
+        let p = page_of(&a, 5);
+        assert_eq!((p.gap, seqs(&p)), (None, vec![900]));
     }
 
     /// Retention is one prefix range; a client inside a range gets the rest of it.
