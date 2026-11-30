@@ -144,6 +144,12 @@ async fn a_client_delivery_arrives_as_a_client_under_its_own_cap() {
     // the same phone's second live stream is over its own cap
     let mut over = deliver_from(l.port, &client, || {}).await.unwrap();
     assert!(closed(&mut over).await);
+    // a delivery nobody serves (the host drops a client or pairing delivery until the phone router exists) frees
+    // its place at once: the phone's next stream is admitted (lane E on cfc2dd0d01)
+    drop(d);
+    let _again = deliver_from(l.port, &client, || {}).await.unwrap();
+    let again = l.deliveries.recv().await.unwrap();
+    assert!(matches!(again.identity.from, ServiceFrom::Client(_)));
 }
 
 #[tokio::test]
