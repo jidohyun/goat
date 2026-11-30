@@ -9,8 +9,10 @@ export type FleetSnapshot = { machines: Array<FleetMachine>,
  * fleetTelemetry.ts fleetAlerts) stay client-derived and are never sent here, so nothing shows twice; the client
  * shows the union keyed by `key`, the host's alert winning a clash. For an identity alert, `machine.nodeId` is the
  * refused Pen node id (a device id everywhere else) with the fixed name "Unknown machine", `key` is
- * "<penNodeId>:identity", and label and detail are fixed text (never a string the peer sent); `action` stays
- * absent (a forget-device action is a follow-up with R-E; the forget_machine command does it). Absent when empty (null is invalid), at
+ * "<penNodeId>:identity", label and detail are fixed text for the one reason (never a string the peer sent), and
+ * `holder` is the machine this host has bound to the claimed device id (from its own list); `action` stays absent.
+ * R-E shows the holder's row and asks for an explicit confirmation before sending trust_machine; "Forget device"
+ * on a machine row sends forget_machine (device ids only, with its 5-minute hold). Absent when empty (null is invalid), at
  * most 256, sorted by key, keys unique, checked on read and on write. Kept in host memory only: an identity
  * alert clears when its binding is forgotten (R-E's "Forget device" in Machines, which sends forget_machine) or the node leaves the mesh.
  */

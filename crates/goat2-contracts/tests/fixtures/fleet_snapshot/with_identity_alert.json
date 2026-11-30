@@ -15,12 +15,16 @@
       "kind": "identity",
       "tone": "destructive",
       "machine": {
-        "nodeId": "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "nodeId": "bbbbbbbbbbbbbbbbbbbbbbbbbb",
         "name": "Unknown machine"
       },
-      "key": "aaaaaaaaaaaaaaaaaaaaaaaaaa:identity",
+      "key": "bbbbbbbbbbbbbbbbbbbbbbbbbb:identity",
       "label": "Unknown machine",
-      "detail": "Refused: this Pen node presented a device id another node holds, or a different one than before"
+      "detail": "Refused: the device id it named is bound to another Pen node",
+      "holder": {
+        "nodeId": "5d1c2a64-3f0e-4c8e-9a52-1b2c3d4e5f60",
+        "name": "Mac mini"
+      }
     }
   ]
 }

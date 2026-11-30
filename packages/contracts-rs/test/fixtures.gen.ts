@@ -1161,6 +1161,14 @@ export const client_frame__terminal_resize = {
   "type": "terminal_resize"
 } satisfies ClientFrame;
 
+export const client_frame__trust_machine = {
+  "clientRequestId": "example",
+  "deviceId": "5d1c2a64-3f0e-4c8e-9a52-1b2c3d4e5f60",
+  "penNodeId": "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "reqId": "example",
+  "type": "trust_machine"
+} satisfies ClientFrame;
+
 export const client_frame__unpin_thread = {
   "clientRequestId": "example",
   "reqId": "example",
@@ -1489,7 +1497,11 @@ export const fleet_alert__example = {
 } satisfies FleetAlert;
 
 export const fleet_alert__identity = {
-  "detail": "Refused: this Pen node presented a device id another node holds, or a different one than before",
+  "detail": "Refused: the device id it named is bound to another Pen node",
+  "holder": {
+    "name": "Mac mini",
+    "nodeId": "5d1c2a64-3f0e-4c8e-9a52-1b2c3d4e5f60"
+  },
   "key": "bbbbbbbbbbbbbbbbbbbbbbbbbb:identity",
   "kind": "identity",
   "label": "Unknown machine",
@@ -1609,13 +1621,17 @@ export const fleet_snapshot__example = {
 export const fleet_snapshot__with_identity_alert = {
   "alerts": [
     {
-      "detail": "Refused: this Pen node presented a device id another node holds, or a different one than before",
-      "key": "aaaaaaaaaaaaaaaaaaaaaaaaaa:identity",
+      "detail": "Refused: the device id it named is bound to another Pen node",
+      "holder": {
+        "name": "Mac mini",
+        "nodeId": "5d1c2a64-3f0e-4c8e-9a52-1b2c3d4e5f60"
+      },
+      "key": "bbbbbbbbbbbbbbbbbbbbbbbbbb:identity",
       "kind": "identity",
       "label": "Unknown machine",
       "machine": {
         "name": "Unknown machine",
-        "nodeId": "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "nodeId": "bbbbbbbbbbbbbbbbbbbbbbbbbb"
       },
       "tone": "destructive"
     }

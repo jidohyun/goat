@@ -1601,20 +1601,14 @@ pub enum ClientFrame {
         client_request_id: String,
         thread_id: ThreadId,
     },
-    /// Forget a remote machine's identity binding (R-D; R-E's Machines "Forget device"). `nodeId` is either a
-    /// machine row's MachineRef.nodeId (the device id: its binding and its link are dropped, its cards go with one
-    /// machine-scoped reset) or an identity alert's machine.nodeId (the refused Pen node: the binding that blocked it
-    /// and the alert are dropped). The machine is linked again on its next mesh hello. Answered by command_result
-    /// with an empty value; `not_available` on a host without the mesh (passing: a resend with the same
-    /// clientRequestId runs again), `not_found` when nothing is bound to or refused for `nodeId` (replayed, like a
-    /// success). When one string names both a bound device and a refused node, the bound device wins. For a device id
-    /// its cached entry (last card, last seen) is dropped with the binding, its link closes and its cards go with one
+    /// Forget a remote machine's identity binding (R-D; R-E's Machines "Forget device"). `nodeId` is a machine row's
+    /// MachineRef.nodeId (its R-E device id); forget never moves a device id to another node (that is trust_machine).
+    /// Its binding and cached entry (last card, last seen) are dropped, its link closes and its cards go with one
     /// machine-scoped reset; for five minutes only the Pen node that held it may bind it again, so its own next hello
-    /// re-binds it and a refused node still dialing cannot take it in the gap; identity alerts other nodes raised
-    /// against that device id stay until those nodes' next hello is decided. For a refused Pen node the person trusts
-    /// it: the device id it claimed is bound to it at once and its alert clears; the node that held the device id
-    /// loses its link and cards (one machine-scoped reset) and is refused, with an identity alert, on its next hello. Forgetting an honest,
-    /// currently linked device is allowed.
+    /// re-binds it and a refused node still dialing cannot take it in the gap. Forgetting an honest, currently linked
+    /// device is allowed. Answered by command_result with an empty value; `not_available` on a host without the mesh
+    /// (passing: a resend with the same clientRequestId runs again); code `not_found`, reason `machine_not_found` when
+    /// no device id `nodeId` is bound (a refused Pen node id included), replayed like a success.
     #[serde(deserialize_with = "closed_forget_machine")]
     #[schemars(extend("additionalProperties" = false))]
     ForgetMachine {
@@ -1629,6 +1623,31 @@ pub enum ClientFrame {
             regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
         )]
         node_id: String,
+    },
+    /// Trust a refused machine (R-D; R-E shows the identity alert's holder row and asks for an explicit confirmation
+    /// first): bind `deviceId`, the bound device the person saw on the alert (its `holder`), to the refused Pen node
+    /// `penNodeId`. The former holder loses its link and cards (one machine-scoped reset) and is refused, with an
+    /// identity alert, on its next hello; the trusted node's alert clears and its next hello links it under that
+    /// device id. The host answers code `conflict`, reason `identity_changed` when the node no longer claims that
+    /// device id or the binding is no longer the one shown (a transfer never runs on stale information); code
+    /// `not_found`, reason `machine_not_found` when no identity alert exists for `penNodeId`; `not_available` (passing)
+    /// on a host without the mesh. Success: command_result with an empty value. Deduplicated by clientRequestId.
+    #[serde(deserialize_with = "closed_trust_machine")]
+    #[schemars(extend("additionalProperties" = false))]
+    TrustMachine {
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        req_id: String,
+        #[serde(deserialize_with = "client_frame_id")]
+        #[schemars(length(min = 1, max = 256))]
+        client_request_id: String,
+        #[schemars(regex(pattern = r"^[a-z2-7]{26}$"))]
+        pen_node_id: String,
+        #[schemars(
+            length(min = 1, max = 256),
+            regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+        )]
+        device_id: String,
     },
     ArchiveThread {
         #[serde(deserialize_with = "client_frame_id")]
@@ -1915,6 +1934,9 @@ impl ClientFrame {
                 client_request_id, ..
             }
             | Self::ForgetMachine {
+                client_request_id, ..
+            }
+            | Self::TrustMachine {
                 client_request_id, ..
             }
             | Self::RenameThread {
@@ -2960,6 +2982,11 @@ closed_frame!(closed_forget_machine, (String, String, String), {
     #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String,
     #[serde(deserialize_with = "crate::machine::read_id")] node_id: String
 }, |r: Raw| (r.req_id, r.client_request_id, r.node_id));
+closed_frame!(closed_trust_machine, (String, String, String, String), {
+    #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String,
+    #[serde(deserialize_with = "crate::machine::read_pen_node")] pen_node_id: String,
+    #[serde(deserialize_with = "crate::machine::read_id")] device_id: String
+}, |r: Raw| (r.req_id, r.client_request_id, r.pen_node_id, r.device_id));
 closed_frame!(closed_delete_thread, (String, String, ThreadId), {
     #[serde(deserialize_with = "client_frame_id")] req_id: String, #[serde(deserialize_with = "client_frame_id")] client_request_id: String, thread_id: ThreadId
 }, |r: Raw| (r.req_id, r.client_request_id, r.thread_id));
