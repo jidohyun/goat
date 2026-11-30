@@ -803,7 +803,7 @@ async fn a_child_start_refused_on_the_budget_runs_again_when_resent() {
 
     assert!(t.fake.finish_turn(&children[0], "done"));
     // Resent until the finished child no longer counts; every refusal meanwhile is the budget.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     let fifth = loop {
         match t.host.command(start("child-5")).await {
             Ok(value) => break value,
@@ -7887,7 +7887,7 @@ async fn running_items_are_live_scoped_and_removed_on_completion_and_run_end() {
             item: Box::new(item.clone())
         }
     ));
-    let started = tokio::time::timeout(Duration::from_secs(5), async {
+    let started = tokio::time::timeout(WAIT, async {
         loop {
             if let ThreadLive::ItemStarted(item) = live.recv().await.unwrap() {
                 break item;

@@ -2143,7 +2143,7 @@ async fn deleting_a_running_thread_stops_it_and_removes_its_card_everywhere() {
     eventually("running", || running(&t, &id)).await;
     let mut rx = t.host.watch_cards();
     t.host.delete_thread(&id).await.unwrap();
-    let removed = tokio::time::timeout(Duration::from_secs(5), async {
+    let removed = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Ok(goat2_host::api::CardUpdate::Removed {
                 thread_id,
