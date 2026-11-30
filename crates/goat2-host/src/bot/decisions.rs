@@ -95,8 +95,23 @@ pub(crate) fn human_required(kind: &RequestKind) -> bool {
 /// The open items of one thread. `limit` = the reading agent's runtime mode: a question whose
 /// thread runs with more than that needs a person (v1 DecisionInbox projectPending,
 /// exceededDispatchModeLimit); None = the person reads.
-pub fn items_of(host: &Host, card: &ThreadCard, limit: Option<RuntimeMode>) -> Vec<DecisionItem> {
+pub fn items_of(
+    host: &Host,
+    card: &ThreadCard,
+    limit: Option<RuntimeMode>,
+) -> Result<Vec<DecisionItem>, InboxError> {
     project(host, card, limit, false)
+}
+
+/// Why the decisions could not be read (fixed text, never a path or a value). A thread deleted
+/// while it is read is no error (it has no items); any other failed read is, so nobody is shown
+/// an item missing its question or its time (v1 DecisionFeed.ts:120 retries, then reports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InboxError {
+    #[error("a thread's state could not be read")]
+    Fold,
+    #[error("a thread's log could not be read")]
+    Log,
 }
 
 /// `resend`: include resend holds (the person's inbox lists and counts them, owner O-2; agents
@@ -106,10 +121,15 @@ fn project(
     card: &ThreadCard,
     limit: Option<RuntimeMode>,
     resend: bool,
-) -> Vec<DecisionItem> {
+) -> Result<Vec<DecisionItem>, InboxError> {
     let store = host.store();
-    let Some(fold) = store.fold(&card.id) else {
-        return Vec::new();
+    let fold = match store.fold_checked(&card.id) {
+        Ok(Some(fold)) => fold,
+        Ok(None) => return Ok(Vec::new()),
+        Err(err) => {
+            tracing::warn!(thread = %card.id, %err, "decisions: a thread's state could not be read");
+            return Err(InboxError::Fold);
+        }
     };
     let open: Vec<RequestOpened> = fold
         .open_requests
@@ -120,15 +140,17 @@ fn project(
         .filter(|r| !(super::asks::is_agent_ask(r) && super::asks::expired(r)))
         .collect();
     if open.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // The log is read only when an item needs it (a question card's body, or an opened time
     // the fold does not have): the inbox recomputes often, and a long thread's log is costly.
     let read_log = open
         .iter()
         .any(|r| r.item_id.is_some() || r.opened_at.is_none());
-    let ctx = Ctx::new(host, card, read_log);
-    open.iter().map(|r| ctx.item(r, limit.as_ref())).collect()
+    let Some(ctx) = Ctx::new(host, card, read_log)? else {
+        return Ok(Vec::new());
+    };
+    Ok(open.iter().map(|r| ctx.item(r, limit.as_ref())).collect())
 }
 
 /// What every item of one thread shares.
@@ -141,17 +163,30 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    fn new(host: &'a Host, card: &'a ThreadCard, read_log: bool) -> Self {
+    /// None = the thread was deleted while it was read (no items, no error).
+    fn new(
+        host: &'a Host,
+        card: &'a ThreadCard,
+        read_log: bool,
+    ) -> Result<Option<Self>, InboxError> {
         let store = host.store();
         let parent = card.parent.as_ref().and_then(|p| store.card(&p.thread_id));
-        Self {
+        let lines = if read_log {
+            match store.read_after(&card.id, 0) {
+                Ok(lines) => lines,
+                Err(_) if store.card(&card.id).is_none() => return Ok(None),
+                Err(err) => {
+                    tracing::warn!(thread = %card.id, %err, "decisions: a thread's log could not be read");
+                    return Err(InboxError::Log);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Some(Self {
             host,
             card,
-            lines: if read_log {
-                store.read_after(&card.id, 0).unwrap_or_default()
-            } else {
-                Vec::new()
-            },
+            lines,
             // The bot whose work this is: the bot thread itself, or the bot that started this
             // worker.
             bot: card
@@ -159,7 +194,7 @@ impl<'a> Ctx<'a> {
                 .clone()
                 .or_else(|| parent.as_ref().and_then(|c| c.bot_id.clone())),
             parent_title: parent.map(|c| c.title),
-        }
+        }))
     }
 
     fn opened_at(&self, r: &RequestOpened) -> String {
@@ -328,8 +363,10 @@ pub fn closed_status(
 }
 
 /// Closed items of one thread, newest first (I-6 history: answered, expired, withdrawn).
-pub fn closed(host: &Host, card: &ThreadCard) -> Vec<DecisionItem> {
-    let ctx = Ctx::new(host, card, true);
+pub fn closed(host: &Host, card: &ThreadCard) -> Result<Vec<DecisionItem>, InboxError> {
+    let Some(ctx) = Ctx::new(host, card, true)? else {
+        return Ok(Vec::new());
+    };
     let mut opened: std::collections::HashMap<RequestId, RequestOpened> =
         std::collections::HashMap::new();
     let mut out = Vec::new();
@@ -361,15 +398,17 @@ pub fn closed(host: &Host, card: &ThreadCard) -> Vec<DecisionItem> {
         }
     }
     out.reverse();
-    out
+    Ok(out)
 }
 
 /// Every open item the person may see (the inbox, v1 DecisionFeed), newest first (v1
 /// decisionOrder: createdAt desc, then id). Lane E's subscribe_inbox serves it; it changes with
 /// card updates and with [watch]. Blocking: it reads every card's fold and, for threads with open
 /// requests, their log from disk, so call it from `spawn_blocking`, not on an async worker.
-pub fn inbox(host: &Host) -> Vec<DecisionItem> {
-    let mut items: Vec<DecisionItem> = host
+/// Err when any thread's state or log could not be read: never a partial inbox.
+pub fn inbox(host: &Host) -> Result<Vec<DecisionItem>, InboxError> {
+    let mut items: Vec<DecisionItem> = Vec::new();
+    for c in host
         .store()
         .cards()
         .iter()
@@ -381,10 +420,11 @@ pub fn inbox(host: &Host) -> Vec<DecisionItem> {
         // threads (demo criterion 1). tests/inbox_feed.rs holds a resend hold and a usage limit
         // on quiet threads to it.
         .filter(|c| c.needs_you.is_some())
-        .flat_map(|c| project(host, c, None, true))
-        .collect();
+    {
+        items.extend(project(host, c, None, true)?);
+    }
     items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
-    items
+    Ok(items)
 }
 
 /// Bumped when routing changes what [inbox] returns without a card change.
@@ -397,30 +437,51 @@ pub(crate) async fn list(host: &Host, caller: &Caller, args: DecisionListArgs) -
         let host2 = host.clone();
         let me = caller.thread_id.clone();
         let items = tokio::task::spawn_blocking(move || {
-            visible(&host2, &me)
-                .iter()
-                .flat_map(|c| closed(&host2, c))
-                .filter(|i| i.status == status)
-                .map(wire)
-                .collect::<Vec<_>>()
+            let mut out = Vec::new();
+            for c in visible(&host2, &me) {
+                out.extend(
+                    closed(&host2, &c)?
+                        .into_iter()
+                        .filter(|i| i.status == status),
+                );
+            }
+            Ok(out.into_iter().map(wire).collect::<Vec<_>>())
         })
-        .await
-        .unwrap_or_default();
-        return SurfaceResult::ok(json!({ "items": items, "truncated": false }));
+        .await;
+        return listed(items);
     }
     let host2 = host.clone();
     let me = caller.thread_id.clone();
     let limit = caller_limit(host, caller);
     let items = tokio::task::spawn_blocking(move || {
-        visible(&host2, &me)
-            .iter()
-            .flat_map(|c| items_of(&host2, c, limit.clone()))
-            .map(wire)
-            .collect::<Vec<_>>()
+        let mut out = Vec::new();
+        for c in visible(&host2, &me) {
+            out.extend(items_of(&host2, &c, limit.clone())?);
+        }
+        Ok(out.into_iter().map(wire).collect::<Vec<_>>())
     })
-    .await
-    .unwrap_or_default();
-    SurfaceResult::ok(json!({ "items": items, "truncated": false }))
+    .await;
+    listed(items)
+}
+
+/// A list answer, or the read failure as a retryable error (never an empty or partial list).
+fn listed(
+    items: Result<Result<Vec<DecisionItem>, InboxError>, tokio::task::JoinError>,
+) -> SurfaceResult {
+    match items {
+        Ok(Ok(items)) => SurfaceResult::ok(json!({ "items": items, "truncated": false })),
+        Ok(Err(e)) => unreadable(e),
+        Err(e) => SurfaceResult::err(ErrorCode::Internal, "internal", e.to_string(), false),
+    }
+}
+
+fn unreadable(e: InboxError) -> SurfaceResult {
+    SurfaceResult::err(
+        ErrorCode::Unavailable,
+        "decisions_unreadable",
+        e.to_string(),
+        true,
+    )
 }
 
 fn missing(code: ErrorCode, reason: &str, message: &str) -> Box<SurfaceResult> {
@@ -446,6 +507,7 @@ fn find(host: &Host, caller: &Caller, id: &str) -> Result<DecisionItem, Box<Surf
         ));
     };
     items_of(host, &card, caller_limit(host, caller))
+        .map_err(|e| Box::new(unreadable(e)))?
         .into_iter()
         .find(|i| i.id == id)
         .ok_or_else(|| {
