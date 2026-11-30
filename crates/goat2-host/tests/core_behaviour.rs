@@ -20,8 +20,28 @@ use goat2_host::api::{Caller, McpHost, SurfaceResult, ThreadStartArgs, UserSendA
 use goat2_host::core::{Host, HostOptions};
 use goat2_host::engine::fake::{FakeCall, FakeEngine, FakeScript};
 use goat2_host::engine::{ProgramStatus, SteerResult, TurnStartResult};
+use goat2_host::pressure::{Sample, Sampler};
 use goat2_host::stall::StallRecorder;
 use goat2_host::store::LaneAStore;
+
+/// How long a test waits for something before it fails. Only a real failure waits this long; a
+/// loaded gate machine (eight fake runs behind the two-start cap at load ~26) took more than 5 s.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// A machine that always reads quiet, so admission never depends on the machine running the
+/// tests. Dynamic admission under pressure is tests/admission.rs.
+#[derive(Debug)]
+struct QuietMachine;
+
+impl Sampler for QuietMachine {
+    fn sample(&self) -> Sample {
+        Sample {
+            load_per_core: Some(0.2),
+            memory_free_ratio: Some(0.5),
+            ..Sample::default()
+        }
+    }
+}
 
 struct T {
     host: Host,
@@ -40,6 +60,7 @@ fn opts(dir: &std::path::Path, generation: u64) -> HostOptions {
         // These tests pin the old fixed cap (the GOAT2_MAX_RUNS override); dynamic admission is
         // tests/admission.rs.
         max_runs: Some(goat2_contracts::limits::MAX_CONCURRENT_RUNS),
+        pressure_sampler: Some(Arc::new(QuietMachine)),
         ..HostOptions::new(
             dir.to_path_buf(),
             generation,
@@ -162,10 +183,7 @@ fn manual() -> FakeScript {
 async fn eventually(what: &str, f: impl Fn() -> bool) {
     let start = Instant::now();
     while !f() {
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "timed out waiting for: {what}"
-        );
+        assert!(start.elapsed() < WAIT, "timed out waiting for: {what}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -287,7 +305,7 @@ async fn caller(t: &T, id: &ThreadId) -> Caller {
     loop {
         match t.host.caller(&grant).await {
             Ok(caller) => return caller,
-            Err(err) if start.elapsed() < Duration::from_secs(5) => {
+            Err(err) if start.elapsed() < WAIT => {
                 let _ = err;
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -517,6 +535,9 @@ async fn child_cap_depth_and_child_wake_order() {
 #[tokio::test]
 async fn stop_holds_queue_stops_wait_children_and_keeps_async_children() {
     let t = setup(manual()).await;
+    // The Part 1 queue rule on a bot thread (v1 queues behind a running turn); steering a
+    // person's message into a bot turn is covered in bot_runtime.rs.
+    t.fake.without_steering();
     let bot = main_bot(&t);
     send(&t, &bot, "s-1", "work", InputMode::Followup).await;
     eventually("bot running", || running(&t, &bot)).await;
@@ -782,7 +803,7 @@ async fn a_child_start_refused_on_the_budget_runs_again_when_resent() {
 
     assert!(t.fake.finish_turn(&children[0], "done"));
     // Resent until the finished child no longer counts; every refusal meanwhile is the budget.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + WAIT;
     let fifth = loop {
         match t.host.command(start("child-5")).await {
             Ok(value) => break value,
@@ -1020,10 +1041,7 @@ async fn restart_settles_runs_and_wakes_parents() {
         {
             break;
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "bot not woken: {bot_ev:?}"
-        );
+        assert!(start.elapsed() < WAIT, "bot not woken: {bot_ev:?}");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // Nothing is re-sent automatically for the unknown run; resend sends the same input.
@@ -1055,7 +1073,7 @@ async fn restart_settles_runs_and_wakes_parents() {
     .unwrap();
     let start = Instant::now();
     while !fake.calls().iter().any(|c| matches!(c, FakeCall::Turn { thread_id, input_ids, .. } if thread_id == &unknown_thread && input_ids == &vec![held_input.to_string()])) {
-        assert!(start.elapsed() < Duration::from_secs(5), "resend not sent");
+        assert!(start.elapsed() < WAIT, "resend not sent");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
@@ -1069,12 +1087,8 @@ async fn stop_cancels_a_wait_child_that_has_not_started_yet() {
     send(&t, &bot, "pre-1", "work", InputMode::Followup).await;
     eventually("bot running", || running(&t, &bot)).await;
     let me = caller(&t, &bot).await;
-    // Child processes now take a while to start.
-    t.fake.set_script(FakeScript {
-        auto_finish: false,
-        start_ms: 300,
-        ..FakeScript::default()
-    });
+    // Child processes now stay starting until released.
+    t.fake.hold_starts(true);
     let host = t.host.clone();
     let call = tokio::spawn(async move {
         host.thread_start(
@@ -1103,6 +1117,10 @@ async fn stop_cancels_a_wait_child_that_has_not_started_yet() {
         .find(|c| c.kind == ThreadKind::Worker)
         .unwrap()
         .id;
+    eventually("the child's engine is starting", || {
+        t.fake.starts_in_flight() == 1
+    })
+    .await;
     t.host
         .command(ClientFrame::StopThread {
             req_id: "r".into(),
@@ -1111,6 +1129,8 @@ async fn stop_cancels_a_wait_child_that_has_not_started_yet() {
         })
         .await
         .unwrap();
+    // The Stop landed while the child's engine was starting; now the start finishes.
+    t.fake.hold_starts(false);
     let _ = call.await.unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(
@@ -2057,6 +2077,9 @@ async fn part2_fields_carry_what_the_host_knows() {
                 summary: "Which branch?".into(),
                 detail: Some(long),
                 options: Vec::new(),
+                recommended: None,
+                questions: Vec::new(),
+                expires_at: None,
                 client_request_id: None,
             },
         )
@@ -2237,6 +2260,13 @@ fn shut_down(t: &T, id: &ThreadId) -> bool {
         .calls()
         .iter()
         .any(|c| matches!(c, FakeCall::Shutdown { thread_id } if thread_id == id))
+}
+
+/// Polls `fut` once: everything it does before its first await has happened on return.
+async fn poll_once<F: std::future::Future + ?Sized>(
+    mut fut: std::pin::Pin<&mut F>,
+) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(fut.as_mut().poll(cx))).await
 }
 
 fn item_run(t: &T, id: &ThreadId, item_id: &str) -> Option<goat2_contracts::RunId> {
@@ -3313,11 +3343,7 @@ async fn a_targeted_refresh_during_the_first_probes_still_yields_the_list() {
         if second.probe.version.as_deref() == Some("0.169.0") {
             break;
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            second.probe
-        );
+        assert!(start.elapsed() < WAIT, "{:?}", second.probe);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -3974,7 +4000,7 @@ async fn usage_is_live_and_only_finished_snapshot_is_durable() {
             usage: usage(27_182_818),
         },
     );
-    let live = tokio::time::timeout(Duration::from_secs(5), async {
+    let live = tokio::time::timeout(WAIT, async {
         loop {
             if let goat2_host::api::ThreadLive::Usage { usage, updated_at } =
                 rx.recv().await.unwrap()
@@ -4752,21 +4778,19 @@ async fn a_steer_whose_outcome_cannot_be_saved_is_not_acknowledged() {
 
 #[tokio::test]
 async fn a_start_in_flight_does_not_cross_the_fence() {
-    let (t, fail, _fail_type) = flaky_setup(FakeScript {
-        auto_finish: false,
-        start_ms: 300,
-        ..FakeScript::default()
-    })
-    .await;
+    let (t, fail, _fail_type) = flaky_setup(manual()).await;
+    t.fake.hold_starts(true);
     let id = start_user_thread(&t, "wf-flight", Some("go")).await;
     // While the engine starts, a write fails and fences the thread.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    eventually("a start in flight", || t.fake.starts_in_flight() == 1).await;
     fail.store(true, std::sync::atomic::Ordering::SeqCst);
     let _ = t
         .host
         .command(send_frame(&id, "wf-flight-1", InputMode::Followup))
         .await;
     fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    // The start finishes only after the fence tripped.
+    t.fake.hold_starts(false);
     eventually("late start shut down", || shut_down(&t, &id)).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(turns_of(&t, &id), 0, "no run after the fence");
@@ -6236,20 +6260,17 @@ async fn a_start_failure_still_waits_for_the_person_after_a_restart() {
 #[tokio::test]
 async fn a_start_that_fails_after_its_only_input_was_cancelled_writes_no_run() {
     let t = setup(FakeScript {
-        start_ms: 400,
         fail_start: Some("transport down".into()),
         ..manual()
     })
     .await;
+    t.fake.hold_starts(true);
     let id = start_user_thread(&t, "cancelled-start", Some("hi")).await;
     let input_id = t.host.store().fold(&id).unwrap().queued_inputs[0]
         .input_id
         .clone();
     // The person cancels the only input while the engine is still starting.
-    eventually("the engine is starting", || {
-        t.fake.max_concurrent_starts() >= 1
-    })
-    .await;
+    eventually("the engine is starting", || t.fake.starts_in_flight() == 1).await;
     t.host
         .command(ClientFrame::CancelQueued {
             req_id: "r".into(),
@@ -6260,6 +6281,7 @@ async fn a_start_that_fails_after_its_only_input_was_cancelled_writes_no_run() {
         .await
         .unwrap();
     // The start then fails: no run with nothing to hold, no resend request.
+    t.fake.hold_starts(false);
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(count(&t, &id, "run.started"), 0);
     assert!(resend_open(&t, &id).is_none());
@@ -6677,20 +6699,32 @@ async fn a_start_requested_after_shutdown_began_never_launches_an_engine() {
 // launches, and shutdown returns within its budget.
 #[tokio::test]
 async fn shutdown_ends_starts_in_flight_and_those_waiting_for_a_slot() {
-    let t = setup_with(
-        FakeScript {
-            auto_finish: false,
-            start_ms: 400,
-            ..FakeScript::default()
-        },
-        |o| o.max_starts = 1,
-    )
-    .await;
+    let t = setup_with(manual(), |o| o.max_starts = 1).await;
+    // Starts stay inside the engine until released: the first one is in flight when shutdown
+    // begins, however loaded the machine is.
+    t.fake.hold_starts(true);
     let launching = start_user_thread(&t, "launching", Some("go")).await;
-    eventually("a start in flight", || t.fake.max_concurrent_starts() == 1).await;
+    eventually("a start in flight", || t.fake.starts_in_flight() == 1).await;
     let waiting = start_user_thread(&t, "waiting", Some("go")).await;
+    // The held start keeps the only slot: the second start is admitted (before the fence) and
+    // waits for that slot.
+    eventually("a start waiting for the slot", || {
+        t.host.admitted_starts() == 2
+    })
+    .await;
+    assert_eq!(t.fake.starts_in_flight(), 1, "only the held start launched");
     let started = std::time::Instant::now();
-    t.host.shutdown().await;
+    // Order: shutdown's first poll sets its fence (before its first await) and parks on the
+    // admitted starts; only then is the held start released. It finishes inside shutdown, sees
+    // the fence and shuts its engine down, and the slot it frees goes to a start that sees the
+    // fence too. Released before the fence, the waiting start would launch legitimately.
+    let mut shutdown = std::pin::pin!(t.host.shutdown());
+    assert!(
+        poll_once(shutdown.as_mut()).await.is_pending(),
+        "shutdown waits for the held start"
+    );
+    t.fake.hold_starts(false);
+    shutdown.await;
     assert!(
         started.elapsed() < goat2_host::core::ENGINE_SHUTDOWN_BUDGET,
         "shutdown waited for the in-flight start only, took {:?}",
@@ -6725,22 +6759,23 @@ async fn shutdown_ends_starts_in_flight_and_those_waiting_for_a_slot() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_engine_launched_during_shutdown_that_does_not_stop_is_killed() {
-    let t = setup_with(
-        FakeScript {
-            auto_finish: false,
-            start_ms: 300,
-            ..FakeScript::default()
-        },
-        |_| {},
-    )
-    .await;
+    let t = setup_with(manual(), |_| {}).await;
+    t.fake.hold_starts(true);
     let id = start_user_thread(&t, "launching", Some("go")).await;
     let group = engine_group();
     t.fake.set_pgid(&id, group);
     t.fake.hang_shutdown(&id);
-    eventually("a start in flight", || t.fake.max_concurrent_starts() == 1).await;
+    eventually("a start in flight", || t.fake.starts_in_flight() == 1).await;
     let started = std::time::Instant::now();
-    t.host.shutdown().await;
+    // Released only once shutdown's fence is set (its first poll): the engine launches during
+    // shutdown.
+    let mut shutdown = std::pin::pin!(t.host.shutdown());
+    assert!(
+        poll_once(shutdown.as_mut()).await.is_pending(),
+        "shutdown waits for the held start"
+    );
+    t.fake.hold_starts(false);
+    shutdown.await;
     let took = started.elapsed();
     assert!(
         took < goat2_host::core::ENGINE_SHUTDOWN_BUDGET + Duration::from_secs(2),
@@ -6933,6 +6968,9 @@ async fn a_declined_start_after_an_agent_asked_in_the_window_keeps_the_input() {
                 summary: "Which branch?".into(),
                 detail: None,
                 options: Vec::new(),
+                recommended: None,
+                questions: Vec::new(),
+                expires_at: None,
                 client_request_id: None,
             },
         )
@@ -6983,6 +7021,9 @@ async fn an_unknown_start_after_an_agent_asked_in_the_window_keeps_the_input() {
                 summary: "Which branch?".into(),
                 detail: None,
                 options: Vec::new(),
+                recommended: None,
+                questions: Vec::new(),
+                expires_at: None,
                 client_request_id: None,
             },
         )
@@ -7035,6 +7076,9 @@ async fn an_agent_ask_in_the_start_window_then_a_crash_keeps_the_input() {
                         summary: "Which branch?".into(),
                         detail: None,
                         options: Vec::new(),
+                        recommended: None,
+                        questions: Vec::new(),
+                        expires_at: None,
                         client_request_id: None,
                     },
                 )
@@ -7873,7 +7917,7 @@ async fn running_items_are_live_scoped_and_removed_on_completion_and_run_end() {
             item: Box::new(item.clone())
         }
     ));
-    let started = tokio::time::timeout(Duration::from_secs(5), async {
+    let started = tokio::time::timeout(WAIT, async {
         loop {
             if let ThreadLive::ItemStarted(item) = live.recv().await.unwrap() {
                 break item;

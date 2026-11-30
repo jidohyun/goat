@@ -116,6 +116,8 @@ pub struct Resolution {
     pub option_id: Option<String>,
     pub text: Option<String>,
     pub answers: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Who answered, for an agent's own ask (None = the person in the app).
+    pub answered_by: Option<String>,
 }
 
 pub enum Msg {
@@ -182,6 +184,14 @@ pub enum Msg {
         event: EngineEvent,
     },
     Tick,
+    /// The workspace preparation task finished (P5-W).
+    Prepared(
+        Result<crate::worktree::prepare::Prepared, crate::worktree::prepare::PreparationFailure>,
+    ),
+    /// The running preparation made its worktree (before the setup script): record it.
+    PreparationCreated(crate::worktree::prepare::CreatedCheckout),
+    /// `retry_thread`: prepare a failed workspace again, without a new message.
+    RetryPreparation(Reply<()>),
     IdleCheck(u64),
     /// [Host::restart_stale_sessions]: stop this thread's engine session if it is idle (no run,
     /// no start in flight) and runs a program that changed since it started, under the idle
@@ -218,6 +228,9 @@ impl std::fmt::Debug for Msg {
             Msg::Started { .. } => "started",
             Msg::Engine { .. } => "engine",
             Msg::Tick => "tick",
+            Msg::Prepared(_) => "prepared",
+            Msg::PreparationCreated(_) => "preparation_created",
+            Msg::RetryPreparation(_) => "retry_preparation",
             Msg::IdleCheck(_) => "idle_check",
             Msg::RestartIfStale(_) => "restart_if_stale",
             Msg::Settled => "settled",
@@ -309,6 +322,8 @@ struct Actor {
     host: Host,
     id: ThreadId,
     parent: Option<ThreadId>,
+    /// A workspace preparation task is running (P5-W).
+    preparing: bool,
     phase: Phase,
     session: Option<Session>,
     /// The task waiting for this thread's run slot; aborting it withdraws the request.
@@ -387,6 +402,7 @@ pub(crate) fn spawn(host: Host, card: ThreadCard) -> mpsc::UnboundedSender<Msg> 
         host,
         id: card.id.clone(),
         parent,
+        preparing: false,
         phase: Phase::Idle,
         session: None,
         permit_wait: None,
@@ -418,6 +434,7 @@ pub(crate) fn spawn(host: Host, card: ThreadCard) -> mpsc::UnboundedSender<Msg> 
         brief_due: None,
     };
     let task = tokio::spawn(async move {
+        actor.settle_interrupted_preparation();
         actor.close_stale_session_signins();
         actor.close_stale_session_work().await;
         while let Some(msg) = rx.recv().await {
@@ -966,6 +983,12 @@ impl Actor {
                     self.stop_session("settled").await;
                 }
             }
+            Msg::Prepared(result) => self.on_prepared(result),
+            Msg::PreparationCreated(created) => self.on_preparation_created(&created),
+            Msg::RetryPreparation(reply) => {
+                let result = self.retry_preparation();
+                let _ = reply.send(result);
+            }
             Msg::IdleCheck(gen_) => {
                 if gen_ == self.idle_gen
                     && matches!(self.phase, Phase::Idle)
@@ -1154,6 +1177,71 @@ impl Actor {
         self.accept_with(input, Vec::new(), false).await
     }
 
+    /// Writes an accepted input in one append on the current card: v1 dispatchMessage's leaving
+    /// Done and (for a non-automatic input) the snooze, decided on the card the batch commits on
+    /// (the auto-settle sweep or a pin may write in between), and with `title_candidate` a person's
+    /// first message's title request, whose job starts once the append is on disk. The title
+    /// running set is held across the write, as a regeneration holds it, so the two never both
+    /// start.
+    fn write_accepted(
+        &self,
+        pre: &[LogEvent],
+        accepted: &InputAccepted,
+        automatic: bool,
+        title_candidate: bool,
+    ) -> Result<(), Refusal> {
+        let title_request = title_candidate.then(|| {
+            (
+                RequestId::new(format!("title_{}", uuid::Uuid::new_v4().simple())),
+                crate::thread_actions::format_ms(crate::thread_actions::now_ms()),
+            )
+        });
+        let mut title_jobs = title_request
+            .as_ref()
+            .map(|_| self.host.inner.title_running.lock().expect("title jobs"))
+            .filter(|running| !running.contains(&self.id));
+        let title_started: std::cell::RefCell<Option<String>> = Default::default();
+        let appended = self.write_on_card(|card| {
+            let mut events = pre.to_vec();
+            if let Some(change) = crate::thread_actions::on_input_accepted(
+                card,
+                automatic,
+                crate::thread_actions::now_ms(),
+            ) {
+                events.push(LogEvent::ThreadChanged(Box::new(change)));
+            }
+            events.push(LogEvent::InputAccepted(accepted.clone()));
+            *title_started.borrow_mut() = None;
+            if let (Some(_), Some((request_id, now))) = (&title_jobs, &title_request)
+                && let Some(change) = crate::thread_actions::title::initial_title_request(
+                    card,
+                    &accepted.text,
+                    request_id,
+                    now,
+                )
+            {
+                *title_started.borrow_mut() = Some(card.title.clone());
+                events.push(LogEvent::ThreadChanged(Box::new(change)));
+            }
+            events
+        })?;
+        if let (Some(mut running), Some((request_id, _)), Some(start_title)) =
+            (title_jobs.take(), title_request, title_started.into_inner())
+        {
+            running.insert(self.id.clone());
+            drop(running);
+            let start_seq = appended.lines.last().map_or(0, |l| l.seq);
+            self.host.spawn_initial_title(
+                &self.id,
+                request_id,
+                start_title,
+                accepted.text.clone(),
+                start_seq,
+            );
+        }
+        Ok(())
+    }
+
     /// Accept an input, writing `pre` in the same append (a child's `child.reported` and its
     /// wake input land together, so a crash cannot keep one without the other).
     /// `automatic`: an engine continuation (set by the actor itself, never from a client's
@@ -1174,8 +1262,7 @@ impl Actor {
             .store
             .card(&self.id)
             .ok_or_else(|| Refusal::new(Reason::ThreadNotFound, "thread not found"))?;
-        let mode = input
-            .mode
+        let mode = crate::bot::input_mode(&self.host, &card, &input.from, input.mode)
             .unwrap_or_else(|| input_mode_for(card.follow_up_mode.clone()));
         // A person's input or a parent's `thread.send` releases a Stop hold (v1: the next send
         // releases it); child results and answers do not.
@@ -1196,22 +1283,16 @@ impl Actor {
             client_request_id: input.client_request_id,
             starts_run,
         };
-        // v1 dispatchMessage: an accepted message leaves Done, and a non-automatic one its
-        // snooze, decided on the card the batch commits on (the auto-settle sweep or a pin may
-        // write in between).
-        self.write_on_card(|card| {
-            let mut events = pre.clone();
-            if let Some(change) = crate::thread_actions::on_input_accepted(
-                card,
-                automatic,
-                crate::thread_actions::now_ms(),
-            ) {
-                events.push(LogEvent::ThreadChanged(Box::new(change)));
-            }
-            events.push(LogEvent::InputAccepted(accepted.clone()));
-            events
-        })?;
+        // P5-T: v1's automatic first-message title, decided on the card the message commits on
+        // and written in its append (title.rs initial_title_request). Only a person's message
+        // carries v1's titleSeed; an agent's thread.send or a continuation does not.
+        let title_candidate = accepted.from == InputSource::User
+            && !automatic
+            && !accepted.client_request_id.starts_with(CONTINUATION_PREFIX)
+            && crate::thread_actions::title::never_used(&card);
+        self.write_accepted(&pre, &accepted, automatic, title_candidate)?;
         self.starts_admitted |= starts_run;
+        crate::bot::input_accepted(&self.host, &card, &input_id, &input.from);
         self.host.runtime_update(&self.id, |rt| rt.busy = true);
         let queued = QueuedInput {
             input_id: input_id.clone(),
@@ -1287,6 +1368,9 @@ impl Actor {
             live_answers(host, parent)
         })
         .await;
+        // Bound before the engine can answer for it (the steer window).
+        let one = std::slice::from_ref(&q.input_id);
+        crate::bot::inputs_bound(&self.host, &run_id, one);
         match session.steer(&turn_id, inputs).await {
             SteerResult::Accepted => {
                 // Persisted before the input is acknowledged as steered.
@@ -1300,11 +1384,14 @@ impl Actor {
                 Ok(Some(run_id))
             }
             SteerResult::Declined { .. } => {
+                // Queued again: its guard goes on as queued.
+                crate::bot::inputs_unbound(&self.host, &run_id, one);
                 // Back in the queue only once that is on disk.
                 self.write_durable(vec![delivered(DeliveryOutcome::Declined)])?;
                 Ok(None)
             }
             SteerResult::RefusedUnowned { reason } => {
+                crate::bot::inputs_dropped(&self.host, &run_id, one);
                 // Fails closed: the input leaves the queue and is never retried.
                 self.append(vec![delivered(DeliveryOutcome::Refused)]);
                 Err(Refusal::new(Reason::SteerRefused, reason))
@@ -1642,6 +1729,279 @@ impl Actor {
         }
     }
 
+    /// Whether the workspace keeps the queue from starting: it is being prepared (a task is
+    /// started when none runs) or its preparation failed and waits for Retry.
+    fn preparation_blocks(&mut self) -> bool {
+        let Some(workspace) = self
+            .host
+            .inner
+            .store
+            .card(&self.id)
+            .and_then(|c| c.workspace)
+        else {
+            return false;
+        };
+        match workspace.preparation {
+            Some(goat2_contracts::WorktreePreparation::Preparing) => {
+                if !self.preparing {
+                    self.start_preparation(&workspace);
+                }
+                true
+            }
+            Some(goat2_contracts::WorktreePreparation::Failed) => true,
+            _ => false,
+        }
+    }
+
+    fn on_prepared(
+        &mut self,
+        result: Result<
+            crate::worktree::prepare::Prepared,
+            crate::worktree::prepare::PreparationFailure,
+        >,
+    ) {
+        self.preparing = false;
+        self.host
+            .inner
+            .preparations
+            .lock()
+            .unwrap()
+            .remove(&self.id);
+        let ready = result.is_ok();
+        let Some(card) = self.host.inner.store.card(&self.id) else {
+            return;
+        };
+        let events = crate::worktree::wiring::prepared_events(&self.id, card.workspace, result);
+        // The saved launch goes only once the ready workspace is in the log.
+        if self.append(events).is_some() && ready {
+            crate::worktree::wiring::forget_launch(&self.host.inner.opts.data_dir, &self.id);
+        }
+        self.maybe_start();
+    }
+
+    /// Starts the preparation task. Admission and registration happen under the registry lock
+    /// that shutdown drains after it set `shutting_down`, so a task either is refused here or is
+    /// in the registry shutdown aborts and awaits.
+    fn start_preparation(&mut self, workspace: &goat2_contracts::ThreadWorkspace) {
+        let data_dir = self.host.inner.opts.data_dir.clone();
+        let saved = crate::worktree::wiring::load_launch(&data_dir, &self.id);
+        let strategy = self
+            .host
+            .inner
+            .workspace_strategies
+            .lock()
+            .unwrap()
+            .get(&self.id)
+            .cloned();
+        let extras = self
+            .host
+            .inner
+            .workspace_extras
+            .lock()
+            .unwrap()
+            .get(&self.id)
+            .cloned();
+        let request = match &saved {
+            Err(detail) => Err(crate::worktree::prepare::PreparationFailure {
+                error: format!("This thread's saved worktree launch cannot be read: {detail}"),
+                can_retry: true,
+                reason: goat2_contracts::PreparationFailureReason::InvalidInput,
+                log: None,
+                created: None,
+            }),
+            Ok(saved) => {
+                let saved_ref = saved.as_ref();
+                let request = crate::worktree::wiring::request(
+                    &self.host.inner.opts,
+                    workspace,
+                    strategy.or_else(|| saved_ref.map(|s| s.strategy.clone())),
+                    extras
+                        .or_else(|| saved_ref.map(|s| s.extras.clone()))
+                        .unwrap_or_default(),
+                    saved_ref,
+                );
+                // A thread without a saved launch (started before launches were saved) gets one
+                // now, so this attempt can record its branch and checkout like any other.
+                match request {
+                    Ok(req) if saved.is_none() => crate::worktree::wiring::save_launch(
+                        &data_dir,
+                        &self.id,
+                        &crate::worktree::wiring::StoredLaunch {
+                            strategy: req.strategy.clone(),
+                            extras: req.extras.clone(),
+                            planned_branch: None,
+                            created: None,
+                        },
+                    )
+                    .map(|()| req)
+                    .map_err(|e| {
+                        crate::worktree::prepare::PreparationFailure {
+                            error: format!("Could not save this thread's worktree launch: {e}"),
+                            can_retry: true,
+                            reason: goat2_contracts::PreparationFailureReason::Add,
+                            log: None,
+                            created: None,
+                        }
+                    }),
+                    other => other,
+                }
+            }
+        };
+        let mut registry = self.host.inner.preparations.lock().unwrap();
+        if self.host.is_shutting_down() {
+            return;
+        }
+        self.preparing = true;
+        let tx = self.tx.clone();
+        let id = self.id.clone();
+        let task = tokio::spawn(async move {
+            let result = match request {
+                Ok(request) => {
+                    let created_tx = tx.clone();
+                    let on_progress = move |progress: crate::worktree::prepare::PrepareProgress| {
+                        crate::worktree::wiring::record_progress(&data_dir, &id, &progress)?;
+                        if let crate::worktree::prepare::PrepareProgress::Created(created) =
+                            progress
+                        {
+                            let _ = created_tx.send(Msg::PreparationCreated(created));
+                        }
+                        Ok(())
+                    };
+                    crate::worktree::prepare::prepare_with(
+                        &crate::worktree::git::Git::default(),
+                        &request,
+                        &on_progress,
+                    )
+                    .await
+                }
+                Err(failure) => Err(failure),
+            };
+            let _ = tx.send(Msg::Prepared(result));
+        });
+        registry.insert(self.id.clone(), task);
+    }
+
+    /// Keeps a worktree the running preparation made on the card (still `preparing`), so a
+    /// setup failure, a host stop or a Retry finds it instead of making another.
+    fn on_preparation_created(&mut self, created: &crate::worktree::prepare::CreatedCheckout) {
+        let Some(workspace) = self
+            .host
+            .inner
+            .store
+            .card(&self.id)
+            .and_then(|c| c.workspace)
+            .filter(|w| w.preparation == Some(goat2_contracts::WorktreePreparation::Preparing))
+        else {
+            return;
+        };
+        self.append(vec![crate::worktree::wiring::workspace_changed(
+            crate::worktree::wiring::with_created(workspace, created),
+        )]);
+    }
+
+    /// v1 `thread.retry` (`entries/thread.ts:391`): only a failed workspace preparation is
+    /// retried, without a new message; the queued inputs it held run once it is ready.
+    fn retry_preparation(&mut self) -> Result<(), Refusal> {
+        let workspace = self
+            .host
+            .inner
+            .store
+            .card(&self.id)
+            .and_then(|c| c.workspace)
+            .filter(|w| w.preparation == Some(goat2_contracts::WorktreePreparation::Failed))
+            .ok_or_else(|| {
+                Refusal::new(
+                    Reason::NotAllowed,
+                    "Only a failed workspace preparation can be retried; send a new message instead.",
+                )
+            })?;
+        let mut workspace = workspace;
+        workspace.preparation = Some(goat2_contracts::WorktreePreparation::Preparing);
+        // After a restart the launch comes from its saved file (every option as asked), else
+        // from the card. One guard: the map is never locked twice.
+        let known = self
+            .host
+            .inner
+            .workspace_strategies
+            .lock()
+            .unwrap()
+            .contains_key(&self.id);
+        if !known {
+            // The saved launch has every option as asked; the card stands in for a thread
+            // started before launches were saved. An unreadable launch is reported when the
+            // preparation starts.
+            let saved =
+                crate::worktree::wiring::load_launch(&self.host.inner.opts.data_dir, &self.id)
+                    .ok()
+                    .flatten();
+            let (strategy, extras) = match saved {
+                Some(launch) => (Some(launch.strategy), launch.extras),
+                None => (
+                    crate::worktree::prepare::strategy_of(&workspace),
+                    Default::default(),
+                ),
+            };
+            if extras != crate::worktree::prepare::PrepareExtras::default() {
+                self.host
+                    .inner
+                    .workspace_extras
+                    .lock()
+                    .unwrap()
+                    .insert(self.id.clone(), extras);
+            }
+            if let Some(strategy) = strategy {
+                self.host
+                    .inner
+                    .workspace_strategies
+                    .lock()
+                    .unwrap()
+                    .insert(self.id.clone(), strategy);
+            }
+        }
+        self.append(vec![crate::worktree::wiring::workspace_changed(workspace)]);
+        self.maybe_start();
+        Ok(())
+    }
+
+    /// A card left `preparing` by a host stop shows as a failed preparation with Retry (PRD
+    /// part5/worktree §3: nothing was sent, so it is "not sent yet", never "maybe sent").
+    fn settle_interrupted_preparation(&mut self) {
+        let Some(workspace) = self
+            .host
+            .inner
+            .store
+            .card(&self.id)
+            .and_then(|c| c.workspace)
+        else {
+            return;
+        };
+        if workspace.preparation != Some(goat2_contracts::WorktreePreparation::Preparing)
+            || self
+                .host
+                .inner
+                .workspace_strategies
+                .lock()
+                .unwrap()
+                .contains_key(&self.id)
+        {
+            return;
+        }
+        let events = crate::worktree::wiring::prepared_events(
+            &self.id,
+            Some(workspace),
+            Err(crate::worktree::prepare::PreparationFailure {
+                error:
+                    "GOAT stopped while it was preparing this worktree. Retry prepares it again."
+                        .into(),
+                can_retry: true,
+                reason: goat2_contracts::PreparationFailureReason::Add,
+                log: None,
+                created: None,
+            }),
+        );
+        self.append(events);
+    }
+
     fn maybe_start(&mut self) {
         if !matches!(self.phase, Phase::Idle)
             || self.held
@@ -1654,6 +2014,12 @@ impl Actor {
         let Some(head) = pending.first() else {
             return;
         };
+        // A worktree is prepared before the first run asks for a permit (PRD part5/worktree §3):
+        // nothing is sent until it is ready, and a failed preparation holds the queue until
+        // Retry (never retried by itself).
+        if self.preparation_blocks() {
+            return;
+        }
         if let Some(at) = self.not_before {
             if Instant::now() < at {
                 return;
@@ -1756,7 +2122,7 @@ impl Actor {
         let token = self.host.issue_token(&self.id, pgen);
         let spec = SessionSpec {
             thread_id: self.id.clone(),
-            engine: card.engine.clone(),
+            engine: crate::worktree::wiring::engine_in_workspace(&card),
             resume: if rotate.is_some() {
                 None
             } else {
@@ -2072,6 +2438,8 @@ impl Actor {
             crate::bot::apply_brief(&self.host, &card, &engine_ref, &mut inputs)
                 .map(|b| (engine_ref, b))
         });
+        // Bound before the engine can call goat_send_to_user for this run (the start window).
+        crate::bot::inputs_bound(&self.host, &run_id, &input_ids);
         let (pgen, slot) = (self.pgen, permit.slot());
         // The TurnStarted promise covers start_turn only; a continuation start publishes early.
         if continuation.is_none() && session.reports_turn_started() {
@@ -2155,6 +2523,7 @@ impl Actor {
                 });
             }
             TurnStartResult::RefusedUnowned { reason } => {
+                crate::bot::inputs_dropped(&self.host, &run_id, &input_ids);
                 if let Some((engine_ref, _)) = brief {
                     self.brief_due = Some(engine_ref);
                 }
@@ -2177,6 +2546,9 @@ impl Actor {
                 self.maybe_start();
             }
             TurnStartResult::Declined { reason } if continuation.is_some() => {
+                if let Some((engine_ref, _)) = brief {
+                    self.brief_due = Some(engine_ref);
+                }
                 // The engine no longer holds the continuation: dropped, never sent as a fresh
                 // prompt, and the queue goes on (nothing to retry).
                 let run_id_for_report = run_id.clone();
@@ -2206,6 +2578,8 @@ impl Actor {
                 self.maybe_start();
             }
             TurnStartResult::Declined { reason } => {
+                // Held behind a resend request the person answers: no guard line for them.
+                crate::bot::inputs_dropped(&self.host, &run_id, &input_ids);
                 if let Some((engine_ref, _)) = brief {
                     self.brief_due = Some(engine_ref);
                 }
@@ -2412,7 +2786,7 @@ impl Actor {
                         blob: None,
                     })));
                 }
-                events.push(LogEvent::RequestOpened(RequestOpened {
+                let opened = RequestOpened {
                     opened_at: None,
                     request_id,
                     run_id: Some(run_id),
@@ -2430,8 +2804,17 @@ impl Actor {
                     expires_at: None,
                     secret: None,
                     handoff: None,
-                }));
+                };
+                events.push(LogEvent::RequestOpened(opened.clone()));
                 self.append(events);
+                // A worker's question goes to the thread that started it first (O-1).
+                if self.parent.is_some() {
+                    tokio::spawn(crate::bot::routing::opened(
+                        self.host.clone(),
+                        self.id.clone(),
+                        opened,
+                    ));
+                }
             }
             EngineEvent::RequestClosed { key } => {
                 let mut request = match &mut self.phase {
@@ -2734,6 +3117,8 @@ impl Actor {
             }
             return;
         }
+        // Queued again for the next run: their guards go on there.
+        crate::bot::inputs_unbound(&self.host, &run_id, &requeue);
         self.sync_runtime();
         self.maybe_start();
     }
@@ -3025,6 +3410,18 @@ impl Actor {
                 .after_run(&self.id, &card.engine.cwd, &run.run_id);
         }
         self.append(events);
+        if let Some(rt) = self.host.runtime_of(&self.id)
+            && let Some(kind) = rt.kind
+        {
+            crate::bot::run_finished(
+                &self.host,
+                kind,
+                &self.id,
+                &run.run_id,
+                &outcome,
+                &rt.last_answer,
+            );
+        }
         self.host.runtime_update(&self.id, |rt| {
             rt.active_run = None;
             rt.run_slot = None;
@@ -3297,6 +3694,13 @@ impl Actor {
             _ => false,
         };
         match &mut self.phase {
+            // Preparing a workspace is work that has not started yet either (v1 ChildNeedsStop
+            // counts preparing): hold, so the input waits once the preparation ends instead of
+            // starting; the preparation itself finishes and records its outcome.
+            Phase::Idle if self.preparing => {
+                self.held = true;
+                None
+            }
             Phase::Idle => None,
             // Not running yet: do not start (v1 ChildNeedsStop.ts:10 counts queued, preparing and
             // starting work). Inputs stay queued under a hold; a late permit or process start is
@@ -3354,45 +3758,71 @@ impl Actor {
             .find(|q| q.request_id == r.request_id)
             .cloned()
             .ok_or_else(|| Refusal::new(Reason::RequestNotFound, "request is not open"))?;
-        let allowed = match &request.kind {
-            RequestKind::Resend => {
-                matches!(r.outcome, RequestOutcome::Resend | RequestOutcome::Dropped)
-            }
-            RequestKind::Decision => {
-                matches!(r.outcome, RequestOutcome::Decided | RequestOutcome::Cancel)
-            }
-            RequestKind::Approval => matches!(
-                r.outcome,
-                RequestOutcome::Accept
-                    | RequestOutcome::AcceptForSession
-                    | RequestOutcome::Decline
-                    | RequestOutcome::Cancel
-            ),
-            RequestKind::Signin => matches!(
-                r.outcome,
-                RequestOutcome::Accept
-                    | RequestOutcome::AcceptForSession
-                    | RequestOutcome::AcceptAlways
-                    | RequestOutcome::Answered
-                    | RequestOutcome::Cancel
-                    | RequestOutcome::Decline
-            ),
-            RequestKind::Unknown(_) => matches!(r.outcome, RequestOutcome::Cancel),
-            // A person hands the screen back (accept) or dismisses the ask (cancel); a Stop, the
-            // deadline and the asking turn ending are the host's own closes (lane P3-V stage 0).
-            RequestKind::Handoff => {
-                matches!(r.outcome, RequestOutcome::Accept | RequestOutcome::Cancel)
-            }
-            // A secret is answered through answer_secret_request, and a usage limit is closed by
-            // the host when it clears (step 3h-2); resolve_request takes neither.
-            RequestKind::Secret | RequestKind::UsageLimit => false,
-            RequestKind::Question => {
-                matches!(
+        // An agent's own ask past its expiresAt takes no answer (v1 DecisionInbox answers only
+        // "expires_at > now"): it closes as expired now, then the answer is refused.
+        if r.outcome != RequestOutcome::Expired
+            && crate::bot::asks::is_agent_ask(&request)
+            && crate::bot::asks::expired(&request)
+        {
+            let expire = Resolution {
+                request_id: r.request_id.clone(),
+                outcome: RequestOutcome::Expired,
+                option_id: None,
+                text: None,
+                answers: None,
+                answered_by: None,
+            };
+            Box::pin(self.resolve(expire)).await?;
+            return Err(Refusal::new(
+                Reason::NotAllowed,
+                "this ask expired before it was answered",
+            ));
+        }
+        // An agent's own ask closes `expired` only once its expiresAt passed (the host's
+        // expiry timer, v1 DecisionInbox.expire); nobody answers it that way early.
+        let expiring = r.outcome == RequestOutcome::Expired
+            && crate::bot::asks::is_agent_ask(&request)
+            && crate::bot::asks::expired(&request);
+        let allowed = expiring
+            || match &request.kind {
+                RequestKind::Resend => {
+                    matches!(r.outcome, RequestOutcome::Resend | RequestOutcome::Dropped)
+                }
+                RequestKind::Decision => {
+                    matches!(r.outcome, RequestOutcome::Decided | RequestOutcome::Cancel)
+                }
+                RequestKind::Approval => matches!(
                     r.outcome,
-                    RequestOutcome::Answered | RequestOutcome::Cancel | RequestOutcome::Decline
-                )
-            }
-        };
+                    RequestOutcome::Accept
+                        | RequestOutcome::AcceptForSession
+                        | RequestOutcome::Decline
+                        | RequestOutcome::Cancel
+                ),
+                RequestKind::Signin => matches!(
+                    r.outcome,
+                    RequestOutcome::Accept
+                        | RequestOutcome::AcceptForSession
+                        | RequestOutcome::AcceptAlways
+                        | RequestOutcome::Answered
+                        | RequestOutcome::Cancel
+                        | RequestOutcome::Decline
+                ),
+                RequestKind::Unknown(_) => matches!(r.outcome, RequestOutcome::Cancel),
+                // A person hands the screen back (accept) or dismisses the ask (cancel); a Stop, the
+                // deadline and the asking turn ending are the host's own closes (lane P3-V stage 0).
+                RequestKind::Handoff => {
+                    matches!(r.outcome, RequestOutcome::Accept | RequestOutcome::Cancel)
+                }
+                // A secret is answered through answer_secret_request, and a usage limit is closed by
+                // the host when it clears (step 3h-2); resolve_request takes neither.
+                RequestKind::Secret | RequestKind::UsageLimit => false,
+                RequestKind::Question => {
+                    matches!(
+                        r.outcome,
+                        RequestOutcome::Answered | RequestOutcome::Cancel | RequestOutcome::Decline
+                    )
+                }
+            };
         if !allowed {
             return Err(Refusal::new(
                 Reason::InvalidRequest,
@@ -3493,6 +3923,7 @@ impl Actor {
             }
         } else if request.item_id.is_some()
             && !matches!(request.kind, RequestKind::Resend | RequestKind::Signin)
+            && !crate::bot::asks::is_agent_ask(&request)
             && r.outcome != RequestOutcome::Cancel
         {
             return Err(Refusal::new(
@@ -3507,21 +3938,36 @@ impl Actor {
             text: r.text.clone(),
             answers: r.answers.clone(),
         };
-        // An agent's own question (MCP request.ask): the answer comes back as an input, written
-        // in the same append as the resolution (one write; lane A's tail repair can still keep a
+        // An agent's own ask (MCP request.ask / decision.request): the answer, or that it was
+        // withdrawn or expired, comes back as an input in v1's delivery format, written in the
+        // same append as the resolution (one write; lane A's tail repair can still keep a
         // complete prefix of a torn append, so all-or-nothing is lane A's store contract).
-        let answer_input = if request.item_id.is_none()
-            && request.kind != RequestKind::Resend
-            && r.outcome != RequestOutcome::Cancel
+        let answer_input = if crate::bot::asks::is_agent_ask(&request)
+            && !matches!(request.kind, RequestKind::Resend | RequestKind::Signin)
         {
-            let answer = match (&chosen, &r.text) {
-                (Some(option), _) => format!("chose \"{}\" ({})", option.label, option.id),
-                (None, Some(text)) => text.clone(),
-                (None, None) => format!("{:?}", r.outcome).to_lowercase(),
+            let questions = match &request.item_id {
+                Some(item) => crate::bot::asks::questions_of(&self.host, &self.id, item),
+                None => Vec::new(),
             };
+            let answer = (!matches!(r.outcome, RequestOutcome::Cancel | RequestOutcome::Expired))
+                .then(|| match (&chosen, &r.answers, &r.text) {
+                    (Some(option), _, _) => option.label.clone(),
+                    (None, Some(answers), _) if !questions.is_empty() => {
+                        crate::bot::asks::answers_text(&questions, answers, r.text.as_deref())
+                    }
+                    (None, _, Some(text)) => text.clone(),
+                    (None, _, None) => format!("{:?}", r.outcome).to_lowercase(),
+                });
+            let text = crate::bot::asks::delivery_text(
+                &request,
+                &self.id,
+                answer.as_deref(),
+                r.answered_by.as_deref(),
+                expiring,
+            );
             Some(NewInput {
                 from: InputSource::System,
-                text: format!("[answer to \"{}\"] {answer}", request.summary),
+                text,
                 attachments: Vec::new(),
                 mode: Some(InputMode::Followup),
                 client_request_id: format!("answer:{}", r.request_id),

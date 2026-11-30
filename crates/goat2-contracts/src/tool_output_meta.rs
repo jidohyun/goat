@@ -351,23 +351,104 @@ pub fn compact_tool_output_bytes(value: &CompactToolOutput) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Whether a value may be written: within the byte bound, and its JSON reads back as the same
-/// value. That refuses any `extra` key (at any level) that names a typed field, whether the typed
-/// field is set (the key would be written twice) or not (it would read back as the typed field,
-/// e.g. an `isError` that is not a boolean or a `status` the store never checked).
+/// Whether a value may be written: within the byte bound, and no `extra` key (at any level) names
+/// a typed field of its object, whether that field is set (the key would be written twice) or not
+/// (it would read back as the typed field, e.g. an `isError` that is not a boolean or a `status`
+/// the store never checked). Names are compared, never values, so any float writes as it reads.
 pub fn compact_tool_output_is_writable(value: &CompactToolOutput) -> bool {
-    let Ok(bytes) = serde_json::to_vec(value) else {
-        return false;
-    };
-    bytes.len() <= COMPACT_TOOL_OUTPUT_MAX_BYTES
-        && serde_json::from_slice::<Strict>(&bytes)
-            .ok()
-            .and_then(|read| serde_json::from_value::<CompactToolOutput>(read.0).ok())
-            .is_some_and(|read| &read == value)
+    fn clear(extra: &BTreeMap<String, serde_json::Value>, typed: &[&str]) -> bool {
+        typed.iter().all(|name| !extra.contains_key(*name))
+    }
+    // An Unknown holding a known wire name would read back as the known variant (pool P3, slice 15).
+    fn canonical(status: &Option<CompactToolStatus>) -> bool {
+        status.as_ref().is_none_or(|s| {
+            s.is_known()
+                || serde_json::from_value::<CompactToolStatus>(serde_json::json!(s.as_str()))
+                    .is_ok_and(|read| !read.is_known())
+        })
+    }
+    let html = value
+        .html_render
+        .as_ref()
+        .is_none_or(|h| clear(&h.extra, keys::HTML));
+    let app = value.mcp_app.as_ref().is_none_or(|a| {
+        clear(&a.extra, keys::APP)
+            && a.csp.as_ref().is_none_or(|c| clear(&c.extra, keys::CSP))
+            && a.permissions
+                .as_ref()
+                .is_none_or(|p| clear(&p.extra, keys::PERMISSIONS))
+    });
+    let thread = value
+        .thread
+        .as_ref()
+        .is_none_or(|t| clear(&t.extra, keys::THREAD));
+    let threads = value
+        .threads
+        .iter()
+        .flatten()
+        .all(|t| clear(&t.extra, keys::ENTRY) && canonical(&t.status));
+    let settle = value
+        .settle
+        .as_ref()
+        .is_none_or(|s| clear(&s.extra, keys::SETTLE));
+    clear(&value.extra, keys::TOP)
+        && canonical(&value.status)
+        && html
+        && app
+        && thread
+        && threads
+        && settle
+        && compact_tool_output_bytes(value) <= COMPACT_TOOL_OUTPUT_MAX_BYTES
+}
+
+/// The typed key names of each object, which its `extra` may not use. A test serializes every
+/// struct with all its fields set and compares, so a field added later cannot be missed here.
+mod keys {
+    pub const TOP: &[&str] = &[
+        "isError",
+        "threadId",
+        "messageId",
+        "taskId",
+        "scheduledTaskId",
+        "status",
+        "htmlRender",
+        "goatMcpApp",
+        "thread",
+        "threads",
+        "linkedCount",
+        "unlinkedCount",
+        "settle",
+    ];
+    pub const HTML: &[&str] = &["attachmentId", "title", "height", "heights"];
+    pub const APP: &[&str] = &[
+        "attachmentId",
+        "server",
+        "tool",
+        "resourceUri",
+        "csp",
+        "permissions",
+        "prefersBorder",
+    ];
+    pub const CSP: &[&str] = &[
+        "connectDomains",
+        "resourceDomains",
+        "frameDomains",
+        "baseUriDomains",
+    ];
+    pub const PERMISSIONS: &[&str] = &["camera", "microphone", "geolocation", "clipboardWrite"];
+    pub const THREAD: &[&str] = &["threadId"];
+    pub const ENTRY: &[&str] = &["threadId", "status"];
+    pub const SETTLE: &[&str] = &["outcome", "reason"];
 }
 
 /// A JSON value read with every object key at most once (serde_json's `Value` keeps the last of
-/// a repeated key, so a long first copy would slip past the byte bound unmeasured).
+/// a repeated key, so a long first copy would slip past the byte bound unmeasured). It sees the
+/// raw keys only when `outputMeta` is decoded from text through serde's buffered content (the
+/// item and frame readers); a log line the store replays is first parsed whole into a
+/// `serde_json::Value`, which has already folded repeats, so there the bound applies to the
+/// folded object (the store never writes a repeated key, and the line itself is length-bounded).
+/// Nesting depth is bounded by the outer reader (serde_json's 128 levels from text), and the
+/// 8 KiB bound bounds an in-memory value in practice.
 struct Strict(serde_json::Value);
 
 impl<'de> Deserialize<'de> for Strict {
@@ -482,5 +563,109 @@ mod tests {
                 .to_string();
             assert_eq!(err, INVALID, "{text}");
         }
+    }
+
+    /// The key lists match the structs: each struct with every field set serializes exactly the
+    /// listed keys (lane C P3 on slice 15), so a new field cannot be left out of the check.
+    #[test]
+    fn key_lists_match_the_structs() {
+        fn names<T: Serialize>(value: &T) -> Vec<String> {
+            let mut out: Vec<String> = serde_json::to_value(value)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            out.sort();
+            out
+        }
+        fn sorted(list: &[&str]) -> Vec<String> {
+            let mut out: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+            out.sort();
+            out
+        }
+        let map = || Some(serde_json::Map::new());
+        let csp = McpAppCsp {
+            connect_domains: Some(vec![]),
+            resource_domains: Some(vec![]),
+            frame_domains: Some(vec![]),
+            base_uri_domains: Some(vec![]),
+            extra: BTreeMap::new(),
+        };
+        let permissions = McpAppPermissions {
+            camera: map(),
+            microphone: map(),
+            geolocation: map(),
+            clipboard_write: map(),
+            extra: BTreeMap::new(),
+        };
+        let app = McpAppReference {
+            attachment_id: "a".into(),
+            server: "s".into(),
+            tool: "t".into(),
+            resource_uri: "u".into(),
+            csp: Some(csp.clone()),
+            permissions: Some(permissions.clone()),
+            prefers_border: Some(true),
+            extra: BTreeMap::new(),
+        };
+        let html = HtmlRenderReference {
+            attachment_id: "a".into(),
+            title: "t".into(),
+            height: 1.into(),
+            heights: Some(vec![]),
+            extra: BTreeMap::new(),
+        };
+        let thread = CompactThreadRef {
+            thread_id: "t".into(),
+            extra: BTreeMap::new(),
+        };
+        let entry = CompactThreadEntry {
+            thread_id: Some("t".into()),
+            status: Some(CompactToolStatus::RolledBack),
+            extra: BTreeMap::new(),
+        };
+        let settle = ToolOutputSettle {
+            outcome: "o".into(),
+            reason: "r".into(),
+            extra: BTreeMap::new(),
+        };
+        let top = CompactToolOutput {
+            is_error: Some(true),
+            thread_id: Some("t".into()),
+            message_id: Some("m".into()),
+            task_id: Some("k".into()),
+            scheduled_task_id: Some("s".into()),
+            status: Some(CompactToolStatus::RolledBack),
+            html_render: Some(html.clone()),
+            mcp_app: Some(app.clone()),
+            thread: Some(thread.clone()),
+            threads: Some(vec![entry.clone()]),
+            linked_count: Some(1.into()),
+            unlinked_count: Some(1.into()),
+            settle: Some(settle.clone()),
+            extra: BTreeMap::new(),
+        };
+        assert_eq!(names(&top), sorted(keys::TOP));
+        assert_eq!(names(&html), sorted(keys::HTML));
+        assert_eq!(names(&app), sorted(keys::APP));
+        assert_eq!(names(&csp), sorted(keys::CSP));
+        assert_eq!(names(&permissions), sorted(keys::PERMISSIONS));
+        assert_eq!(names(&thread), sorted(keys::THREAD));
+        assert_eq!(names(&entry), sorted(keys::ENTRY));
+        assert_eq!(names(&settle), sorted(keys::SETTLE));
+        assert!(compact_tool_output_is_writable(&top));
+
+        // A status built as Unknown with a known wire name is refused (it would read back known).
+        let mut odd = top.clone();
+        odd.status = Some(CompactToolStatus::Unknown("rolled_back".into()));
+        assert!(!compact_tool_output_is_writable(&odd));
+        let mut odd = top;
+        odd.threads = Some(vec![CompactThreadEntry {
+            status: Some(CompactToolStatus::Unknown("rolled_back".into())),
+            ..entry
+        }]);
+        assert!(!compact_tool_output_is_writable(&odd));
     }
 }

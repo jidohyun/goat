@@ -66,6 +66,7 @@ fn input(cwd: &Path, data: &Path, branch: &str) -> CreateWorktreeInput {
         submodules: None,
         skip_setup_hook: false,
         reuse_existing_branch: false,
+        adopt_existing_checkout: true,
     }
 }
 
@@ -644,7 +645,8 @@ mod review_round_1 {
     }
 
     async fn wait_for(mut f: impl FnMut() -> bool) -> bool {
-        for _ in 0..100 {
+        // Up to 30 s: a loaded test host (a full goat2-host run) can be slow to start processes.
+        for _ in 0..600 {
             if f() {
                 return true;
             }
@@ -1358,6 +1360,45 @@ mod review_round_4 {
         let tip = sh(&root, &["log", "-1", "--format=%s", "behind"]);
         assert_eq!(tip, "theirs", "the concurrent commit stays on the branch");
         assert_ne!(sh(&root, &["rev-parse", "behind"]), before);
+    }
+
+    #[tokio::test]
+    async fn a_checkout_made_before_the_branch_moves_keeps_its_tip() {
+        // Review on 510f6fb: the branch is moved only once this launch's checkout holds it.
+        let dir = tempfile::tempdir().unwrap();
+        let root = repo(dir.path(), "project");
+        sh(&root, &["branch", "racing"]);
+        let old_tip = sh(&root, &["rev-parse", "racing"]);
+        std::fs::write(root.join("README.md"), "newer\n").unwrap();
+        sh(&root, &["commit", "-q", "-am", "main moves on"]);
+        let theirs = dir.path().join("theirs");
+        let (racer, at) = (root.clone(), theirs.clone());
+        BEFORE_BRANCH_MOVE.lock().unwrap().insert(
+            "racing".into(),
+            Box::new(move || {
+                // another process checks the branch out after GOAT inspected it
+                sh(
+                    &racer,
+                    &["worktree", "add", "-q", at.to_str().unwrap(), "racing"],
+                );
+            }),
+        );
+        let git = Git::default();
+        let (_l, sink) = collect();
+        let mut inp = input(&root, dir.path(), "racing");
+        inp.reuse_existing_branch = true;
+        create_worktree(&git, &inp, &sink).await.unwrap_err();
+        assert_eq!(
+            sh(&root, &["rev-parse", "racing"]),
+            old_tip,
+            "the branch did not move"
+        );
+        assert_eq!(sh(&theirs, &["rev-parse", "HEAD"]), old_tip);
+        assert_eq!(
+            sh(&theirs, &["status", "--porcelain"]),
+            "",
+            "their checkout is intact"
+        );
     }
 
     #[tokio::test]
@@ -3540,5 +3581,30 @@ mod parallel_worktrees_review_2 {
         assert!(!c.path.join("fifo.env").exists());
         let report = c.include.clone().unwrap();
         assert!(report.copied.is_empty(), "{report:?}");
+    }
+}
+
+#[cfg(unix)]
+mod load_tolerance {
+    //! Flakes seen in loaded full goat2-host runs (lane E, 2026-11-30).
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_program_busy_for_a_moment_is_retried() {
+        // Holding the script open for writing makes exec fail with "Text file busy" on Linux,
+        // as a fork in another test thread does for a moment.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("git");
+        std::fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(writer);
+        });
+        let out = Git::new(&p).stdout("t", dir.path(), &["x"]).await.unwrap();
+        release.join().unwrap();
+        assert_eq!(out, "ok");
     }
 }

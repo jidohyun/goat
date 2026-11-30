@@ -14,14 +14,15 @@
 //! cannot be saved is retried, then settled by the next request. GOAT 2 deltas: a second request
 //! while a job runs is refused (the store keeps one pending request; v1 replaced it); a title
 //! change made while the job ran wins (the completion is "unchanged"; v1 dropped the pending
-//! request on a rename); v1's two retries for an initial title come with the first-message title.
+//! request on a rename). A person's first message requests the automatic title in its own append
+//! (`initial_title_request`, written by the actor), with v1's two retries.
 
 use std::time::Duration;
 
 use goat2_contracts::{
     InputSource, LastTitleRegeneration, LogEvent, ProviderOptionSelectionValue, RequestId,
-    ThreadChanged, ThreadId, TitleRegeneration, TitleRegenerationOutcome, TitleSource,
-    TurnItemBody,
+    ThreadCard, ThreadChanged, ThreadId, ThreadKind, TitleRegeneration, TitleRegenerationOutcome,
+    TitleSource, TurnItemBody,
 };
 use goat2_engine_api::TextGenerationRequest;
 
@@ -111,11 +112,111 @@ impl Host {
             id: id.clone(),
             request_id,
             start_title,
+            initial: None,
             start_seq,
         };
         let task = tokio::spawn(job.run());
         self.track(&task);
         Ok(())
+    }
+}
+
+/// v1 `hasTitleSetBeforeFirstMessage` (orchestration-v2/threadTitleGenerationEffect.ts:24-35): a title a
+/// person chose (`titleSource: person`) or one set on purpose before the first message is kept;
+/// an empty title, "New thread", a "<parent> thread N" placeholder or the seed made from the first
+/// message gets the automatic title. A side chat always does.
+pub fn title_set_before_first_message(
+    title: &str,
+    first_message: &str,
+    side_chat: bool,
+    person: bool,
+) -> bool {
+    if person {
+        return true;
+    }
+    let title = title.trim();
+    let placeholder = title
+        .rsplit_once(" thread ")
+        .is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+    // Seeds: the host's first non-blank line (core/commands.rs first_line_title) and the
+    // composer's first 80 characters.
+    let first_line = first_message
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let seeds = [
+        goat2_contracts::text::clamp_chars(first_line, 80),
+        first_message.chars().take(80).collect::<String>(),
+    ];
+    !side_chat
+        && !title.is_empty()
+        && title != "New thread"
+        && !placeholder
+        && !seeds.iter().any(|seed| seed.trim() == title)
+}
+
+/// Whether a person's message on this card may be its first one (v1 `getMessageCount === 0`):
+/// no input, run or engine session yet. A card cached before lane A folded `lastActivityAt` has
+/// it absent; such a thread has an engine ref once it ran, so it is never taken for a new one.
+pub(crate) fn never_used(card: &ThreadCard) -> bool {
+    card.last_activity_at.is_none()
+        && card.active_run_id.is_none()
+        && card.latest_run_completed_at.is_none()
+        && card.engine_ref.is_none()
+}
+
+/// v1 `thread.message.send` (Orchestrator.ts:5277-5310): a person's first message records a
+/// pending title request in the same commit as the message, unless the title was set on purpose
+/// ([title_set_before_first_message]) or a request is already pending. Bot threads keep their
+/// bot's name. The caller writes the returned change in the message's own append, so a crash
+/// keeps both or neither (a pending request found at restart is settled by the store).
+pub(crate) fn initial_title_request(
+    card: &ThreadCard,
+    first_message: &str,
+    request_id: &RequestId,
+    now: &str,
+) -> Option<ThreadChanged> {
+    let wanted = never_used(card)
+        && card.kind != ThreadKind::Bot
+        && card.title_regeneration.is_none()
+        && !first_message.trim().is_empty()
+        && !title_set_before_first_message(
+            &card.title,
+            first_message,
+            card.side_chat_of.is_some(),
+            card.title_source == Some(TitleSource::Person),
+        );
+    wanted.then(|| ThreadChanged {
+        title_regeneration: Some(TitleRegeneration {
+            request_id: request_id.clone(),
+            started_at: now.to_owned(),
+        }),
+        ..Default::default()
+    })
+}
+
+impl Host {
+    /// Starts the job for a first-message title request the caller committed
+    /// ([initial_title_request]) while holding the running set, with the thread already in it.
+    pub(crate) fn spawn_initial_title(
+        &self,
+        id: &ThreadId,
+        request_id: RequestId,
+        start_title: String,
+        first_message: String,
+        start_seq: u64,
+    ) {
+        let job = Job {
+            host: self.clone(),
+            id: id.clone(),
+            request_id,
+            start_title,
+            initial: Some(first_message),
+            start_seq,
+        };
+        let task = tokio::spawn(job.run());
+        self.track(&task);
     }
 }
 
@@ -125,6 +226,9 @@ struct Job {
     id: ThreadId,
     request_id: RequestId,
     start_title: String,
+    /// The first message, for the automatic first-message title (v1 kind "initial"); `None` for an
+    /// explicit regeneration.
+    initial: Option<String>,
     /// The log position of the request: a title change after it is the person's (or another
     /// writer's) and wins over the generated one.
     start_seq: u64,
@@ -174,8 +278,10 @@ impl Job {
             let host = self.host.clone();
             let id = self.id.clone();
             let previous = self.start_title.clone();
+            let initial = self.initial.clone();
             async move {
-                let _ = tx.send(generate(&host, &id, &previous, deadline_at).await);
+                let _ =
+                    tx.send(generate(&host, &id, &previous, initial.as_deref(), deadline_at).await);
             }
         });
         self.host.track(&work);
@@ -245,7 +351,13 @@ impl Job {
                 false
             };
             let outcome = match outcome {
-                Outcome::Renamed(_) if renamed_meanwhile || card.title != self.start_title => {
+                Outcome::Renamed(_)
+                    if renamed_meanwhile
+                        || card.title != self.start_title
+                        // The first-message title never replaces a person's title (lane C C5-7).
+                        || (self.initial.is_some()
+                            && card.title_source == Some(TitleSource::Person)) =>
+                {
                     Outcome::Unchanged
                 }
                 other => other.clone(),
@@ -285,6 +397,7 @@ async fn generate(
     host: &Host,
     id: &ThreadId,
     previous_title: &str,
+    initial: Option<&str>,
     deadline_at: tokio::time::Instant,
 ) -> Outcome {
     let Some(card) = host.store().card(id) else {
@@ -318,6 +431,51 @@ async fn generate(
             break;
         }
     }
+    let (title_slot, context) = match initial {
+        // v1 kind "initial": the first message alone (buildThreadTitlePrompt limits it).
+        Some(message) => (title_slot, message.to_owned()),
+        None => match read_context(host, id, &card, title_slot).await {
+            Ok(read) => read,
+            Err(outcome) => return outcome,
+        },
+    };
+    if context.trim().is_empty() {
+        return Outcome::Failed(NO_MESSAGES);
+    }
+    let _title_slot = title_slot;
+    let project_title = card.project_id.as_ref().and_then(|pid| {
+        let projects = host.inner.projects.as_ref().ok()?;
+        Some(projects.get(pid, false)?.title.as_str().to_owned())
+    });
+    let prompt = build_thread_title_prompt(&TitlePromptInput {
+        message: &context,
+        project_title: project_title.as_deref(),
+        previous_title: initial.is_none().then_some(previous_title),
+        instructions: &settings.thread_title_instructions,
+    });
+    generate_title(
+        host,
+        id,
+        &card,
+        &selection,
+        &factory,
+        &target,
+        prompt,
+        previous_title,
+        initial.is_some(),
+        deadline_at,
+    )
+    .await
+}
+
+/// The thread's formatted contents for a regeneration, read in bounded pages while holding the
+/// title slot (handed back with the result).
+async fn read_context(
+    host: &Host,
+    id: &ThreadId,
+    card: &goat2_contracts::ThreadCard,
+    title_slot: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(tokio::sync::OwnedSemaphorePermit, String), Outcome> {
     let store = std::sync::Arc::clone(host.store());
     let thread = id.clone();
     let end = card.applied_seq + 1;
@@ -339,31 +497,38 @@ async fn generate(
         (title_slot, messages)
     })
     .await;
-    let (_title_slot, messages) = match scan {
+    let (title_slot, messages) = match scan {
         Ok((slot, messages)) => (slot, messages),
-        Err(_) => return Outcome::Failed(GENERATION_FAILED),
+        Err(_) => return Err(Outcome::Failed(GENERATION_FAILED)),
     };
     let messages = match messages {
         Ok(messages) => messages,
         Err(e) => {
             tracing::warn!(thread = %id, error = %e, "title generation: the thread could not be read");
-            return Outcome::Failed(GENERATION_FAILED);
+            return Err(Outcome::Failed(GENERATION_FAILED));
         }
     };
-    let context = format_thread_title_context(&messages);
-    if context.is_empty() {
-        return Outcome::Failed(NO_MESSAGES);
-    }
-    let project_title = card.project_id.as_ref().and_then(|pid| {
-        let projects = host.inner.projects.as_ref().ok()?;
-        Some(projects.get(pid, false)?.title.as_str().to_owned())
-    });
-    let prompt = build_thread_title_prompt(&TitlePromptInput {
-        message: &context,
-        project_title: project_title.as_deref(),
-        previous_title: Some(previous_title),
-        instructions: &settings.thread_title_instructions,
-    });
+    Ok((title_slot, format_thread_title_context(&messages)))
+}
+
+/// Ask the background model for the title and read its answer. The automatic first-message title
+/// is tried up to three times, 2 s and 4 s apart, as v1 retries an initial title; a provider's
+/// refusal for good (`EngineError::Refused`: auth, permission, quota) ends it at once, as v1 never
+/// retries those. A sign-in prompt is left to the thread's own session.
+#[allow(clippy::too_many_arguments)]
+async fn generate_title(
+    host: &Host,
+    id: &ThreadId,
+    card: &goat2_contracts::ThreadCard,
+    selection: &goat2_contracts::ModelSelection,
+    factory: &std::sync::Arc<dyn goat2_engine_api::EngineFactory>,
+    target: &goat2_engine_api::ProviderTarget,
+    prompt: String,
+    previous_title: &str,
+    initial: bool,
+    deadline_at: tokio::time::Instant,
+) -> Outcome {
+    let _ = host;
     let reasoning_effort = selection
         .options
         .iter()
@@ -372,35 +537,51 @@ async fn generate(
             ProviderOptionSelectionValue::Text(v) if o.id == "reasoningEffort" => Some(v.clone()),
             _ => None,
         });
-    let answer = factory
-        .generate_text(
-            &target,
-            TextGenerationRequest {
-                thread_id: Some(id.clone()),
-                model: selection.model.clone(),
-                reasoning_effort,
-                prompt,
-                output_schema: output_schema(),
-                cwd: card.engine.cwd.clone().into(),
-                // What is left of the job's deadline after the waits above.
-                timeout: deadline_at.saturating_duration_since(tokio::time::Instant::now()),
-            },
-        )
-        .await;
-    let answer = match answer {
-        Ok(answer) => answer,
-        Err(e) => {
-            // Driver errors are fixed text (EngineFactory::generate_text rules); kept in the log.
-            tracing::warn!(thread = %id, error = %e, "title generation failed");
-            return Outcome::Failed(GENERATION_FAILED);
+    let attempts = if initial { 3 } else { 1 };
+    let mut answer = None;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(2 << (attempt - 1))).await;
         }
+        let result = factory
+            .generate_text(
+                target,
+                TextGenerationRequest {
+                    thread_id: Some(id.clone()),
+                    model: selection.model.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
+                    prompt: prompt.clone(),
+                    output_schema: output_schema(),
+                    cwd: card.engine.cwd.clone().into(),
+                    // What is left of the job's deadline after the waits.
+                    timeout: deadline_at.saturating_duration_since(tokio::time::Instant::now()),
+                },
+            )
+            .await;
+        match result {
+            Ok(value) => {
+                answer = Some(value);
+                break;
+            }
+            Err(e) => {
+                // Driver errors are fixed text (EngineFactory::generate_text rules); kept in the log.
+                tracing::warn!(thread = %id, error = %e, attempt, "title generation failed");
+                if matches!(e, goat2_engine_api::EngineError::Refused { .. }) {
+                    break;
+                }
+            }
+        }
+    }
+    let Some(answer) = answer else {
+        return Outcome::Failed(GENERATION_FAILED);
     };
     let Some(title) = read_title(&answer) else {
         tracing::warn!(thread = %id, "title generation: the answer did not match its schema");
         return Outcome::Failed(GENERATION_FAILED);
     };
     let title = title.trim();
-    if title.is_empty() || title == "New thread" || title == previous_title.trim() {
+    // v1: "New thread" is unchanged; a regeneration that keeps the title is unchanged too.
+    if title.is_empty() || title == "New thread" || (!initial && title == previous_title.trim()) {
         Outcome::Unchanged
     } else {
         Outcome::Renamed(goat2_contracts::text::clamp_chars(
@@ -626,4 +807,38 @@ pub fn title_messages(
     }
     found.sort_by_key(|(seq, _)| *seq);
     Ok(found.into_iter().map(|(_, m)| m).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_set_before_first_message as set;
+
+    #[test]
+    fn a_title_set_on_purpose_is_kept_and_seeds_and_placeholders_are_not() {
+        let msg = "fix the login page\nand the logout";
+        assert!(
+            !set("fix the login page", msg, false, false),
+            "the host's first-line seed"
+        );
+        assert!(!set("", msg, false, false));
+        assert!(!set("New thread", msg, false, false));
+        assert!(
+            !set("Release plan thread 2", msg, false, false),
+            "a placeholder"
+        );
+        assert!(
+            !set("Chosen Title", msg, true, false),
+            "a side chat always gets one"
+        );
+        assert!(set("Chosen Title", msg, false, false));
+        assert!(
+            set("fix the login page", msg, false, true),
+            "a person's title"
+        );
+        let long = "x".repeat(100);
+        assert!(
+            !set(&"x".repeat(80), &long, false, false),
+            "the composer's 80-character seed"
+        );
+    }
 }

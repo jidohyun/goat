@@ -113,7 +113,7 @@ pub enum FakeCall {
 struct Shared {
     /// What generate_text answers (None: Unsupported, Some(Err): a driver error) and how long
     /// it takes.
-    text_answer: Option<Result<serde_json::Value, String>>,
+    text_answer: Option<Result<serde_json::Value, EngineError>>,
     text_delay: Duration,
     /// While set, generate_text waits for a permit before answering ([FakeEngine::hold_text]).
     text_hold: Option<Arc<tokio::sync::Semaphore>>,
@@ -195,6 +195,7 @@ struct Shared {
     install: Option<goat2_contracts::ProviderInstallState>,
     install_updates: Option<mpsc::UnboundedSender<goat2_contracts::ProviderInstallState>>,
     turn_texts: HashMap<ThreadId, Vec<String>>,
+    capabilities: Option<goat2_contracts::ProviderCapabilities>,
 }
 
 /// The fake engine factory. Clone it to keep a control handle.
@@ -228,6 +229,18 @@ impl FakeEngine {
             .insert((turn_id.to_string(), item_id.to_string()), item);
     }
 
+    /// Report these capability flags instead of Codex's.
+    pub fn set_capabilities(&self, capabilities: goat2_contracts::ProviderCapabilities) {
+        self.shared.lock().expect("fake").capabilities = Some(capabilities);
+    }
+
+    /// Codex's flags with active steering off (an engine that cannot steer).
+    pub fn without_steering(&self) {
+        let mut caps = super::codex::codex_capabilities();
+        caps.turns.supports_active_steering = false;
+        self.set_capabilities(caps);
+    }
+
     pub fn set_script(&self, script: FakeScript) {
         self.shared.lock().expect("fake").script = script;
     }
@@ -237,6 +250,15 @@ impl FakeEngine {
     pub fn set_text_answer(
         &self,
         answer: Option<Result<serde_json::Value, String>>,
+        delay: Duration,
+    ) {
+        self.set_text_result(answer.map(|a| a.map_err(EngineError::Transport)), delay);
+    }
+
+    /// Like [FakeEngine::set_text_answer], with the driver error given as it is (a refusal).
+    pub fn set_text_result(
+        &self,
+        answer: Option<Result<serde_json::Value, EngineError>>,
         delay: Duration,
     ) {
         let mut shared = self.shared.lock().expect("fake");
@@ -700,7 +722,7 @@ impl EngineFactory for FakeEngine {
         match answer {
             None => Err(EngineError::Unsupported("generate_text".into())),
             Some(Ok(value)) => Ok(value),
-            Some(Err(message)) => Err(EngineError::Transport(message)),
+            Some(Err(error)) => Err(error),
         }
     }
 
@@ -723,7 +745,12 @@ impl EngineFactory for FakeEngine {
 
     /// The fake stands in for Codex, so it reports v1's Codex capabilities.
     fn capabilities(&self) -> goat2_contracts::ProviderCapabilities {
-        super::codex::codex_capabilities()
+        self.shared
+            .lock()
+            .expect("fake")
+            .capabilities
+            .clone()
+            .unwrap_or_else(super::codex::codex_capabilities)
     }
 
     async fn probe(&self) -> Result<goat2_contracts::ProviderProbeResult, EngineError> {

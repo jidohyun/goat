@@ -37,9 +37,17 @@ pub struct HostStatusValue {
 #[derive(Debug, Clone)]
 pub enum CardUpdate {
     Changed(Arc<ThreadCard>),
-    Removed { thread_id: ThreadId, card_seq: u64 },
+    Removed {
+        thread_id: ThreadId,
+        card_seq: u64,
+    },
     BotChanged(Arc<BotProfile>),
-    BotRemoved { bot_id: goat2_contracts::BotId },
+    /// The same card served again with UI state changed (`unread` after `mark_read`); sent
+    /// whatever the subscriber's card_seq.
+    Refreshed(Arc<ThreadCard>),
+    BotRemoved {
+        bot_id: goat2_contracts::BotId,
+    },
 }
 
 /// A live thread change, broadcast to every `subscribe_thread` of that thread.
@@ -72,6 +80,9 @@ pub enum ThreadLive {
 pub struct StreamingItem {
     pub item_id: ItemId,
     pub stream_kind: goat2_contracts::ContentStreamKind,
+    /// UTF-16 units of the stream dropped before `text` (a `command_output` item keeps only its
+    /// tail, [goat2_contracts::limits::COMMAND_OUTPUT_TAIL_UTF16]); 0 for every other kind.
+    pub base: u64,
     pub text: String,
 }
 
@@ -84,6 +95,10 @@ pub trait WsHost: Send + Sync + 'static {
     fn store(&self) -> Arc<dyn ThreadStore>;
     /// Current bot profiles.
     fn bots(&self) -> Vec<BotProfile>;
+    /// A card as the UI sees it (host-derived UI fields such as `unread`).
+    fn serve_card(&self, card: ThreadCard) -> ThreadCard {
+        card
+    }
     /// Subscribe before reading so no change is missed; dedupe by `cardSeq`.
     fn watch_cards(&self) -> broadcast::Receiver<CardUpdate>;
     /// Subscribe to a thread's live changes plus a snapshot of items still streaming.
@@ -374,6 +389,18 @@ pub struct RequestAskArgs {
     /// Required for `decision`: the choices a person picks from.
     #[serde(default)]
     pub options: Vec<DecisionOption>,
+    /// `decision`: the option id the agent recommends. Silence never approves it.
+    #[serde(default)]
+    pub recommended: Option<String>,
+    /// `question` with choices: 1 to 4 questions shown on one card in turn, each with 2 to 4
+    /// options (v1 `OrchestrationV2UserInputQuestion`; limits of Claude's AskUserQuestion,
+    /// which v1 maps to the same item).
+    #[serde(default)]
+    pub questions: Vec<goat2_contracts::UserInputQuestion>,
+    /// RFC 3339 time when the request closes unanswered (v1 decision.request expiresAt). Expiry
+    /// never approves: the asker is told it expired, which v1 reads as no.
+    #[serde(default)]
+    pub expires_at: Option<String>,
     #[serde(default)]
     pub client_request_id: Option<String>,
 }
@@ -456,6 +483,13 @@ pub struct BotNotesChangeArgs {
     pub client_request_id: Option<String>,
 }
 
+/// `handoff.withdraw` / `goat_handoff_withdraw` (v1 `HandoffWithdrawInput`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HandoffWithdrawArgs {
+    pub handoff_id: String,
+}
+
 /// What the MCP module needs from the host. The MCP module owns the registry, `goat_describe`,
 /// argument decoding, `clientRequestId` reservation and the HTTP/auth layer; the host owns the
 /// effects. Every method returns the v1 three-shape envelope.
@@ -506,6 +540,62 @@ pub trait McpHost: Send + Sync + 'static {
         caller: &Caller,
         args: goat2_contracts::ThreadOrganizeInput,
     ) -> SurfaceResult;
+    /// Open decisions and questions of the caller and its workers (`decision.list`).
+    async fn decision_list(
+        &self,
+        caller: &Caller,
+        args: crate::bot::decisions::DecisionListArgs,
+    ) -> SurfaceResult {
+        let _ = (caller, args);
+        SurfaceResult::err(
+            ErrorCode::Unavailable,
+            "not_supported",
+            "no decisions here",
+            false,
+        )
+    }
+    /// One open decision (`decision.read`).
+    async fn decision_read(
+        &self,
+        caller: &Caller,
+        args: crate::bot::decisions::DecisionReadArgs,
+    ) -> SurfaceResult {
+        let _ = (caller, args);
+        SurfaceResult::err(
+            ErrorCode::Unavailable,
+            "not_supported",
+            "no decisions here",
+            false,
+        )
+    }
+    /// Answer a worker's decision or question (`decision.answer`).
+    async fn decision_answer(
+        &self,
+        caller: &Caller,
+        args: goat2_contracts::DecisionAnswerInput,
+    ) -> SurfaceResult {
+        let _ = (caller, args);
+        SurfaceResult::err(
+            ErrorCode::Unavailable,
+            "not_supported",
+            "no decisions here",
+            false,
+        )
+    }
+    /// Hand a worker's open item to the person (`decision.escalate`).
+    async fn decision_escalate(
+        &self,
+        caller: &Caller,
+        args: goat2_contracts::DecisionEscalateInput,
+    ) -> SurfaceResult {
+        let _ = (caller, args);
+        SurfaceResult::err(
+            ErrorCode::Unavailable,
+            "not_supported",
+            "no decisions here",
+            false,
+        )
+    }
     /// A bot reads its notes.
     async fn bot_notes_read(&self, caller: &Caller, args: BotNotesReadArgs) -> SurfaceResult {
         let _ = (caller, args);
@@ -523,6 +613,31 @@ pub trait McpHost: Send + Sync + 'static {
             ErrorCode::Unavailable,
             "not_supported",
             "no bot notes here",
+            false,
+        )
+    }
+    /// `handoff.create` / `request_secret` (`goat_handoff_create`): open or collect a value-free
+    /// secret request card in the caller's thread.
+    async fn handoff_create(
+        &self,
+        caller: &Caller,
+        args: goat2_contracts::RequestSecretInput,
+    ) -> SurfaceResult {
+        let _ = (caller, args);
+        SurfaceResult::err(
+            ErrorCode::Unavailable,
+            "not_supported",
+            "secret handoffs are not supported here",
+            false,
+        )
+    }
+    /// `handoff.withdraw` / `goat_handoff_withdraw`: withdraw an open request this thread asked for.
+    async fn handoff_withdraw(&self, caller: &Caller, args: HandoffWithdrawArgs) -> SurfaceResult {
+        let _ = (caller, args);
+        SurfaceResult::err(
+            ErrorCode::Unavailable,
+            "not_supported",
+            "handoff withdrawal is not supported here",
             false,
         )
     }
