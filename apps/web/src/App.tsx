@@ -31,6 +31,7 @@ import { PlannedSettingsPage } from "./settings/PlannedSettingsPage.tsx";
 import { AppearanceSettingsMain, SETTINGS_APPEARANCE_PATH } from "./settings/AppearanceSettingsPage.tsx";
 import { NotificationsSettingsMain, SETTINGS_NOTIFICATIONS_PATH } from "./settings/NotificationsPage.tsx";
 import { SETTINGS_KEYBINDINGS_PATH, ShortcutsSettingsMain } from "./settings/ShortcutsSettingsPage.tsx";
+import { AboutSettingsMain, SETTINGS_ABOUT_PATH } from "./settings/AboutSettingsPage.tsx";
 import { ThreadNotifications } from "./notifications/ThreadNotifications.tsx";
 import { closeThreadRightPanelTab, GeneralSettingsScreen, Goat2BrowserHost, installProviderPort, isConfirmDialogActive, isDefaultKeybindingCommand, openCommandPalette, RailAccountMenu, resolveHostThreadSearcher, resolveKeybindingCommand, setV1Location, setV1Navigator, SkillsMcpSettingsScreen, toggleThreadDiffPanel, toggleThreadRightPanel, usePublishHostProjects, useV1InboxSummary, V1AppRootOverlay, V1Boundary, V1BotFaceAt, V1BotMarkdown, V1CommandPalette, V1InboxScreen, V1ThreadTimeline } from "@v1/surfaces";
 import { ContextUsageRing } from "./threads/ContextUsageRing.tsx";
@@ -415,6 +416,8 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
           ? <P.Frame top={top} rail={rail} sidebar={ui.sidebarOpen ? settingsNav : null} main={<NotificationsSettingsMain />} />
         : ui.settingsPath === SETTINGS_KEYBINDINGS_PATH
           ? <P.Frame top={top} rail={rail} sidebar={ui.sidebarOpen ? settingsNav : null} main={<ShortcutsSettingsMain hash={settingsHash} />} />
+        : ui.settingsPath === SETTINGS_ABOUT_PATH
+          ? <P.Frame top={top} rail={rail} sidebar={ui.sidebarOpen ? settingsNav : null} main={<AboutSettingsMain />} />
         : ui.settingsPath === SETTINGS_MACHINES_PATH
           ? <P.Frame top={top} rail={rail} sidebar={ui.sidebarOpen ? settingsNav : null}
               main={<MachinesSettingsMain machineId={ui.settingsSearch?.machine ?? null} onSelect={(machine) => setUi({ settingsSearch: { machine } })} />} />
