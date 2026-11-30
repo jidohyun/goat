@@ -55,6 +55,8 @@ pub enum Reason {
     ProviderNotFound,
     /// The provider's driver is not built into this host.
     DriverUnavailable,
+    /// No remote machine bound to or refused for that id (forget_machine, R-D).
+    MachineNotFound,
     /// An external operation may have succeeded, so repeating it is unsafe.
     UnknownOutcome,
     Internal,
@@ -83,6 +85,7 @@ impl Reason {
             Self::RestartRequired => "restart_required",
             Self::ProviderNotFound => "provider_not_found",
             Self::DriverUnavailable => "driver_unavailable",
+            Self::MachineNotFound => "machine_not_found",
             Self::UnknownOutcome => "unknown_outcome",
             Self::Internal => "internal",
         }
@@ -97,7 +100,8 @@ impl Reason {
             | Self::RequestNotFound
             | Self::BotNotFound
             | Self::AttachmentNotFound
-            | Self::ProviderNotFound => AgentSurfaceErrorCode::NotFound,
+            | Self::ProviderNotFound
+            | Self::MachineNotFound => AgentSurfaceErrorCode::NotFound,
             Self::NotAllowed => AgentSurfaceErrorCode::PermissionDenied,
             Self::SteerRefused | Self::RunNotFound => AgentSurfaceErrorCode::FailedPrecondition,
             Self::ThreadRunning | Self::ResendHeld => AgentSurfaceErrorCode::FailedPrecondition,
