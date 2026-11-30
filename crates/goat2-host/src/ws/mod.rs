@@ -770,7 +770,7 @@ async fn cards(
                 }
                 // The same card with UI state changed (unread after mark_read): re-sent once the
                 // subscriber has this version, never ahead of it.
-                Ok(CardUpdate::Refreshed(card)) if seen.has(&card.id, card.card_seq) => {
+                Some(Ok(CardUpdate::Refreshed(card))) if seen.has(&card.id, card.card_seq) => {
                     send(
                         &tx,
                         HostFrame::CardChanged {
