@@ -156,7 +156,7 @@ impl WsCardSource {
     }
 }
 
-fn ws_config() -> tungstenite::protocol::WebSocketConfig {
+pub fn ws_config() -> tungstenite::protocol::WebSocketConfig {
     tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(goat2_contracts::limits::WS_MAX_CLIENT_MESSAGE_BYTES))
         .max_frame_size(Some(goat2_contracts::limits::WS_MAX_CLIENT_MESSAGE_BYTES))
