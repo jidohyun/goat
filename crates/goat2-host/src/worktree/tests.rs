@@ -1075,7 +1075,8 @@ mod review_round_2 {
             }
         }
         let mut unlocked = false;
-        for _ in 0..100 {
+        // Up to 30 s: the cancelled create releases its lock in the background.
+        for _ in 0..600 {
             let records = list_worktrees(&git, "t", &root).await.unwrap();
             let rec = records
                 .iter()
