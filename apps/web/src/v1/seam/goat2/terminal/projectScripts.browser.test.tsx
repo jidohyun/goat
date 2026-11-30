@@ -114,6 +114,8 @@ it("a thread without a folder runs the script in its project's root (v1 targetCw
 });
 
 it("a project without scripts offers Add action; saving stores it on the host's project and offers it to run", async () => {
+  // The thread's card names api-server (start_thread sends projectId, C5-22), so the save reaches the host's update_project
+  // as in v1; the editor closes and the new action shows as a Run button.
   const { fake, opens, button } = await mount(withProjectScripts(demoWorld()), "t-mem");
   await expect.poll(() => button("Add action")).not.toBeNull();
   await userEvent.click(button("Add action")!);
