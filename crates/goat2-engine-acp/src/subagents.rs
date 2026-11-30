@@ -957,18 +957,22 @@ impl SubagentTracker {
         if completed {
             // v1 `subagentsIdleOnTurnCompletion` (`AntigravityAdapterV2.ts:257`,
             // `adapter.ts:6394-6407`): flavors whose subagents do not emit explicit completion
-            // frames transition remaining running subagents to `Idle` when their turn finishes.
-            if flavor.subagents_idle_on_turn_completion() {
+            // frames settle remaining running subagents to `Completed` when their turn finishes
+            // so host, thread-store, and web UI all observe a terminal status and prune state.
+            if flavor.subagents_complete_on_turn_completion() {
                 for index in 0..self.subagents.len() {
                     if self.subagents[index].owner_turn_id == turn_id
                         && !is_terminal(self.subagents[index].status.clone())
                     {
-                        self.subagents[index].status = TurnItemStatus::Idle;
+                        self.subagents[index].status = TurnItemStatus::Completed;
                         self.publish(index, &None, out);
                     }
                 }
             }
             self.prune();
+            if self.subagents.is_empty() || flavor.subagents_complete_on_turn_completion() {
+                self.pending_child.clear();
+            }
             return;
         }
         if kept_running {
@@ -988,10 +992,16 @@ impl SubagentTracker {
                 self.subagents[index].quiet = true;
             }
             self.prune();
+            if self.subagents.is_empty() {
+                self.pending_child.clear();
+            }
             return;
         }
         self.interrupt_where(|s| s.owner_turn_id == turn_id, out);
         self.prune();
+        if self.subagents.is_empty() {
+            self.pending_child.clear();
+        }
     }
 
     /// The agent process ended: every subagent still running is interrupted.
@@ -1515,9 +1525,9 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_subagents_emit_live_item_started_deduped_and_idle_on_turn_completion() {
+    fn antigravity_subagents_emit_live_item_started_deduped_and_complete_on_turn_completion() {
         let flavor = crate::agents::antigravity::Antigravity::default();
-        assert!(flavor.subagents_idle_on_turn_completion());
+        assert!(flavor.subagents_complete_on_turn_completion());
         let mut tracker = SubagentTracker::default();
         tracker.configure(ThreadId::new("thread-1"), "antigravity", "antigravity");
         tracker.set_session("root");
@@ -1604,21 +1614,21 @@ mod tests {
             assert_eq!(started_subagent_items(&out).len(), 2);
         }
 
-        // Turn completion transitions remaining Antigravity running subagents to Idle and writes ItemCompleted.
+        // Turn completion transitions remaining Antigravity running subagents to Completed and writes ItemCompleted.
         out.clear();
         tracker.turn_settled(&flavor, "turn-1", true, false, &mut out);
         assert!(matches!(
             &out[0],
             EngineEvent::SubagentUpdate {
                 subagent_id,
-                status: TurnItemStatus::Idle,
+                status: TurnItemStatus::Completed,
                 ..
             } if subagent_id == "call_sub_1"
         ));
         let written = subagent_items(&out);
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].0, "turn-1");
-        assert_eq!(written[0].1.status, TurnItemStatus::Idle);
+        assert_eq!(written[0].1.status, TurnItemStatus::Completed);
         assert!(written[0].1.completed_at.is_some());
         assert_eq!(
             progress_of(&written[0].1).as_deref(),
@@ -1626,8 +1636,43 @@ mod tests {
         );
         assert!(
             tracker.subagents.is_empty(),
-            "settled Idle subagents must be pruned"
+            "settled Completed subagents must be pruned"
         );
+
+        // Non-Done turn settlement still marks remaining Antigravity running subagents Interrupted.
+        let mut projector_2 = TurnProjector::new(
+            ThreadId::new("thread-1"),
+            "antigravity",
+            "root",
+            "turn-2",
+            2,
+        );
+        out.clear();
+        {
+            let mut turn = Some(TurnRef {
+                turn_id: "turn-2",
+                projector: &mut projector_2,
+            });
+            let launch = json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_sub_2",
+                "title": "Run invoke_subagent",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": {"Role": "reviewer", "Prompt": "Check diff"}
+            });
+            assert_eq!(
+                tracker.root_tool(&flavor, false, &launch, &mut turn, &mut out),
+                ToolRoute::Handled
+            );
+        }
+        out.clear();
+        tracker.turn_settled(&flavor, "turn-2", false, false, &mut out);
+        let written = subagent_items(&out);
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].0, "turn-2");
+        assert_eq!(written[0].1.status, TurnItemStatus::Interrupted);
+        assert!(tracker.subagents.is_empty());
     }
 
     #[test]
@@ -1644,7 +1689,8 @@ mod tests {
             0,
         );
         let mut out = Vec::new();
-        let child_uuid = "bccf2ef6-9caf-4a72-97e3-0b8a33c7f023";
+        let child_uuid_upper = "BCCF2EF6-9CAF-4A72-97E3-0B8A33C7F023";
+        let child_uuid_lower = "bccf2ef6-9caf-4a72-97e3-0b8a33c7f023";
         {
             let mut turn = Some(TurnRef {
                 turn_id: "turn-1",
@@ -1662,15 +1708,25 @@ mod tests {
                 tracker.root_tool(&flavor, false, &launch, &mut turn, &mut out),
                 ToolRoute::Handled
             );
-            // Child tool arrives before invoke_subagent completes with conversationId.
+            // Child tool arrives before invoke_subagent completes, with uppercase UUID normalized
+            // via `subagent_tool_session`.
             let early_tool = json!({
                 "sessionUpdate": "tool_call",
-                "toolCallId": format!("{child_uuid}:call_99"),
+                "toolCallId": format!("{child_uuid_upper}:call_99"),
                 "title": "ls -la .../scripts",
                 "kind": "execute",
                 "status": "in_progress"
             });
-            tracker.child_update(&flavor, false, child_uuid, &early_tool, &mut turn, &mut out);
+            let child_session = flavor.subagent_tool_session(&early_tool).unwrap();
+            assert_eq!(child_session, child_uuid_lower);
+            tracker.child_update(
+                &flavor,
+                false,
+                &child_session,
+                &early_tool,
+                &mut turn,
+                &mut out,
+            );
             assert_eq!(started_subagent_items(&out).len(), 1);
 
             // Unknown child tool never produces any event.
@@ -1692,7 +1748,8 @@ mod tests {
             );
             assert_eq!(started_subagent_items(&out).len(), 1);
 
-            // Now invoke_subagent completes with conversationId -> buffered child tool replays!
+            // Now invoke_subagent completes with mixed-case conversationId -> matches lowercase
+            // pending_child entry and replays buffered child tool!
             let dispatched = json!({
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": "call_early_1",
@@ -1701,7 +1758,7 @@ mod tests {
                     "type": "content",
                     "content": {
                         "type": "text",
-                        "text": format!("Created the following subagent:\n{{\"conversationId\": \"{child_uuid}\"}}")
+                        "text": format!("Created the following subagent:\n{{\"conversationId\": \"{child_uuid_upper}\"}}")
                     }
                 }]
             });
@@ -1720,10 +1777,102 @@ mod tests {
         tracker.turn_settled(&flavor, "turn-1", true, false, &mut out);
         let written = subagent_items(&out);
         assert_eq!(written.len(), 1);
-        assert_eq!(written[0].1.status, TurnItemStatus::Idle);
+        assert_eq!(written[0].1.status, TurnItemStatus::Completed);
         assert_eq!(
             progress_of(&written[0].1).as_deref(),
             Some("ls -la .../scripts")
         );
+        assert!(
+            tracker.pending_child.is_empty(),
+            "unclaimed pending_child entries must be cleared on turn_settled"
+        );
+    }
+
+    #[test]
+    fn unclaimed_pending_child_cleared_on_turn_settled_does_not_starve_future_turns() {
+        let flavor = crate::agents::antigravity::Antigravity::default();
+        let mut tracker = SubagentTracker::default();
+        tracker.configure(ThreadId::new("thread-1"), "antigravity", "antigravity");
+        tracker.set_session("root");
+        let mut out = Vec::new();
+
+        // Fill pending_child up to MAX_PENDING_CHILDREN with unclaimed UUIDs in turn-1.
+        let mut projector_1 = TurnProjector::new(
+            ThreadId::new("thread-1"),
+            "antigravity",
+            "root",
+            "turn-1",
+            0,
+        );
+        {
+            let mut turn = Some(TurnRef {
+                turn_id: "turn-1",
+                projector: &mut projector_1,
+            });
+            for i in 0..MAX_PENDING_CHILDREN {
+                let uuid = format!("{i:08x}-2222-3333-4444-555555555555");
+                let update = json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("{uuid}:call_{i}"),
+                    "title": format!("orphan {i}"),
+                    "kind": "execute",
+                    "status": "in_progress"
+                });
+                tracker.child_update(&flavor, false, &uuid, &update, &mut turn, &mut out);
+            }
+            assert_eq!(tracker.pending_child.len(), MAX_PENDING_CHILDREN);
+        }
+        tracker.turn_settled(&flavor, "turn-1", true, false, &mut out);
+        assert!(
+            tracker.pending_child.is_empty(),
+            "turn_settled must clear unclaimed pending_child entries"
+        );
+
+        // Turn-2 can still buffer an early child tool and replay it upon binding.
+        let mut projector_2 = TurnProjector::new(
+            ThreadId::new("thread-1"),
+            "antigravity",
+            "root",
+            "turn-2",
+            1,
+        );
+        out.clear();
+        let turn2_uuid = "99999999-2222-3333-4444-555555555555";
+        {
+            let mut turn = Some(TurnRef {
+                turn_id: "turn-2",
+                projector: &mut projector_2,
+            });
+            let launch = json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_turn2_sub",
+                "title": "Run invoke_subagent",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": {"Role": "worker", "Prompt": "Run turn-2 task"}
+            });
+            tracker.root_tool(&flavor, false, &launch, &mut turn, &mut out);
+            let early = json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("{turn2_uuid}:call_1"),
+                "title": "turn-2 child tool",
+                "kind": "execute",
+                "status": "in_progress"
+            });
+            tracker.child_update(&flavor, false, turn2_uuid, &early, &mut turn, &mut out);
+            let dispatched = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_turn2_sub",
+                "status": "completed",
+                "rawOutput": {"conversationId": turn2_uuid}
+            });
+            tracker.root_tool(&flavor, false, &dispatched, &mut turn, &mut out);
+            let started = started_subagent_items(&out);
+            assert_eq!(started.len(), 2);
+            assert_eq!(
+                progress_of(&started[1].1).as_deref(),
+                Some("turn-2 child tool")
+            );
+        }
     }
 }

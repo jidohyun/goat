@@ -630,7 +630,7 @@ impl AcpFlavor for Antigravity {
         let is_child_tool = params
             .get("update")
             .and_then(antigravity_subagent::subagent_tool_session)
-            .is_some_and(|child| child != session);
+            .is_some_and(|child| !child.eq_ignore_ascii_case(&session));
         let repaired = self.with_session(&session, |s| {
             let params = s.reads.repair(params);
             if is_child_tool {
@@ -652,11 +652,12 @@ impl AcpFlavor for Antigravity {
     fn extract_subagent(&self, tool: &ToolState) -> Option<SubagentUpdate> {
         antigravity_subagent::subagent_update(tool)
     }
-    /// v1 `subagentsIdleOnTurnCompletion: true` (AntigravityAdapterV2.ts:257).
-    fn subagents_idle_on_turn_completion(&self) -> bool {
+    /// v1 `subagentsIdleOnTurnCompletion: true` (AntigravityAdapterV2.ts:257), mapped to
+    /// `TurnItemStatus::Completed` in GOAT 2 so host/store/UI treat settled subagents as terminal.
+    fn subagents_complete_on_turn_completion(&self) -> bool {
         true
     }
-    fn subagent_tool_session<'a>(&self, update: &'a Value) -> Option<&'a str> {
+    fn subagent_tool_session(&self, update: &Value) -> Option<String> {
         antigravity_subagent::subagent_tool_session(update)
     }
     fn stderr_line(&self, line: &str) -> StderrLine {

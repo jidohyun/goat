@@ -729,9 +729,9 @@ pub trait AcpFlavor: Send + Sync + 'static {
     }
     /// v1 `subagentsIdleOnTurnCompletion` (`AntigravityAdapterV2.ts:257`, `adapter.ts:6394-6407`):
     /// when a turn completes, any remaining non-terminal subagent belonging to that turn
-    /// transitions to `TurnItemStatus::Idle` and writes its completed item instead of carrying
-    /// over forever.
-    fn subagents_idle_on_turn_completion(&self) -> bool {
+    /// transitions to `TurnItemStatus::Completed` and writes its completed item instead of
+    /// carrying over forever.
+    fn subagents_complete_on_turn_completion(&self) -> bool {
         false
     }
     /// Child session id encoded inside a root-session `tool_call` / `tool_call_update` (e.g.
@@ -739,7 +739,7 @@ pub trait AcpFlavor: Send + Sync + 'static {
     /// `toolCallId = "<childUuid>:<callId>"`). When `Some(child)` differs from the root
     /// `sessionId`, the driver routes the update to `SubagentTracker::child_update` instead of
     /// projecting it on the parent timeline.
-    fn subagent_tool_session<'a>(&self, _update: &'a Value) -> Option<&'a str> {
+    fn subagent_tool_session(&self, _update: &Value) -> Option<String> {
         None
     }
     /// v1 `extractElicitationForm`: the agent's own question form; None uses the generic mapping.

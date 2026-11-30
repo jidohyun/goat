@@ -311,12 +311,20 @@ fn conversation_id_from_value(value: &Value) -> Option<String> {
 
 /// Extract child session id from both snake_case `conversation_id` (`swarm`) and camelCase
 /// `conversationId` (`agy_acp_server 1.5.20` `invoke_subagent` `rawOutput` object/string or
-/// `content` text blocks).
+/// `content` text blocks). Hyphenated UUIDs are normalized to ASCII lowercase so `by_child` /
+/// `pending_child` lookups match regardless of hex casing.
 fn child_session_id(tool: &ToolState) -> Option<String> {
     tool.raw_output
         .as_ref()
         .and_then(conversation_id_from_value)
         .or_else(|| tool.content.as_ref().and_then(conversation_id_from_value))
+        .map(|id| {
+            if is_hyphenated_uuid(&id) {
+                id.to_ascii_lowercase()
+            } else {
+                id
+            }
+        })
 }
 
 fn is_hyphenated_uuid(value: &str) -> bool {
@@ -338,8 +346,9 @@ fn is_hyphenated_uuid(value: &str) -> bool {
 }
 
 /// `agy_acp_server 1.5.20` emits child subagent `tool_call` / `tool_call_update` notifications on
-/// the root `sessionId` with `toolCallId` formatted as `<childUuid>:<callId>`.
-pub fn subagent_tool_session(update: &Value) -> Option<&str> {
+/// the root `sessionId` with `toolCallId` formatted as `<childUuid>:<callId>`. Returns the
+/// normalized lowercase UUID when matched.
+pub fn subagent_tool_session(update: &Value) -> Option<String> {
     if !matches!(
         update.get("sessionUpdate").and_then(Value::as_str),
         Some("tool_call" | "tool_call_update")
@@ -348,7 +357,7 @@ pub fn subagent_tool_session(update: &Value) -> Option<&str> {
     }
     let tool_call_id = update.get("toolCallId").and_then(Value::as_str)?;
     let (prefix, rest) = tool_call_id.split_once(':')?;
-    (!rest.is_empty() && is_hyphenated_uuid(prefix)).then_some(prefix)
+    (!rest.is_empty() && is_hyphenated_uuid(prefix)).then(|| prefix.to_ascii_lowercase())
 }
 
 /// v1 `antigravitySwarmAddModel` (AntigravitySwarmProtocol.ts:245-255).
@@ -571,15 +580,17 @@ mod tests {
             subagent_tool_session(&json!({
                 "sessionUpdate": "tool_call",
                 "toolCallId": format!("{uuid}:call_4300933386409000854")
-            })),
+            }))
+            .as_deref(),
             Some(uuid)
         );
         assert_eq!(
             subagent_tool_session(&json!({
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": "BCCF2EF6-9CAF-4A72-97E3-0B8A33C7F023:call_1"
-            })),
-            Some("BCCF2EF6-9CAF-4A72-97E3-0B8A33C7F023")
+            }))
+            .as_deref(),
+            Some(uuid)
         );
         assert_eq!(
             subagent_tool_session(&json!({
@@ -608,6 +619,30 @@ mod tests {
                 "toolCallId": format!("{uuid}:call_1")
             })),
             None
+        );
+    }
+
+    #[test]
+    fn mixed_case_uuids_normalize_to_lowercase() {
+        let upper = "F35081EB-9CAF-4A72-97E3-0B8A33C7F023";
+        let lower = "f35081eb-9caf-4a72-97e3-0b8a33c7f023";
+        let mut dispatched = tool("Run invoke_subagent", json!({"Role": "r", "Prompt": "p"}));
+        dispatched.status = Some("completed".into());
+        dispatched.raw_output = Some(json!({"conversationId": upper}));
+        assert_eq!(
+            subagent_update(&dispatched)
+                .unwrap()
+                .child_session_id
+                .as_deref(),
+            Some(lower)
+        );
+        assert_eq!(
+            subagent_tool_session(&json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": format!("{upper}:call_1")
+            }))
+            .as_deref(),
+            Some(lower)
         );
     }
 }

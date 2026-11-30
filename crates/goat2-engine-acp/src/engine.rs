@@ -711,8 +711,7 @@ impl Shared {
                 }
                 self.flavor
                     .subagent_tool_session(update)
-                    .filter(|child_session| *child_session != own)
-                    .map(str::to_owned)
+                    .filter(|child_session| !child_session.eq_ignore_ascii_case(own))
             });
         // v1 adapter.ts:3880-3899: a frame of the agent's own wake turn after the prompt answered.
         // With background work still running it waits for a continuation run (which GOAT 2 does not

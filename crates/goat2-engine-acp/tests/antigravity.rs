@@ -1274,10 +1274,10 @@ async fn ask_question_form_shows_each_question() {
 ///   `CommandExecution` / `DynamicTool` / `TodoList` items.
 /// - `<unknownChildUuid>:call_...` on the root `sessionId` never bleeds into the parent timeline.
 /// - Unprefixed parent `call_...` tool calls still project normally on the parent timeline.
-/// - On turn completion, remaining running subagents transition to `TurnItemStatus::Idle` and emit
-///   `ItemCompleted` (`completed_at: Some(...)`).
+/// - On turn completion, remaining running subagents transition to `TurnItemStatus::Completed` and
+///   emit `ItemCompleted` (`completed_at: Some(...)`).
 #[tokio::test]
-async fn multi_subagent_flow_routes_child_tools_and_idles_on_turn_completion() {
+async fn multi_subagent_flow_routes_child_tools_and_completes_on_turn_completion() {
     let dir = tempfile::tempdir().unwrap();
     let script_path = dir.path().join("agy-subagents.jsonl");
     let child_a = "f35081eb-9caf-4a72-97e3-0b8a33c7f023";
@@ -1299,7 +1299,7 @@ async fn multi_subagent_flow_routes_child_tools_and_idles_on_turn_completion() {
         json!({"update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_inv_a", "status": "completed",
             "rawOutput": format!("Created the following subagent:\n{{\n  \"conversationId\": \"{child_a}\"\n}}")}}),
         json!({"update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_inv_b", "status": "completed",
-            "rawOutput": {"conversationId": child_b}}}),
+            "rawOutput": {"conversationId": child_b.to_ascii_uppercase()}}}),
         json!({"update": {"sessionUpdate": "tool_call_update", "toolCallId": "call_inv_c", "status": "completed",
             "content": [{"type": "content", "content": {"type": "text", "text": format!("Created the following subagent:\n{{\"conversationId\": \"{child_c}\"}}")}}]}}),
         // Child A runs a shell command on root sessionId with `<child_a>:call_...` toolCallId.
@@ -1428,7 +1428,7 @@ async fn multi_subagent_flow_routes_child_tools_and_idles_on_turn_completion() {
         "child update_steps must not clobber parent plan: {finished:?}"
     );
 
-    // 3. On turn completion, all 3 subagents transition to Idle and emit ItemCompleted.
+    // 3. On turn completion, all 3 subagents transition to Completed and emit ItemCompleted.
     let finished_subagents: Vec<(String, TurnItemStatus, Option<String>, bool)> = finished
         .iter()
         .filter_map(|item| match &item.body {
@@ -1450,19 +1450,19 @@ async fn multi_subagent_flow_routes_child_tools_and_idles_on_turn_completion() {
         vec![
             (
                 "call_inv_a".into(),
-                TurnItemStatus::Idle,
+                TurnItemStatus::Completed,
                 Some("ls -la .../scripts".into()),
                 true,
             ),
             (
                 "call_inv_b".into(),
-                TurnItemStatus::Idle,
+                TurnItemStatus::Completed,
                 Some("Run update_steps".into()),
                 true,
             ),
             (
                 "call_inv_c".into(),
-                TurnItemStatus::Idle,
+                TurnItemStatus::Completed,
                 Some("rg TODO docs/".into()),
                 true,
             ),
