@@ -222,6 +222,49 @@ export declare const installProviderPort: (port: ProviderPortShape | null) => vo
 /** Settings > Appearance (Wave 6-W3, Part 6): reactive theme mode, contrast, diff colors, typography, and motion. */
 export declare const AppearanceSettingsScreen: ComponentType;
 
+/** Settings > Developer (#6D): live client & host diagnostics backed by GOAT 2 host selectors, build info, and provider probes. */
+export interface DeveloperDiagnosticsData {
+  readonly transportState: "open" | "connecting" | "closed";
+  readonly demoMode: boolean;
+  readonly desktop: boolean;
+  readonly everConnected: boolean;
+  readonly disconnectCount: number;
+  readonly outboxLength: number;
+  readonly fromCache: boolean;
+  readonly cardsCaughtUp: boolean;
+  readonly build: {
+    readonly commit: string;
+    readonly branch: string;
+    readonly builtAt: string;
+    readonly dirty?: boolean | undefined;
+  } | null;
+  readonly store: {
+    readonly threads: number;
+    readonly activeRunningThreads: number;
+    readonly needsYouThreads: number;
+    readonly queuedThreads: number;
+    readonly failedThreads: number;
+    readonly bots: number;
+    readonly projects: number;
+    readonly projectsAvailable: boolean;
+  };
+  readonly providers: ReadonlyArray<{
+    readonly driver: string;
+    readonly enabled: boolean;
+    readonly installed: boolean;
+    readonly probeStatus: "ready" | "warning" | "error" | "disabled";
+    readonly authStatus: "authenticated" | "unauthenticated" | "unknown" | (string & {});
+  }> | null;
+  readonly providersUnavailable: boolean;
+  readonly sessionUptimeMs?: number | undefined;
+  readonly capturedAt?: string | undefined;
+}
+export interface DeveloperSettingsScreenProps {
+  readonly data: DeveloperDiagnosticsData;
+  readonly onSnapshotCopied?: (json: string) => void;
+}
+export declare const DeveloperSettingsScreen: ComponentType<DeveloperSettingsScreenProps>;
+
 /** Reactive theme mode & appearance store (Wave 6-W3 / Wave 6-W2 Command Palette theme switching). */
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedAppearance = "light" | "dark";

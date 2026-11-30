@@ -10,6 +10,7 @@ import { V1Fixture as Fixture } from "../fixture/V1Fixture.tsx";
 import { setGoat2Location, setGoat2Navigator } from "../npm/tanstack-react-router";
 import { installProviderPort as installPort, type ProviderPort } from "./providerPort";
 import { AppearanceSettingsScreen as AppearanceScreen } from "./AppearanceSettingsScreen";
+import { DeveloperSettingsScreen as DeveloperScreen } from "./DeveloperSettingsScreen";
 import { setTheme as setThemeFn, useTheme as useThemeFn } from "../hooks/useTheme";
 import { initializeAppearance as initializeAppearanceFn } from "../hooks/useAppearancePrefs";
 import {
@@ -130,6 +131,7 @@ export const V1QRCodeSvg: typeof Api.V1QRCodeSvg = QRCodeSvg;
 // so the boundary accepts the plain GOAT 2 shape.
 export const installProviderPort: typeof Api.installProviderPort = (port) => installPort(port as ProviderPort | null);
 export const AppearanceSettingsScreen: typeof Api.AppearanceSettingsScreen = AppearanceScreen;
+export const DeveloperSettingsScreen: typeof Api.DeveloperSettingsScreen = DeveloperScreen;
 export const useTheme: typeof Api.useTheme = useThemeFn;
 export const setTheme: typeof Api.setTheme = setThemeFn;
 export const openCommandPalette: typeof Api.openCommandPalette = (detail) => openCommandPaletteBus(detail);

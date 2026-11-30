@@ -2932,3 +2932,13 @@ Owner ruling (Aside): replace the custom Wave 6-W2 palette (`c50d19d6e62`) and d
 | GOAT 2 path | Origin | Adaptation |
 |---|---|---|
 | `apps/web/src/host/desktopWakeups.ts`, `transport.ts` | v1 `apps/web/src/connection/desktopWakeups.ts`, `packages/client-runtime/src/connection/{wakeups,supervisor,connectedLease}.ts` @ `502ef3875c5` | Callback wakeups; host ping frames replace client probes. |
+
+## #6D: `Settings › Developer` Live Client & Host Diagnostics (Neon Worker 36 `goat2_neon_w7_v1_developer_diag`, 2026-11-30)
+
+Verbatim lift of GOAT 1 `@916b5ccc1b2` diagnostic display/formatting primitives (`scripts/v1-lift.d/developer.txt`, `v1-lift --check` = 0 problems) composed with live GOAT 2 client, build, store, and provider probe telemetry. Pure TS/Web; zero Rust edits; zero new npm deps.
+
+| GOAT 2 path | v1 source (`@916b5ccc1b2`) | How |
+|---|---|---|
+| `scripts/v1-lift.d/developer.txt` → `apps/web/src/v1/components/settings/{DiagnosticsStatsGrid.tsx,DiagnosticsSettings.logic.ts,diagnosticsDuration.ts,cpuTime.ts}` | `apps/web/src/components/settings/{DiagnosticsStatsGrid.tsx,DiagnosticsSettings.logic.ts,diagnosticsDuration.ts,cpuTime.ts}` | verbatim lift (`v1-lift.py --check` = 0 problems); `StatsGrid` and `formatDuration` power live client diagnostics now, while `DiagnosticsSettings.logic.ts` and `cpuTime.ts` stage formatting helpers for upcoming `P6-H` host process telemetry |
+| `apps/web/src/v1/seam/goat2/{developerDiagnostics.ts,DeveloperSettingsScreen.tsx}`, `apps/web/src/settings/DeveloperSettingsPage.tsx` | `apps/web/src/components/settings/DiagnosticsSettings.tsx` (layout, `StatsGrid`, table styling) | adapted: renders live GOAT 2 host connection status (`connected`/`connecting`/`disconnected`/`demo`), disconnect count, outbox queue length, view uptime, build metadata (`commit`/`branch`/`builtAt`/`dirty`), live store counts (`threads`, active running, `bots`, `projects`), per-driver provider health summary from `useProviderEntries()`, one-click strictly-allowlisted redacted diagnostic JSON copy, and an honest notice disclosing that host process CPU/memory telemetry, live trace spans, and log tail streaming arrive with Rust `P6-H` |
+| `apps/web/src/settings/{SettingsMode.tsx,SettingsNav.tsx}`, `apps/web/src/v1/seam/components/settings/{settingsSearch.ts,SettingsPageLead.tsx}`, `apps/web/src/v1/seam/goat2/{surfaces.ts,surfaces.types.ts}`, `apps/web/src/App.tsx` | — | activates `/settings/developer` (`live: true`), exposes `Developer` / `Diagnostics` in `Cmd+K` CommandPalette search, adds page lead, and wires the single settings switch branch in `App.tsx` |

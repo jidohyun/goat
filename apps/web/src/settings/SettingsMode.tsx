@@ -11,4 +11,6 @@ export const SETTINGS_APPEARANCE_PATH = "/settings/appearance";
 /** Settings > Archived threads: v1's archived thread list with Unarchive (P5-T, settings/ArchivedThreadsPage.tsx). */
 export const SETTINGS_ARCHIVED_PATH = "/settings/archived";
 export const SETTINGS_PROJECTS_PATH = "/settings/projects";
+/** Settings > Developer: live client & host diagnostics with redacted JSON copy (#6D). */
+export const SETTINGS_DEVELOPER_PATH = "/settings/developer";
 

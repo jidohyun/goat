@@ -31,7 +31,7 @@ export const SETTINGS_GROUPS: ReadonlyArray<{ label: string; sections: ReadonlyA
     { path: "/settings/snap-shot", label: "Snapshots", icon: SnapShotIcon, live: false },
   ] },
   { label: "Advanced", sections: [
-    { path: "/settings/developer", label: "Developer", icon: CodeIcon, live: false },
+    { path: "/settings/developer", label: "Developer", icon: CodeIcon, live: true },
     { path: "/settings/about", label: "About", icon: InfoIcon, live: false },
   ] },
 ];
