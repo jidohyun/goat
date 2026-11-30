@@ -3,6 +3,8 @@
 // surfaces.ts, and tsconfig.v1.json checks that surfaces.ts implements exactly these declarations. Declarations only,
 // valid under both compiler setups.
 import type { ComponentType, HTMLAttributes, ReactNode, SVGProps } from "react";
+export declare function projectTitleNeedsUpdate(title: string, custom: boolean, next: string, edited: boolean): boolean;
+export declare function projectSettingsToast(type: "error" | "warning", title: string, description?: string): void;
 
 export interface V1ProviderSubagentRowProps {
   readonly provider: import("@goat2/contracts-rs").ServerProviderEntry | null;
@@ -87,6 +89,7 @@ export declare function useAddProjectRequests(deps: {
   readonly cards: () => Readonly<Record<string, import("@goat2/contracts-rs").ThreadCard>>;
   readonly openThread: (threadId: string) => void;
   readonly openNewThread: () => void;
+  readonly projectsUnavailable: () => string | null;
 }): void;
 /** The new thread's v1 BranchToolbar under the composer (workspace mode, ref; owner new-thread brief part 1 slice 2). */
 export declare const NewThreadToolbar: ComponentType;

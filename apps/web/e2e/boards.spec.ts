@@ -352,6 +352,24 @@ test("rows that need you carry the blue dot (approval and question); an unread r
   await expect.poll(() => row.locator("span[dir]").evaluate((el) => getComputedStyle(el).fontWeight)).toBe("600");
 });
 
+test("thread rows are three lines: title and status, a one-line preview, then project · branch · machine with the provider icon (owner 2026-11-30)", async ({ page }) => {
+  await open(page, "1NEM-1");
+  await addChildCard(page, { id: "t-three", title: "Three line row", parent: null, status: "idle", latestAnswerExcerpt: "Merged the fix." + String.fromCharCode(10) + "Second line stays out.", unread: true,
+    workspace: { mode: "worktree", root: "/Users/you/api-server", worktreePath: "/Users/you/wt/x", branch: "feature/rows", baseRef: "main", managed: true, preparation: "ready" } });
+  await addChildCard(page, { id: "t-asks", title: "Asks a question", parent: null, status: "needs_you", needsYou: { kind: "question", summary: "Which branch should I use?" }, latestAnswerExcerpt: "Earlier answer.", unread: true, cardSeq: 9101 });
+  const row = page.locator('[data-sidebar-row="goat2-local:t-three"]').and(page.getByTestId("sidebar-row-card"));
+  await expect(row.locator("[data-sidebar-row-preview]")).toHaveText("Merged the fix.");
+  await expect(row).toContainText("feature/rows");
+  await expect(page.locator('[data-sidebar-row="goat2-local:t-asks"]').and(page.getByTestId("sidebar-row-card")).locator("[data-sidebar-row-preview]")).toHaveText("Which branch should I use?");
+  // Only Input and Approval are blue: the two needs-you labels share one colour.
+  await addChildCard(page, { id: "t-approve", title: "Wants approval", parent: null, status: "needs_you", needsYou: { kind: "approval", summary: "Run pnpm install?" }, latestAnswerExcerpt: "", unread: true, cardSeq: 9102 });
+  const colorOf = (id: string, label: string) => page.locator('[data-sidebar-row="goat2-local:' + id + '"]').and(page.getByTestId("sidebar-row-card")).getByText(label, { exact: true }).evaluate((el) => getComputedStyle(el).color);
+  expect(await colorOf("t-approve", "Approval")).toBe(await colorOf("t-asks", "Input"));
+  // Three lines: 20 + 16 + 16 px plus gaps and padding (v1's two-line card is 54 px).
+  const box = await row.boundingBox();
+  expect(box!.height).toBeGreaterThan(70);
+});
+
 test("an unread failed thread ranks in Priority (the Threads fold stays closed)", async ({ page }) => {
   await open(page, "1NEM-1");
   await addChildCard(page, { id: "t-broke", title: "Broke overnight", parent: null, status: "failed", latestAnswerExcerpt: "", unread: true });
@@ -1192,11 +1210,11 @@ test("while the host refuses projects, the project filter shows v1's disabled st
   await expect(filter).toBeVisible();
   // The folder button itself is v1's disabled state; the reason shows on hover.
   await expect(filter.locator("button")).toBeDisabled();
-  // The new thread's Add project: in a browser without GOAT 2's desktop folder picker it says so in v1's toast (P5-U G4).
+  // The new thread's Add project gives the host's reason in v1's toast, before any folder dialog (P5-U G4).
   await page.locator("[data-thread-sidebar-header]").getByRole("button", { name: "New thread" }).click();
   await page.locator("[data-draft-project-trigger]").click();
   await page.getByRole("option", { name: "Add project" }).click();
-  await expect(page.getByText("Choosing a folder needs the GOAT 2 app.", { exact: false })).toBeVisible();
+  await expect(page.getByText("Projects are not available yet: the projects module is not on this host yet").first()).toBeVisible();
   await filter.hover();
   await expect(page.getByText("Projects are not available yet: the projects module is not on this host yet")).toBeVisible();
 });
@@ -1266,9 +1284,10 @@ test("new thread is v1's draft hero: no project, a chosen project as start_threa
 test("new thread has v1's BranchToolbar and details card: New worktree goes out as a worktree strategy and the host makes the worktree (P5-W), refs and scripts answer from the host (owner brief 2026-11-29)", async ({ page }) => {
   await open(page, "1NEM-1");
   await page.evaluate(() => {
-    const fake = (window as unknown as { __goat2Fake: { projectSubs: Set<string>; emit: (f: unknown) => void } }).__goat2Fake;
+    const fake = (window as unknown as { __goat2Fake: { world: { projects: unknown[] }; projectSubs: Set<string>; emit: (f: unknown) => void } }).__goat2Fake;
     const at = "2026-11-29T00:00:00Z";
-    for (const subId of fake.projectSubs) fake.emit({ type: "projects", subId, projects: [{ id: "api-server", title: "api-server", workspaceRoot: "/Users/you/api-server", defaultModelSelection: null, scripts: [], createdAt: at, updatedAt: at, deletedAt: null }] });
+    fake.world.projects = [{ id: "api-server", title: "api-server", workspaceRoot: "/Users/you/api-server", defaultModelSelection: null, scripts: [], createdAt: at, updatedAt: at, deletedAt: null }];
+    for (const subId of fake.projectSubs) fake.emit({ type: "projects", subId, projects: fake.world.projects });
   });
   await page.locator("[data-thread-sidebar-header]").getByRole("button", { name: "New thread" }).click();
   const toolbar = page.locator("[data-new-thread-toolbar]");
@@ -1311,19 +1330,19 @@ test("new thread has v1's BranchToolbar and details card: New worktree goes out 
   // The started thread is open now; the next steps use a new draft.
   await page.locator("[data-thread-sidebar-header]").getByRole("button", { name: "New thread" }).click();
   await expect(card).toBeVisible();
-  // Add project script: v1's editor; saving answers with the projects module's reason.
+  // Add project script through the host's project update.
   await card.getByRole("button", { name: "Add project script" }).click();
   const dialog = page.getByRole("dialog", { name: "Add Action" });
   await dialog.getByPlaceholder("Test", { exact: true }).fill("Test");
   await dialog.getByPlaceholder("bun test", { exact: true }).fill("pnpm test");
   await dialog.getByRole("button", { name: "Save action" }).click();
-  await expect(page.getByText("Project scripts are not available yet: the projects module is not on this host yet").first()).toBeVisible();
-  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(() => received(page, "update_project")).toHaveLength(1);
   // A narrow window: the canvas cannot fit the card beside the chat, so the header control opens it as a popover.
   await page.setViewportSize({ width: 1100, height: 800 });
   await expect(page.locator("[data-thread-details-panel='inline']")).toHaveCount(0);
   await page.getByRole("button", { name: "Toggle thread details panel" }).click();
-  await expect(page.getByRole("dialog").filter({ hasText: "Add project script" })).toBeVisible();
+  await expect(page.getByRole("dialog").filter({ hasText: "Test" })).toBeVisible();
   await page.keyboard.press("Escape");
   // No project: v1 offers no workspace modes, refs or scripts for the scratch folder.
   await page.locator("[data-new-thread-hero]").getByRole("button", { name: "or start without a project" }).click();
@@ -1460,6 +1479,44 @@ test("a bot run that fails or is stopped shows its end and reason in the bot cha
   await fakeAppend(page, "t-reviewer", { type: "run.started", runId: "run-stop", inputIds: [], generation: 10, engineRef: null });
   await fakeAppend(page, "t-reviewer", { type: "run.finished", runId: "run-stop", outcome: "interrupted", reason: "Stopped by you." });
   await expect(chat).toContainText("Stopped by you.");
+});
+
+test("the bot home's Now strip lists what needs you first, at most three, and a card's Answer opens its thread (owner 2026-11-30)", async ({ page }) => {
+  await open(page, "2R-1");
+  const strip = page.locator("[data-now-strip]");
+  const items = strip.locator("[data-now-item]");
+  await expect(items).toHaveCount(3);
+  await expect(items.first()).toHaveAttribute("data-now-item", "needs-you");
+  await expect(strip.locator("[data-needs-you-dot]")).toHaveCount(3);
+  // A thread's card opens that thread in thread mode.
+  const thread = strip.locator('[data-now-item="needs-you"]', { hasText: "Which columns?" });
+  const id = await thread.getAttribute("data-now-thread");
+  // One control per needs-you card: its Answer button, named by the question (the card itself is not a button).
+  expect(await thread.getAttribute("role")).toBeNull();
+  await expect(page.getByRole("button", { name: /^Answer: Which columns/ })).toBeVisible();
+  await thread.locator("[data-now-answer]").click();
+  await expect(page.locator("[data-timeline]").first()).toHaveAttribute("data-timeline", id!);
+});
+
+test("the Now strip shows a running thread with Working when nothing needs you, and hides when nothing runs either (owner 2026-11-30)", async ({ page }) => {
+  await open(page, "2R-1");
+  const strip = page.locator("[data-now-strip]");
+  await expect(strip.locator("[data-now-item]")).toHaveCount(3);
+  // Everything that asked is answered, and one thread runs.
+  const setStatus = (onlyRunning: string | null) => page.evaluate((runningId) => {
+    const fake = (window as unknown as { __goat2Fake: { cardSubs: Set<string>; world: { threads: Record<string, { card: Record<string, unknown> }> }; emit: (f: unknown) => void } }).__goat2Fake;
+    for (const t of Object.values(fake.world.threads)) {
+      const card = { ...t.card, status: t.card.id === runningId ? "running" : "idle", needsYou: null, cardSeq: (t.card.cardSeq as number) + 100 };
+      for (const subId of fake.cardSubs) fake.emit({ type: "card_changed", subId, card });
+    }
+  }, onlyRunning);
+  await setStatus("t-billing");
+  await expect(strip.locator("[data-now-item]")).toHaveCount(1);
+  const running = strip.locator('[data-now-item="running"]');
+  await expect(running).toContainText("Working");
+  await expect(running).toHaveAttribute("data-now-thread", "t-billing");
+  await setStatus(null);
+  await expect(strip).toHaveCount(0);
 });
 
 test("a fenced bot thread takes nothing from bot home: the draft stays with the notice (lane C C5-3)", async ({ page }) => {
@@ -1630,13 +1687,13 @@ test("the rail's account avatar replaces the settings gear: its menu opens each 
   await avatar.click();
   await expect(page.getByRole("menuitem", { name: "General", exact: true })).toBeVisible();
   const items = await page.getByRole("menuitem").allTextContents();
-  expect(items).toEqual(["General", "Notifications", "Providers", "Bots", "Machines", "Archived threads", "Demo"]);
+  expect(items).toEqual(["General", "Notifications", "Providers", "Bots", "Machines", "Projects", "Archived threads", "Demo"]);
   await expect(page.getByRole("menuitem", { name: "Demo" })).toHaveAttribute("aria-disabled", "true");
   await page.getByRole("menuitem", { name: "Notifications", exact: true }).click();
   await expect(page.locator('[data-settings-page="notifications"]')).toBeVisible();
   await expect(avatar).toHaveAttribute("aria-current", "page");
   // Every section opens its own page: the Settings nav marks it current.
-  for (const label of ["General", "Notifications", "Providers", "Bots", "Machines", "Archived threads"]) {
+  for (const label of ["General", "Notifications", "Providers", "Bots", "Machines", "Projects", "Archived threads"]) {
     await avatar.click();
     await page.getByRole("menuitem", { name: label, exact: true }).click();
     await expect(page.locator("[data-settings-nav]").getByRole("button", { name: label, exact: true })).toHaveAttribute("aria-current", "page");

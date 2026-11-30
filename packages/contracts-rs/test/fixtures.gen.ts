@@ -517,6 +517,14 @@ export const client_frame__fork_thread = {
   "type": "fork_thread"
 } satisfies ClientFrame;
 
+export const client_frame__fork_with_parent = {
+  "clientRequestId": "c",
+  "parent": "parent-thread",
+  "reqId": "r",
+  "threadId": "source",
+  "type": "fork_thread"
+} satisfies ClientFrame;
+
 export const client_frame__get_turn_item = {
   "clientRequestId": "c",
   "itemId": "i",
@@ -1270,6 +1278,13 @@ export const client_frame__workspace_asset_url = {
   "relativePath": "docs/logo.png",
   "reqId": "r",
   "type": "workspace_asset_url"
+} satisfies ClientFrame;
+
+export const client_frame__workspace_git_status = {
+  "clientRequestId": "c",
+  "cwd": "/work/repo",
+  "reqId": "r",
+  "type": "workspace_git_status"
 } satisfies ClientFrame;
 
 export const client_frame__workspace_list_entries = {
@@ -2418,6 +2433,39 @@ export const host_frame__command_result_workspace_file_written = {
     "workspaceFileWritten": {
       "relativePath": "src/main.rs",
       "version": "v1:def"
+    }
+  }
+} satisfies HostFrame;
+
+export const host_frame__command_result_workspace_git_status = {
+  "ok": true,
+  "reqId": "example",
+  "type": "command_result",
+  "value": {
+    "workspaceGitStatus": {
+      "entries": [
+        {
+          "path": "src/lib.rs",
+          "status": "modified"
+        },
+        {
+          "path": "src/new.rs",
+          "status": "added"
+        },
+        {
+          "path": "src/gone.rs",
+          "status": "deleted"
+        },
+        {
+          "path": "src/renamed.rs",
+          "status": "renamed"
+        },
+        {
+          "path": "notes/",
+          "status": "untracked"
+        }
+      ],
+      "truncated": false
     }
   }
 } satisfies HostFrame;
@@ -9548,6 +9596,22 @@ export const invalid__client_frame__fork_clientRequestId_257 = {
   "worktree": {}
 } as const;
 
+export const invalid__client_frame__fork_empty_parent = {
+  "clientRequestId": "c",
+  "parent": "",
+  "reqId": "r",
+  "threadId": "source",
+  "type": "fork_thread"
+} as const;
+
+export const invalid__client_frame__fork_null_parent = {
+  "clientRequestId": "c",
+  "parent": null,
+  "reqId": "r",
+  "threadId": "source",
+  "type": "fork_thread"
+} as const;
+
 export const invalid__client_frame__fork_null_runId = {
   "clientRequestId": "c",
   "reqId": "r",
@@ -9572,6 +9636,14 @@ export const invalid__client_frame__fork_null_worktree = {
   "threadId": "source",
   "type": "fork_thread",
   "worktree": null
+} as const;
+
+export const invalid__client_frame__fork_parent_257 = {
+  "clientRequestId": "c",
+  "parent": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "reqId": "r",
+  "threadId": "source",
+  "type": "fork_thread"
 } as const;
 
 export const invalid__client_frame__fork_reqId_257 = {

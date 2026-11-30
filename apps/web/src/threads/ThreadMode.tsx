@@ -32,7 +32,6 @@ import { AgentTimelineSection } from "../agents/AgentTimelineSection.tsx";
 import { AgentRunningChip } from "../agents/AgentRunningChip.tsx";
 import { createAgentRowsFilter } from "../agents/rowsFilter.ts";
 import { AgentsSurface } from "../agents/AgentsSurface.tsx";
-import { UsageRing } from "../agents/UsageRing.tsx";
 import { useProviderUsage } from "../agents/useProviderUsage.ts";
 import { ContextUsageRing } from "./ContextUsageRing.tsx";
 import { deriveStatusBanners, StatusBanners } from "./StatusBanners.tsx";
@@ -67,7 +66,7 @@ function AgentsPanel({ threadId, client, selectedAgentKey, selectionRevision, on
       }
       const item = result.value?.turnItem;
       if (!item || !isKnownTurnItem(item) || item.type !== "subagent") return { kind: "unavailable", reason: "Native activity is unavailable for this agent" };
-      return { kind: "available", activity: item.progress ?? null, finalResponse: item.result };
+      return { kind: "available", activity: item.progress ?? null, finalResponse: item.result, task: item.prompt ?? null };
     }
     const child = agent.childThreadId;
     if (!child) return { kind: "unavailable", reason: "Activity is unavailable for this agent" };
@@ -287,6 +286,8 @@ export function ThreadMode({ ui, setUi, rail, lights, stamp, toggleSidebar }: {
   // sends open_project_folder and opens the project's latest open thread or a new thread in it.
   const addProjectCards = useRef(snap.cards);
   addProjectCards.current = snap.cards;
+  const addProjectUnavailable = useRef(hostProjects.unavailable);
+  addProjectUnavailable.current = hostProjects.unavailable;
   useAddProjectRequests({
     openProjectFolder: async (workspaceRoot) => {
       const r = await client.command({ type: "open_project_folder", workspaceRoot });
@@ -296,6 +297,7 @@ export function ThreadMode({ ui, setUi, rail, lights, stamp, toggleSidebar }: {
     cards: () => addProjectCards.current,
     openThread: (threadId) => setUi({ threadId }),
     openNewThread: () => setUi({ threadId: null }),
+    projectsUnavailable: () => addProjectUnavailable.current,
   });
   // v1's project lists (the new thread's project picker) read the host's projects.
   usePublishHostProjects(hostProjects.projects, hostProjects.unavailable);
@@ -840,7 +842,7 @@ export function ThreadColumn({ card, onStarted, sideChatOf, empty, onSideCommand
           input={<>{card && reviewComments.length > 0 && <lineComments.Chips threadId={card.id} comments={reviewComments} />}<textarea ref={inputRef} className="goat2-input" rows={2} value={draft} placeholder={dock.placeholder ?? "Ask anything. @ files, $ skills, / commands"} aria-label="Message" disabled={dock.inputDisabled}
             onChange={(e) => dock.onInput(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); } }}
             style={{ color: "#0D0D0D", fontFamily: '"SF Pro", system-ui, sans-serif', fontSize: 14, lineHeight: "22px" }} /></>}
-          picker={<><ModelChip selection={displayedSelection} onChange={card ? modelChange.change : setNewSelection} label={card?.title ?? "New thread"} error={modelChange.error} applying={card ? modelChange.applying : false} locked={providerLock} />{card ? <ContextUsageRing usage={contextUsage} modelName={displayedSelection.model} /> : null}<UsageRing usage={usage} /></>}
+          picker={<><ModelChip selection={displayedSelection} onChange={card ? modelChange.change : setNewSelection} label={card?.title ?? "New thread"} error={modelChange.error} applying={card ? modelChange.applying : false} locked={providerLock} />{card ? <ContextUsageRing usage={contextUsage} modelName={displayedSelection.model} /> : null}</>}
           runtimeMode={runtimeMode} onRuntimeModeChange={changeRuntimeMode} attachments={{ title: plannedTooltip("attachments") }}
           {...(!card && sideChatOf === undefined ? { contextStrip: <NewThreadToolbar /> } : {})}
           send={dock.primary ?? sendButton} />
