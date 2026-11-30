@@ -1606,7 +1606,9 @@ pub enum ClientFrame {
     /// machine-scoped reset) or an identity alert's machine.nodeId (the refused Pen node: the binding that blocked it
     /// and the alert are dropped). The machine is linked again on its next mesh hello. Answered by command_result
     /// with an empty value; `not_available` on a host without the mesh, `not_found` when nothing is bound to or
-    /// refused for `nodeId`. Deduplicated by clientRequestId.
+    /// refused for `nodeId`. Deduplicated by clientRequestId. A live link for that device id is closed, and its next dial re-checks
+    /// the hello; forgetting an honest, currently linked device is allowed (its next hello binds it again, first seen
+    /// wins).
     #[serde(deserialize_with = "closed_forget_machine")]
     #[schemars(extend("additionalProperties" = false))]
     ForgetMachine {
