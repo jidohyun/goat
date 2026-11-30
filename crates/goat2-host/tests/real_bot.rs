@@ -85,12 +85,39 @@ fn has(host: &Host, thread: &ThreadId, after: u64, f: impl Fn(&LogEvent) -> bool
 async fn wait(what: &str, limit: Duration, f: impl Fn() -> bool) -> Duration {
     let start = Instant::now();
     while !f() {
-        assert!(start.elapsed() < limit, "timed out after {limit:?}: {what}");
+        if start.elapsed() >= limit {
+            if let Some(dump) = DUMP.with(|d| d.borrow().clone()) {
+                dump();
+            }
+            panic!("timed out after {limit:?}: {what}");
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let took = start.elapsed();
     eprintln!("[real_bot] {what}: {took:.1?}");
     took
+}
+
+thread_local! {
+    /// Printed when a wait times out: the bot thread's log since the step began.
+    static DUMP: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn dump_from(host: &Host, thread: &ThreadId, after: u64) {
+    let host = host.clone();
+    let thread = thread.clone();
+    DUMP.with(|d| {
+        *d.borrow_mut() = Some(std::rc::Rc::new(move || {
+            for l in lines(&host, &thread).iter().filter(|l| l.seq > after) {
+                let short: String = serde_json::to_string(&l.event)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(400)
+                    .collect();
+                eprintln!("[real_bot] log {}: {short}", l.seq);
+            }
+        }));
+    });
 }
 
 fn idle(host: &Host, thread: &ThreadId) -> bool {
@@ -224,8 +251,9 @@ async fn real_codex_bot_done_criteria() {
     )
     .unwrap();
     let before = last_seq(&host, &bot);
+    dump_from(&host, &bot, before);
     let task = format!(
-        "Fix the failing test in the repository at {}. Check it with python3 -m unittest there.",
+        "Fix the failing test in the repository at {}. Check it with python3 -m unittest there. Do it in a background worker thread so we can keep talking, and tell me the result when it is done.",
         repo.display()
     );
     say(&host, &bot, "c2", &task).await;
@@ -235,7 +263,14 @@ async fn real_codex_bot_done_criteria() {
     .await;
     for l in lines(&host, &bot).iter().filter(|l| l.seq > before) {
         if let LogEvent::ItemCompleted(i) = &l.event {
-            eprintln!("[real_bot] 2 item: {}", serde_json::to_string(&i.item).unwrap_or_default().chars().take(300).collect::<String>());
+            eprintln!(
+                "[real_bot] 2 item: {}",
+                serde_json::to_string(&i.item)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            );
         }
     }
     assert_eq!(
@@ -256,8 +291,15 @@ async fn real_codex_bot_done_criteria() {
         })
     })
     .await;
-    wait("2: result line", 3 * minute, || {
-        notified(&host, &bot, before)
+    // The result the person waits for comes after the worker's report wakes the bot.
+    let reported = lines(&host, &bot)
+        .iter()
+        .filter(|l| l.seq > before)
+        .find(|l| matches!(l.event, LogEvent::ChildReported(_)))
+        .map(|l| l.seq)
+        .unwrap();
+    wait("2: result after the worker", 3 * minute, || {
+        notified(&host, &bot, reported)
             .iter()
             .any(|(k, _)| *k == NotifyKind::Result)
     })
@@ -274,6 +316,7 @@ async fn real_codex_bot_done_criteria() {
     // 4. A new message during a bot turn is answered at once (steered in); the first one still
     // gets its result.
     let before = last_seq(&host, &bot);
+    dump_from(&host, &bot, before);
     say(&host, &bot, "c4a", "Without any tools, write a 40-line poem about mountain goats and send it to me as your result.").await;
     wait("4: first turn running", minute, || {
         host.store()
@@ -334,6 +377,8 @@ async fn real_codex_bot_done_criteria() {
         idle(&host, &bot)
     })
     .await;
+    // Nothing may keep the old host alive across the restart (the dump holds a clone).
+    DUMP.with(|d| *d.borrow_mut() = None);
     running.shutdown().await;
     drop(host);
     let running = start(dir.path()).await;
