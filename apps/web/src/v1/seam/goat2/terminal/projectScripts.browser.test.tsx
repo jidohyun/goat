@@ -2,8 +2,8 @@
 // Chromium on the real control and drawer over the demo host. The control is exported for P3-W's ≡ popover (coordinator
 // decision 2026-11-29: export only, no mount of its own), so this test mounts it beside the thread's drawer as a thread
 // page does. v1 ProjectScriptsControl runs a script in a new drawer terminal and types its command there
-// (useChatTerminalActions runProjectScript); a project without scripts offers "Add action", whose save the host cannot take
-// yet (lane P5-P).
+// (useChatTerminalActions runProjectScript); a project without scripts offers "Add action", which the host saves through
+// update_project (P5-U projectScriptActions).
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { userEvent } from "vitest/browser";
@@ -113,12 +113,18 @@ it("a thread without a folder runs the script in its project's root (v1 targetCw
   expect(opens().map(({ cwd }) => cwd)).toEqual(["~/Developer/web-dashboard"]);
 });
 
-it("a project without scripts offers Add action; saving shows that this connection cannot change project actions", async () => {
-  const { opens, button } = await mount(withProjectScripts(demoWorld()), "t-mem");
+it("a project without scripts offers Add action; saving stores it on the host's project and offers it to run", async () => {
+  const { fake, opens, button } = await mount(withProjectScripts(demoWorld()), "t-mem");
   await expect.poll(() => button("Add action")).not.toBeNull();
   await userEvent.click(button("Add action")!);
   await saveAction("Lint", "pnpm lint");
-  await expect.poll(() => document.querySelector('[role="dialog"]')?.textContent ?? "").toContain("This connection cannot change project actions.");
+  await expect.poll(() => document.querySelector('[role="dialog"]')).toBeNull();
+  expect(fake.received.filter((frame) => frame.type === "update_project")).toEqual([
+    expect.objectContaining({ projectId: "api-server", scripts: [expect.objectContaining({ name: "Lint", command: "pnpm lint" })] }),
+  ]);
+  expect(fake.world.projects.find((project) => project.id === "api-server")?.scripts.map(({ name, command }) => ({ name, command })))
+    .toEqual([{ name: "Lint", command: "pnpm lint" }]);
+  await expect.poll(() => button("Run Lint")).not.toBeNull();
   expect(opens()).toEqual([]);
 });
 
