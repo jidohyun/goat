@@ -142,3 +142,89 @@ async fn a_fenced_thread_refuses_a_queued_start_first() {
     *fail_type.lock().unwrap() = None;
     assert_eq!(start(&t, &id, &a).await, Err("restart_required"));
 }
+
+async fn cancel(t: &T, id: &ThreadId, input: &InputId, key: &str) {
+    t.host
+        .command(ClientFrame::CancelQueued {
+            req_id: format!("r-{key}"),
+            client_request_id: key.into(),
+            thread_id: id.clone(),
+            input_id: input.clone(),
+        })
+        .await
+        .unwrap();
+}
+
+/// A stopped thread whose only run slot another thread holds: a queued start of `b` is accepted
+/// and waits for the slot (runId none). Returns the thread, its inputs and the slot holder.
+async fn picked_and_waiting(t: &T, key: &str) -> (ThreadId, [InputId; 3], ThreadId) {
+    let (id, inputs) = stopped_with_three(t, key).await;
+    let blocker = start_user_thread(t, &format!("{key}-blocker"), Some("busy")).await;
+    eventually("blocker running", || running(t, &blocker)).await;
+    assert_eq!(
+        start(t, &id, &inputs[1]).await,
+        Ok(None),
+        "waits for the slot"
+    );
+    (id, inputs, blocker)
+}
+
+/// Once the thread is stopped and idle again, a queued start of `input` is accepted; until then
+/// it answers thread_running (the slot just freed and the thread may still be settling).
+async fn start_when_stopped(
+    t: &T,
+    id: &ThreadId,
+    input: &InputId,
+) -> Result<Option<RunId>, &'static str> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match start(t, id, input).await {
+            Err("thread_running") if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Review r1 P2: the picked input is cancelled while its start waits for a slot. When the slot
+/// frees nothing starts, and the thread is stopped again: another queued input can be started.
+#[tokio::test]
+async fn a_pick_cancelled_while_it_waits_starts_nothing_and_the_thread_is_stopped_again() {
+    let t = setup_with(manual(), |o| o.max_runs = Some(1)).await;
+    let (id, [a, b, c], blocker) = picked_and_waiting(&t, "qs-wait-cancel").await;
+    cancel(&t, &id, &b, "qs-wait-cancel-x").await;
+    t.fake.finish_turn(&blocker, "done");
+    eventually("blocker finished", || {
+        count(&t, &blocker, "run.finished") == 1
+    })
+    .await;
+    assert_eq!(start_when_stopped(&t, &id, &a).await.map(|_| ()), Ok(()));
+    eventually("second turn", || turns(&t, &id).len() == 2).await;
+    assert_eq!(
+        turns(&t, &id)[1],
+        vec![a.to_string()],
+        "the cancelled pick never ran"
+    );
+    assert_eq!(queued(&t, &id), [c]);
+}
+
+/// A Stop while the picked start waits for a slot: the start does not happen, every input stays
+/// queued under the hold, and a later queued start works.
+#[tokio::test]
+async fn a_stop_while_the_pick_waits_keeps_every_input_queued() {
+    let t = setup_with(manual(), |o| o.max_runs = Some(1)).await;
+    let (id, [a, b, c], blocker) = picked_and_waiting(&t, "qs-wait-stop").await;
+    stop(&t, &id, "qs-wait-stop-2").await;
+    t.fake.finish_turn(&blocker, "done");
+    eventually("blocker finished", || {
+        count(&t, &blocker, "run.finished") == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(turns(&t, &id).len(), 1, "the stopped pick started nothing");
+    assert_eq!(queued(&t, &id), [a.clone(), b, c]);
+    assert_eq!(start_when_stopped(&t, &id, &a).await.map(|_| ()), Ok(()));
+    eventually("second turn", || turns(&t, &id).len() == 2).await;
+    assert_eq!(turns(&t, &id)[1], vec![a.to_string()]);
+}

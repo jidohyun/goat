@@ -2453,6 +2453,9 @@ impl Actor {
             || self.resend_blocked()
             || self.batch_from(&self.pending()).is_empty()
         {
+            // A queued start's pick that cannot start now (its input left the queue while it
+            // waited, the fence, a resend hold) does not happen: the thread is stopped again.
+            self.start_only = None;
             self.phase = Phase::Idle;
             return;
         }
