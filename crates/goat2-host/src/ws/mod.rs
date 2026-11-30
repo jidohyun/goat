@@ -4120,9 +4120,10 @@ mod tests {
     /// cards_initial_live_and_epoch_reset, through the same cards_answer.)
     #[tokio::test]
     async fn an_overflowed_cards_client_catches_up_with_exactly_the_changed_cards() {
-        // The store keeps an append handle per thread it wrote to: the 500 changed cards need
-        // 500 files beside the parallel ws:: suite, more than a 256 soft limit (ssh and login
-        // shells on macOS). The test raises it like a host start does.
+        // Each store keeps up to 128 append handles open (StoreOptions::max_open_logs) besides its
+        // sqlite files: this store's parallel fixture writers next to the parallel ws:: suite's
+        // stores ran past a 256 soft limit (ssh and login shells on macOS) with EMFILE. The test
+        // raises it like a host start does.
         crate::server::require_open_files(4096);
         // The fixture store skips fsync (10,000 synced creates take minutes on macOS).
         let dir = tempfile::tempdir().unwrap();
