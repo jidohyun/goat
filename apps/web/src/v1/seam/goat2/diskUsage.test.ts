@@ -41,3 +41,9 @@ it("replays a reading when a port was installed before the atom was observed", (
   expect(registry.get(atom)).toMatchObject({ _tag: "Success", value: { level: "critical" } });
   stop(); registry.dispose();
 });
+
+it("treats a disk value this client cannot read as unknown instead of throwing", () => {
+  const bad = { ...status("ok"), disk: { level: "ok", since: "2026-12-01T00:00:00Z", availableBytes: "lots", totalBytes: 100 } } as unknown as HostStatus;
+  expect(() => mapDiskPressure(bad)).not.toThrow();
+  expect(mapDiskPressure(bad)).toBeNull();
+});

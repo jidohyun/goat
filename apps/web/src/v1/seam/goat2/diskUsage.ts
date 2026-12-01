@@ -1,6 +1,7 @@
 // GOAT 2 host_status supplies disk measurements, but no storage scan or cleanup RPC.
 import { HostDiskPressure, type StorageUsageReport, type StorageCleanInput, type StorageCleanResult, type ServerGetStorageUsageInput } from "@goat/contracts";
 import * as Schema from "effect/Schema";
+import * as Option from "effect/Option";
 import * as Cause from "effect/Cause";
 import { AsyncResult, Atom } from "effect/reactivity";
 import type { HostStatus } from "../../../host/hostStatus";
@@ -17,12 +18,18 @@ export function installDiskUsagePort(next: Port | null) {
   for (const listener of listeners) listener();
 }
 
+const decodeDisk = Schema.decodeUnknownOption(HostDiskPressure);
+
 export function mapDiskPressure(status: HostStatus | null): HostDiskPressure | null {
   const disk = status?.disk;
   if (!disk) return null;
   const level = disk.level === "warning" ? "elevated" : disk.level;
   if (level !== "ok" && level !== "elevated" && level !== "critical") return null;
-  return Schema.decodeUnknownSync(HostDiskPressure)({ ...disk, level, path: "Not reported by host" });
+  // v1's HostDiskPressure carries the volume path, which neither DiskUsageSettings nor the notice displays; GOAT 2's
+  // host_status has none. A value this client cannot read is unknown: this runs inside the host-status watcher loop,
+  // where a throw would stop the other watchers (P5-U2 review).
+  const decoded = decodeDisk({ ...disk, level, path: "Not reported by host" });
+  return Option.isSome(decoded) ? decoded.value : null;
 }
 
 const diskFamily = Atom.family((environmentId: string) => Atom.make((get): AsyncResult.AsyncResult<HostDiskPressure | null, Error> => {
