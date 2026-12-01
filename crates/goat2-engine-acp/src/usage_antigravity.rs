@@ -230,7 +230,7 @@ async fn run_usage_with(
         // A slow or failing --version is a failed probe (lane G 2026-12-01: a loaded Mac read it
         // as an old CLI).
         Err(()) => return UsageRun::Failed,
-        Ok(version) if !version.is_some_and(|v| v >= MIN_USAGE_VERSION) => {
+        Ok(version) if version.is_none_or(|v| v < MIN_USAGE_VERSION) => {
             return UsageRun::UnsupportedVersion;
         }
         Ok(_) => {}
