@@ -3610,7 +3610,14 @@ async fn get_turn_item(
                 });
             }
             if model.is_none() {
-                *model = detail.model;
+                // The contract's one-line name rule, so a bad driver value cannot fail the reply.
+                *model = detail.model.filter(|m| {
+                    !m.trim().is_empty()
+                        && m.encode_utf16().count() <= 200
+                        && !m
+                            .chars()
+                            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                });
             }
             if duration_ms.is_none() {
                 *duration_ms = detail.duration_ms;
