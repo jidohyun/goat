@@ -2866,12 +2866,10 @@ impl EngineSession for AcpSession {
         };
         let flavor = Arc::clone(&self.shared.flavor);
         let redaction = Arc::clone(&self.shared.tool_redaction);
+        // The session's own GOAT MCP token and home, as on the parent's tool rows, replaced in
+        // every text before it is cut (review P1: the shared ruleset alone misses a bare token).
         let transcript = tokio::task::spawn_blocking(move || {
-            let mut transcript = flavor.subagent_transcript(&child)?;
-            // The session's own GOAT MCP token and home, as on the parent's tool rows (review
-            // P1: the shared ruleset alone misses a bare token).
-            transcript.scrub(|text| redaction.replace_all(text));
-            Some(transcript)
+            flavor.subagent_transcript(&child, &|text| redaction.replace_all(text))
         })
         .await
         .ok()

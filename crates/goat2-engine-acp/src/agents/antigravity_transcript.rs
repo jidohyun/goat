@@ -102,6 +102,12 @@ pub fn transcript_path(profile: &Path, child: &str) -> Option<PathBuf> {
 
 /// Read and parse the transcript at `path` (see the module docs for the bounds).
 pub fn read_transcript(path: &Path) -> std::io::Result<SubagentTranscript> {
+    read_transcript_with(path, &|text| text.to_owned())
+}
+
+/// [read_transcript] with the session's own secrets replaced by `scrub` in every text before it
+/// is cut (a secret straddling the cut would otherwise keep its prefix; review P1).
+pub fn read_transcript_with(path: &Path, scrub: Scrub<'_>) -> std::io::Result<SubagentTranscript> {
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
     let mut cut = false;
@@ -119,7 +125,7 @@ pub fn read_transcript(path: &Path) -> std::io::Result<SubagentTranscript> {
             .map_or(bytes.len(), |p| p + 1);
         bytes.drain(..start);
     }
-    let mut transcript = parse_transcript(&bytes);
+    let mut transcript = parse_transcript_with(&bytes, scrub);
     transcript.truncated |= cut;
     Ok(transcript)
 }
@@ -143,9 +149,19 @@ fn bounded(text: &str, max: usize) -> String {
     out
 }
 
-fn kept_text(value: Option<&Value>) -> Option<String> {
+/// Replaces the session's own secrets in a text (its GOAT MCP token, the instance home).
+pub type Scrub<'a> = &'a dyn Fn(&str) -> String;
+
+/// The shared ruleset, then the session's own secrets, then the cut: in this order, so nothing a
+/// rule or the scrub would hide is cut in half first.
+fn kept_text(value: Option<&Value>, scrub: Scrub<'_>) -> Option<String> {
     let text = value?.as_str()?.trim();
-    (!text.is_empty()).then(|| bounded(&goat2_secret_redaction::redact_text(text), MAX_TEXT_CHARS))
+    (!text.is_empty()).then(|| {
+        bounded(
+            &scrub(&goat2_secret_redaction::redact_text(text)),
+            MAX_TEXT_CHARS,
+        )
+    })
 }
 
 fn one_line(value: Option<&Value>) -> Option<String> {
@@ -161,6 +177,13 @@ fn one_line(value: Option<&Value>) -> Option<String> {
 
 /// Parse transcript lines; a line that is not a JSON object is skipped.
 pub fn parse_transcript(bytes: &[u8]) -> SubagentTranscript {
+    parse_transcript_with(bytes, &|text| text.to_owned())
+}
+
+/// [parse_transcript] with `scrub` applied to every text before it is cut; a model or tool name
+/// `scrub` would change is dropped (no model or tool is named by a secret).
+pub fn parse_transcript_with(bytes: &[u8], scrub: Scrub<'_>) -> SubagentTranscript {
+    let name = |value: Option<&Value>| one_line(value).filter(|name| scrub(name) == *name);
     let text = String::from_utf8_lossy(bytes);
     let mut transcript = SubagentTranscript::default();
     let (mut first_ms, mut last_ms): (Option<i64>, Option<i64>) = (None, None);
@@ -187,7 +210,7 @@ pub fn parse_transcript(bytes: &[u8]) -> SubagentTranscript {
             _ => continue,
         };
         let model = (kind == StepKind::Model)
-            .then(|| one_line(step.get("model")))
+            .then(|| name(step.get("model")))
             .flatten();
         if model.is_some() {
             transcript.model = model.clone();
@@ -197,10 +220,10 @@ pub fn parse_transcript(bytes: &[u8]) -> SubagentTranscript {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter_map(|call| one_line(call.get("name")))
+            .filter_map(|call| name(call.get("name")))
             .take(MAX_TOOLS)
             .collect();
-        let text = kept_text(step.get("content"));
+        let text = kept_text(step.get("content"), scrub);
         if kind == StepKind::Model
             && let Some(text) = &text
         {
@@ -231,31 +254,8 @@ pub fn parse_transcript(bytes: &[u8]) -> SubagentTranscript {
 }
 
 impl SubagentTranscript {
-    /// Every kept text and the final answer through `scrub` (the session's own secrets, which the
-    /// shared ruleset cannot know: its GOAT MCP token, the instance home), then cut again to the
-    /// text bound (a replacement can be longer than what it replaced).
-    pub fn scrub(&mut self, scrub: impl Fn(&str) -> String) {
-        // A name either changes is dropped (no model or tool is named by a secret).
-        let name = |value: &mut Option<String>| {
-            if value.as_deref().is_some_and(|v| scrub(v) != v) {
-                *value = None;
-            }
-        };
-        for step in &mut self.steps {
-            if let Some(text) = &mut step.text {
-                *text = bounded(&scrub(text), MAX_TEXT_CHARS);
-            }
-            name(&mut step.model);
-            step.tools.retain(|tool| scrub(tool) == *tool);
-        }
-        if let Some(text) = &mut self.final_response {
-            *text = bounded(&scrub(text), MAX_TEXT_CHARS);
-        }
-        name(&mut self.model);
-    }
-
     /// The contract's reply-only activity (C5-40): the newest steps that fit in
-    /// [MAX_ACTIVITY_BYTES] serialized, oldest first; \`truncated\` when any step or byte was left out.
+    /// [MAX_ACTIVITY_BYTES] serialized, oldest first; `truncated` when any step or byte was left out.
     pub fn activity(&self) -> goat2_contracts::SubagentActivity {
         use goat2_contracts::{SubagentStep, SubagentStepKind};
         // {"steps":[],"truncated":false} plus one comma per step.
@@ -486,32 +486,43 @@ mod tests {
     #[test]
     fn the_sessions_own_token_and_home_never_reach_the_activity() {
         // Review P1 (cc-03): GOAT's MCP token is 64 bare hex characters, which the shared ruleset
-        // does not catch; the session's own redaction must.
+        // does not catch; the session's own redaction must, before any text is cut.
         let token = "a1".repeat(32);
         let home = "/Users/someone/.goat2-dev/providers/antigravity/abc";
         let redaction = crate::tool_redaction::ToolRedaction::new(&token, Some(Path::new(home)));
-        let mut transcript = parse_transcript(&lines(&[
-            json!({"type":"GENERIC", "content":format!("{token}")}),
+        let scrub = |text: &str| redaction.replace_all(text);
+        // A token that straddles the 4096-unit cut, starting 20 units before it.
+        let straddle = format!(
+            "{}{token}",
+            "x".repeat(MAX_TEXT_CHARS - 20 - CUT_MARKER.encode_utf16().count())
+        );
+        let steps = lines(&[
+            json!({"type":"GENERIC", "content":token.clone()}),
             json!({"type":"GENERIC", "content":format!("x-goat-token: {token}")}),
             json!({"type":"GENERIC", "content":format!("config at {home}/antigravity-acp/mcp.json")}),
-            json!({"type":"PLANNER_RESPONSE", "model":format!("m-{token}"), "content":format!("done {token}"),
+            json!({"type":"GENERIC", "content":straddle}),
+            json!({"type":"PLANNER_RESPONSE", "model":format!("m-{token}"), "content":format!("{}{token}", "y".repeat(MAX_TEXT_CHARS - 30)),
                    "tool_calls":[{"name":format!("t{token}")}, {"name":"run_command"}]}),
-        ]));
-        // Fail-before: the shared ruleset alone leaves them in.
-        assert!(
-            serde_json::to_string(&transcript.activity())
-                .unwrap()
-                .contains(&token)
-        );
-        transcript.scrub(|text| redaction.replace_all(text));
+        ]);
+        // Fail-before: the shared ruleset alone leaves the token in.
+        let plain = serde_json::to_string(&parse_transcript(&steps).activity()).unwrap();
+        assert!(plain.contains(&token));
+        assert!(plain.contains(&token[..20]));
+        let transcript = parse_transcript_with(&steps, &scrub);
         let activity = serde_json::to_string(&transcript.activity()).unwrap();
         let answer = transcript.final_response.clone().unwrap();
-        for leaked in [token.as_str(), home] {
+        // No piece of the token survives, not even the prefix a cut would leave.
+        for leaked in [&token[..12], home] {
             assert!(!activity.contains(leaked), "{activity}");
             assert!(!answer.contains(leaked), "{answer}");
         }
         assert_eq!(transcript.model, None);
-        assert_eq!(transcript.steps[3].tools, ["run_command"]);
+        assert_eq!(transcript.steps[4].tools, ["run_command"]);
         assert!(activity.contains(crate::tool_redaction::REDACTED_CREDENTIAL));
+        assert!(transcript.steps.iter().all(|s| {
+            s.text
+                .as_deref()
+                .is_none_or(|t| t.encode_utf16().count() <= MAX_TEXT_CHARS)
+        }));
     }
 }

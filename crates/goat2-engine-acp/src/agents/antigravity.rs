@@ -548,9 +548,10 @@ impl AcpFlavor for Antigravity {
     fn subagent_transcript(
         &self,
         child: &str,
+        scrub: super::antigravity_transcript::Scrub<'_>,
     ) -> Option<super::antigravity_transcript::SubagentTranscript> {
         let path = super::antigravity_transcript::transcript_path(&self.profile_key(), child)?;
-        super::antigravity_transcript::read_transcript(&path).ok()
+        super::antigravity_transcript::read_transcript_with(&path, scrub).ok()
     }
     /// v1 `runtimeIncompatibility` (AntigravityDriver.ts:346-371, 408-427): a resolved runtime
     /// older than 1.5.1 only serves allowlisted editors. The compatibility advisory of the
