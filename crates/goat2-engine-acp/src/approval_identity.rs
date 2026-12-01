@@ -381,14 +381,21 @@ pub fn resolve(
         }
         // A call that some source routes to GOAT's own server but none names completely could be
         // any GOAT tool, the screen tool included (review P2).
-        let goat_partial = claims
-            .iter()
-            .filter_map(|c| c.partial.as_ref())
-            .any(|(server, _)| {
-                server
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(SERVER_NAME))
-            });
+        // A GOAT tool named without its server is the same: a goat_call whose target no source
+        // shows could be screen.run (review P3).
+        let goat_partial =
+            claims
+                .iter()
+                .filter_map(|c| c.partial.as_ref())
+                .any(|(server, tool)| {
+                    server
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(SERVER_NAME))
+                        || (server.is_none()
+                            && tool.as_deref().is_some_and(
+                                crate::agents::antigravity_goat_tools::is_goat_mcp_tool,
+                            ))
+                });
         return if goat_partial {
             Resolution::Refused("a GOAT tool call without a complete tool identity")
         } else {
@@ -532,6 +539,14 @@ mod tests {
             ),
             (
                 json!({"toolCallId":"c1", "rawInput":{"ToolName":"read"}}),
+                false,
+            ),
+            (
+                json!({"toolCallId":"c1", "rawInput":{"ToolName":"goat_call"}}),
+                true,
+            ),
+            (
+                json!({"toolCallId":"c1", "rawInput":{"ServerName":"other", "tool":"goat_call"}}),
                 false,
             ),
         ] {
