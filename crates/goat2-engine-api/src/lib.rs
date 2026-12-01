@@ -972,6 +972,8 @@ pub trait EngineSession: Send + Sync {
     /// child's transcript), for get_turn_item. Ok(None): nothing to read (not a subagent of this
     /// session, no transcript, an engine without the reader). Bounded and redacted by the driver;
     /// never logged or sent live (C5-40 `CommandValue.subagentActivity`). Default Ok(None).
+    /// Item ids are run-unique: an ACP subagent's is "<turn id>:subagent:<native task id>", and
+    /// its turn id carries a per-launch nonce; a driver answers only from its current session.
     async fn read_subagent_detail(
         &self,
         item_id: &str,
