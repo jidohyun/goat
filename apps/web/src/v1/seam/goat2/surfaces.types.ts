@@ -1069,3 +1069,5 @@ export declare const V1WorktreeCleanupPreviewPanel: ComponentType;
 export declare const V1WorktreeSettingsSection: ComponentType;
 
 export declare function installDiskUsagePort(port: { watch: (cb: (status: import("../../../host/hostStatus").HostStatus | null) => void) => () => void } | null): void;
+export declare const V1DiskUsageSection: ComponentType;
+export declare const V1DiskPressureNotificationCoordinator: ComponentType;
