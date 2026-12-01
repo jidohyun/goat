@@ -52,6 +52,65 @@ pub fn usage_args() -> Vec<String> {
 }
 /// How long `agy --version` may take.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
+/// Versions read per binary (resolved path, modified time, length): one `--version` per installed
+/// binary instead of one per probe (cc-02 review P3). At most [MAX_CACHED_VERSIONS].
+static VERSIONS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (std::path::PathBuf, std::time::SystemTime, u64),
+            Option<(u64, u64, u64)>,
+        >,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+const MAX_CACHED_VERSIONS: usize = 32;
+
+fn binary_key(
+    program: &Path,
+    env: &BTreeMap<String, String>,
+    cwd: Option<&Path>,
+) -> Option<(std::path::PathBuf, std::time::SystemTime, u64)> {
+    let resolved =
+        crate::process::resolve_program(program, env.get("PATH").map(std::ffi::OsStr::new), cwd)
+            .ok()?;
+    let meta = std::fs::metadata(&resolved).ok()?;
+    Some((resolved, meta.modified().ok()?, meta.len()))
+}
+
+async fn cli_version(
+    program: &Path,
+    env: &BTreeMap<String, String>,
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Option<(u64, u64, u64)> {
+    let key = binary_key(program, env, cwd);
+    if let Some(key) = &key
+        && let Some(cached) = VERSIONS.lock().expect("agy versions").get(key)
+    {
+        return *cached;
+    }
+    let version = match crate::probe::support::spawn_and_collect(
+        program,
+        &["--version".to_owned()],
+        env,
+        cwd,
+        timeout,
+    )
+    .await
+    {
+        Ok(Some(result)) => crate::probe::support::parse_cli_version_result(&result),
+        // A timeout or spawn failure is not remembered: the next probe asks again.
+        _ => return None,
+    };
+    let parsed = crate::agents::antigravity::parse_version(version.as_deref());
+    if let Some(key) = key {
+        let mut versions = VERSIONS.lock().expect("agy versions");
+        if versions.len() >= MAX_CACHED_VERSIONS {
+            versions.clear();
+        }
+        versions.insert(key, parsed);
+    }
+    parsed
+}
 
 const SESSION_WINDOW_MINS: u64 = 5 * 60;
 const WEEKLY_WINDOW_MINS: u64 = 7 * 24 * 60;
@@ -159,19 +218,8 @@ pub async fn run_usage(
     budget: Duration,
 ) -> UsageRun {
     let started = std::time::Instant::now();
-    let version = crate::probe::support::spawn_and_collect(
-        program,
-        &["--version".to_owned()],
-        env,
-        cwd,
-        VERSION_TIMEOUT.min(budget),
-    )
-    .await;
-    let version = match version {
-        Ok(Some(result)) => crate::probe::support::parse_cli_version_result(&result),
-        _ => None,
-    };
-    let supported = crate::agents::antigravity::parse_version(version.as_deref())
+    let supported = cli_version(program, env, cwd, VERSION_TIMEOUT.min(budget))
+        .await
         .is_some_and(|v| v >= MIN_USAGE_VERSION);
     if !supported {
         return UsageRun::UnsupportedVersion;
@@ -365,7 +413,7 @@ mod tests {
         crate::test_script::write_script(
             &path,
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{version}'; exit 0; fi\n\
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo v >> \"$(dirname \"$AGY_ARGS_LOG\")/versions.log\"; echo '{version}'; exit 0; fi\n\
                  echo \"$@\" >> \"$AGY_ARGS_LOG\"\n{usage}\n"
             ),
         );
@@ -401,6 +449,25 @@ mod tests {
         assert_eq!(windows.len(), 4);
         let args = std::fs::read_to_string(dir.path().join("args.log")).unwrap();
         assert_eq!(args.trim(), usage_args().join(" "));
+        // A second probe of the same binary asks its version from the cache.
+        let versions_log = dir.path().join("versions.log");
+        assert!(
+            !versions_log.exists()
+                || std::fs::read_to_string(&versions_log)
+                    .unwrap()
+                    .lines()
+                    .count()
+                    == 1
+        );
+        let again = run_usage(&agy, &env_for(dir.path()), None, Duration::from_secs(10)).await;
+        assert!(matches!(again, UsageRun::Windows(_)));
+        assert_eq!(
+            std::fs::read_to_string(&versions_log)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
     }
 
     #[cfg(unix)]
