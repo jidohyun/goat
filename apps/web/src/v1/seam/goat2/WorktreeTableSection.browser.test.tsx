@@ -41,6 +41,9 @@ for (const theme of ["light", "dark"] as const) {
       if (!cleanRemove) throw new Error("Missing clean removal");
       await userEvent.click(cleanRemove);
       await expect.element(page.getByRole("alertdialog")).toBeVisible();
+      // Plain removal wording (lane F review): not v1's thread-delete "Delete the worktree too?".
+      await expect.element(page.getByRole("alertdialog").getByText("Remove worktree?")).toBeVisible();
+      await expect.element(page.getByRole("alertdialog").getByText("Branches and thread history are kept.", { exact: false })).toBeVisible();
       await userEvent.click(page.getByRole("alertdialog").getByRole("button", { name: "Remove", exact: true }));
       await expect.poll(() => row("/demo/project/clean")).toBeNull();
       const dirtyRemove = row("/demo/project/dirty")?.querySelector<HTMLButtonElement>("button");
