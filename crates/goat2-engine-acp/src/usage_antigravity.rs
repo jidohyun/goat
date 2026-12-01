@@ -93,7 +93,11 @@ async fn cli_version(
     )
     .await
     {
-        Ok(Some(result)) => crate::probe::support::parse_cli_version_result(&result),
+        // A non-zero exit is a failed check, not an answer (cc-02: caching it would read the CLI
+        // as old until it changes); only a version the CLI printed and exited 0 with is kept.
+        Ok(Some(result)) if result.code == 0 => {
+            crate::probe::support::parse_cli_version_result(&result)
+        }
         // A timeout or spawn failure is no version answer at all (Err: the probe failed, the CLI
         // is not "old"), and it is not remembered: the next probe asks again.
         _ => return Err(()),
@@ -556,5 +560,43 @@ mod tests {
         assert_eq!(run, UsageRun::Failed);
         assert!(started.elapsed() < Duration::from_secs(15), "not bounded");
         assert!(!dir.path().join("args.log").exists(), "usage ran");
+    }
+
+    /// cc-02: a `--version` that fails once is asked again next time, never cached as old.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failing_version_check_is_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let flag = dir.path().join("fail-once");
+        std::fs::write(&flag, "").unwrap();
+        let json_path = dir.path().join("usage.json");
+        std::fs::write(&json_path, recorded().to_string()).unwrap();
+        let agy = dir.path().join("agy");
+        crate::test_script::write_script(
+            &agy,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then if [ -e '{flag}' ]; then rm '{flag}'; exit 3; fi; echo 1.5.20; exit 0; fi\ncat '{json}'\n",
+                flag = flag.display(),
+                json = json_path.display()
+            ),
+        );
+        let first = run_usage_with(
+            &agy,
+            &env_for(dir.path()),
+            None,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert_eq!(first, UsageRun::Failed);
+        let second = run_usage_with(
+            &agy,
+            &env_for(dir.path()),
+            None,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .await;
+        assert!(matches!(second, UsageRun::Windows(_)), "{second:?}");
     }
 }
