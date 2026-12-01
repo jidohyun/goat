@@ -546,7 +546,7 @@ mod tests {
                 true,
             ),
             (
-                json!({"toolCallId":"c1", "rawInput":{"ServerName":"other", "tool":"goat_call"}}),
+                json!({"toolCallId":"c1", "rawInput":{"ServerName":"other", "tool":"read"}}),
                 false,
             ),
         ] {
