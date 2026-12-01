@@ -3075,6 +3075,7 @@
       "type": "object"
     },
     {
+      "description": "Rereads detail every time, never cached; a readable subagent transcript may add reply-only subagentActivity.",
       "properties": {
         "clientRequestId": {
           "maxLength": 256,
