@@ -15,7 +15,7 @@ export function fakeWorktreeInventory(): WorktreeInventory {
       row("main", { path: repository, main: true, managed: false }),
       row("clean", { threads: [{ threadId: "t-clean", title: "Clean work", status: "completed", archived: false, busy: false }], cleanup: { planned: true, reason: "Inactive for 30 days" } }),
       row("manual", { managed: false, dirtyCount: 3, aheadCount: 2 }),
-      row("missing", { missing: true, sizeBytes: null, threads: [{ threadId: "t-missing", title: "Missing worktree", status: "completed", archived: false, busy: false }] }),
+      row("missing", { missing: true, sizeBytes: null, lastUsedAt: null, cleanup: null, threads: [{ threadId: "t-missing", title: "Missing worktree", status: "completed", archived: false, busy: false }] }),
       row("busy", { threads: [{ threadId: "t-busy", title: "Running work", status: "running", archived: false, busy: true }] }),
       row("dirty", { dirtyCount: 2, aheadCount: 1, threads: [{ threadId: "t-dirty", title: "Local changes", status: "idle", archived: false, busy: false }] }),
     ],

@@ -135,7 +135,8 @@ function cascadeStamp(at: string): string {
 export class FakeHost implements Transport {
   private restoredWorktrees = new Set<string>();
   private worktreeInventory: WorktreeInventory | null = null;
-  enableWorktreeInventoryScene() { this.worktreeInventory = fakeWorktreeInventory(); }
+  private worktreeRemovalAvailable = true;
+  enableWorktreeInventoryScene(removalAvailable = true) { this.worktreeInventory = fakeWorktreeInventory(); this.worktreeRemovalAvailable = removalAvailable; }
   /** The worktree-cleanup scenes serve C5-37 storage cleanup with a preview; every other scene refuses it (not_available). */
   private cleanupServed = false;
   private cleanupSubs = new Set<string>();
@@ -778,7 +779,7 @@ export class FakeHost implements Transport {
         return this.ok({ worktreeInventory: { ...inventory, worktrees, snapshots: inventory.snapshots.filter(snapshot => frame.repo === undefined || paths.has(snapshot.worktreePath)) } });
       }
       case "remove_worktree": {
-        if (!this.worktreeInventory) return this.fail("not_available", "Worktree inventory is not available on this host yet.");
+        if (!this.worktreeInventory || !this.worktreeRemovalAvailable) return this.fail("not_available", "Worktree removal is not available on this host yet.");
         const result = fakeRemoveWorktree(this.worktreeInventory, frame);
         return "error" in result ? { type: "command_result", ok: false, error: result.error } : this.ok({ worktreeRemoval: result.value });
       }
@@ -791,6 +792,13 @@ export class FakeHost implements Transport {
         return this.ok({ threadWorkspaceStatus: { threadId: frame.threadId, state: this.restoredWorktrees.has(frame.threadId) ? "present" : "cleaned", worktreePath: path, branch, snapshot } });
       }
       case "restore_thread_workspace": {
+        const inventoryRow = this.worktreeInventory?.worktrees.find(row => row.missing && row.threads.some(thread => thread.threadId === frame.threadId));
+        if (inventoryRow && inventoryRow.branch !== null) {
+          inventoryRow.missing = false;
+          const snapshot = this.worktreeInventory?.snapshots.find(item => item.threadId === frame.threadId);
+          if (snapshot) snapshot.restoredAt = now;
+          return this.ok({ threadWorkspaceRestore: { threadId: frame.threadId, worktreePath: inventoryRow.path, branch: inventoryRow.branch, headSha: "abc123", restoredFrom: snapshot ? "snapshot" : "branch", setupScript: "none" } });
+        }
         const card = this.world.threads[frame.threadId]?.card;
         const path = card?.workspace?.worktreePath;
         if (!this.world.workspaceRestoreScene || !path) return this.fail("not_available", "Worktree restore is not available.");
