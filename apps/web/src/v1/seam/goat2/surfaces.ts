@@ -256,3 +256,4 @@ export const setV1Navigator: typeof Api.setV1Navigator = (navigate) =>
 export { installCleanupPort, installStorageCleanupSettingsWrite } from "./worktreeCleanup";
 export { Goat2WorktreeCleanupPreviewPanel as V1WorktreeCleanupPreviewPanel } from "./worktreeCleanup";
 export { WorktreeCleanupNotice as V1WorktreeCleanupNotice } from "../../components/WorktreeCleanupNotice";
+export { V1WorktreeSettingsSection } from "./WorktreeSettingsSection";
