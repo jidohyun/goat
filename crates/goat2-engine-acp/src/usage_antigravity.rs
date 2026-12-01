@@ -54,21 +54,17 @@ pub fn usage_args() -> Vec<String> {
 const VERSION_TIMEOUT: Duration = Duration::from_secs(4);
 /// Versions read per binary (resolved path, modified time, length): one `--version` per installed
 /// binary instead of one per probe (cc-02 review P3). At most [MAX_CACHED_VERSIONS].
-static VERSIONS: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            (std::path::PathBuf, std::time::SystemTime, u64),
-            Option<(u64, u64, u64)>,
-        >,
-    >,
-> = std::sync::LazyLock::new(Default::default);
+type BinaryKey = (std::path::PathBuf, std::time::SystemTime, u64);
+type Versions = std::collections::HashMap<BinaryKey, Option<(u64, u64, u64)>>;
+static VERSIONS: std::sync::LazyLock<std::sync::Mutex<Versions>> =
+    std::sync::LazyLock::new(Default::default);
 const MAX_CACHED_VERSIONS: usize = 32;
 
 fn binary_key(
     program: &Path,
     env: &BTreeMap<String, String>,
     cwd: Option<&Path>,
-) -> Option<(std::path::PathBuf, std::time::SystemTime, u64)> {
+) -> Option<BinaryKey> {
     let resolved =
         crate::process::resolve_program(program, env.get("PATH").map(std::ffi::OsStr::new), cwd)
             .ok()?;
