@@ -25,14 +25,14 @@ use crate::items::parse_rfc3339_ms;
 /// The most of one transcript the reader reads.
 pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// The most steps a transcript yields (the newest are kept).
-pub const MAX_STEPS: usize = 200;
+pub const MAX_STEPS: usize = goat2_contracts::limits::SUBAGENT_ACTIVITY_MAX_STEPS;
 /// The longest text one step keeps, in UTF-16 units (the contract's `SubagentStep.text` bound).
-pub const MAX_TEXT_CHARS: usize = 4096;
+pub const MAX_TEXT_CHARS: usize = goat2_contracts::limits::SUBAGENT_STEP_TEXT_MAX_UTF16;
 /// The most tool names one step keeps, and the longest one.
 pub const MAX_TOOLS: usize = 16;
 pub const MAX_NAME_CHARS: usize = 200;
 /// The most the kept steps may weigh together (serialized), newest kept (C5-40's bound).
-pub const MAX_ACTIVITY_BYTES: usize = 256 * 1024;
+pub const MAX_ACTIVITY_BYTES: usize = goat2_contracts::limits::SUBAGENT_ACTIVITY_MAX_BYTES;
 const CUT_MARKER: &str = goat2_contracts::limits::TOOL_OUTPUT_TRUNCATED_MARKER;
 
 /// What a step is.
@@ -143,14 +143,6 @@ fn bounded(text: &str, max: usize) -> String {
     out
 }
 
-/// What one step weighs serialized (a close upper estimate: texts plus field overhead).
-fn weight(step: &TranscriptStep) -> usize {
-    128 + step.at.as_ref().map_or(0, String::len)
-        + step.model.as_ref().map_or(0, String::len)
-        + step.text.as_ref().map_or(0, |t| t.len() * 2)
-        + step.tools.iter().map(|t| t.len() + 4).sum::<usize>()
-}
-
 fn kept_text(value: Option<&Value>) -> Option<String> {
     let text = value?.as_str()?.trim();
     (!text.is_empty()).then(|| bounded(&goat2_secret_redaction::redact_text(text), MAX_TEXT_CHARS))
@@ -158,9 +150,13 @@ fn kept_text(value: Option<&Value>) -> Option<String> {
 
 fn one_line(value: Option<&Value>) -> Option<String> {
     let text = value?.as_str()?.trim();
-    (!text.is_empty() && !text.contains(['\n', '\r']))
-        .then(|| text.to_owned())
-        .filter(|t| t.encode_utf16().count() <= MAX_NAME_CHARS)
+    // The contract's name rule: no control or line-separator characters.
+    (!text.is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
+    .then(|| text.to_owned())
+    .filter(|t| t.encode_utf16().count() <= MAX_NAME_CHARS)
 }
 
 /// Parse transcript lines; a line that is not a JSON object is skipped.
@@ -227,25 +223,55 @@ pub fn parse_transcript(bytes: &[u8]) -> SubagentTranscript {
         transcript.steps.drain(..extra);
         transcript.truncated = true;
     }
-    // Newest first until the next older step would go over the total.
-    let mut total = 0;
-    let mut keep_from = transcript.steps.len();
-    for (index, step) in transcript.steps.iter().enumerate().rev() {
-        total += weight(step);
-        if total > MAX_ACTIVITY_BYTES {
-            break;
-        }
-        keep_from = index;
-    }
-    if keep_from > 0 {
-        transcript.steps.drain(..keep_from);
-        transcript.truncated = true;
-    }
     transcript.final_response = final_without_tools.or(last_model_text);
     transcript.duration_ms = first_ms
         .zip(last_ms)
         .and_then(|(f, l)| u64::try_from(l - f).ok());
     transcript
+}
+
+impl SubagentTranscript {
+    /// The contract's reply-only activity (C5-40): the newest steps that fit in
+    /// [MAX_ACTIVITY_BYTES] serialized, oldest first; \`truncated\` when any step or byte was left out.
+    pub fn activity(&self) -> goat2_contracts::SubagentActivity {
+        use goat2_contracts::{SubagentStep, SubagentStepKind};
+        // {"steps":[],"truncated":false} plus one comma per step.
+        let mut total = 32;
+        let mut steps = Vec::new();
+        let mut truncated = self.truncated;
+        for step in self.steps.iter().rev() {
+            let kept = SubagentStep {
+                kind: match step.kind {
+                    StepKind::Input => SubagentStepKind::Input,
+                    StepKind::Model => SubagentStepKind::Model,
+                    StepKind::ToolOutput => SubagentStepKind::ToolOutput,
+                },
+                at: step
+                    .at
+                    .as_ref()
+                    .and_then(|at| serde_json::from_value(Value::String(at.clone())).ok()),
+                model: step.model.clone(),
+                text: step.text.clone(),
+                tools: (!step.tools.is_empty()).then(|| step.tools.clone()),
+                error: step.error.then_some(true),
+            };
+            let Ok(bytes) = serde_json::to_vec(&kept) else {
+                truncated = true;
+                continue;
+            };
+            if total + bytes.len() + 1 > MAX_ACTIVITY_BYTES {
+                truncated = true;
+                break;
+            }
+            total += bytes.len() + 1;
+            steps.push(kept);
+        }
+        if steps.len() < self.steps.len() {
+            truncated = true;
+        }
+        steps.reverse();
+        goat2_contracts::SubagentActivity { steps, truncated }
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +325,14 @@ mod tests {
             ]
         );
         assert_eq!(transcript.steps[1].tools, ["run_command"]);
+        let activity = transcript.activity();
+        assert!(!activity.truncated);
+        let wire = serde_json::to_value(&activity).unwrap();
+        assert_eq!(wire["steps"][1]["kind"], "model");
+        assert_eq!(wire["steps"][1]["tools"], json!(["run_command"]));
+        assert_eq!(wire["steps"][1]["model"], "gemini-4-neon-high");
+        assert_eq!(wire["steps"][2]["kind"], "tool_output");
+        assert!(wire["steps"][0].get("error").is_none());
         assert!(!transcript.truncated);
         let shown = format!("{transcript:?}");
         for hidden in [
@@ -356,29 +390,22 @@ mod tests {
         let heavy: Vec<Value> = (0..MAX_STEPS)
             .map(|n| json!({"type":"GENERIC", "content":format!("{n} {}", "z".repeat(8000))}))
             .collect();
-        let heavy = parse_transcript(&lines(&heavy));
+        let heavy = parse_transcript(&lines(&heavy)).activity();
         assert!(heavy.truncated);
         assert!(heavy.steps.len() < MAX_STEPS && !heavy.steps.is_empty());
         assert!(
             heavy
                 .steps
                 .last()
-                .unwrap()
-                .text
-                .as_deref()
+                .and_then(|s| s.text.as_deref())
                 .unwrap()
                 .starts_with(&format!("{} ", MAX_STEPS - 1))
         );
-        let serialized: usize = heavy
-            .steps
-            .iter()
-            .map(|s| {
-                serde_json::to_string(&json!({"kind":"tool_output", "at":s.at, "text":s.text}))
-                    .unwrap()
-                    .len()
-            })
-            .sum();
-        assert!(serialized <= MAX_ACTIVITY_BYTES, "{serialized}");
+        // The contract's own serializer accepts it (it refuses anything over the bound).
+        let bytes = serde_json::to_vec(&heavy).expect("within the contract bound");
+        assert!(bytes.len() <= MAX_ACTIVITY_BYTES);
+        let round: goat2_contracts::SubagentActivity = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(round, heavy);
         // A model that only called tools: its last text is the answer.
         let only_tools = parse_transcript(&lines(&[
             json!({"type":"PLANNER_RESPONSE", "content":"working", "tool_calls":[{"name":"x"}]}),

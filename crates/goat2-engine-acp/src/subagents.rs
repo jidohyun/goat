@@ -163,6 +163,16 @@ fn nonempty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+/// The contract's rule for a subagent's one-line names (C5-40 `valid_name`): nonblank, at most
+/// `max` UTF-16 units, no control or line-separator characters.
+fn contract_name(value: &str, max: usize) -> bool {
+    !value.trim().is_empty()
+        && value.encode_utf16().count() <= max
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 fn is_generic_child_tool_label(label: &str) -> bool {
     matches!(
         label,
@@ -651,9 +661,16 @@ impl SubagentTracker {
                 driver: self.driver.clone(),
                 provider_instance_id: self.provider_instance_id.clone(),
                 child_thread_id: None,
-                child_session_id: None,
-                model: None,
-                duration_ms: None,
+                // G25 2C (C5-40): the agent's own child session and the child's model, when they
+                // fit the contract's one-line bounds; a finished run's length.
+                child_session_id: subagent
+                    .child_session_id
+                    .clone()
+                    .filter(|id| contract_name(id, 256)),
+                model: subagent.model.clone().filter(|m| contract_name(m, 200)),
+                duration_ms: completed
+                    .then(|| u64::try_from(now - subagent.started_ms).ok())
+                    .flatten(),
                 prompt: subagent.prompt.clone(),
                 progress,
                 result: subagent.result.clone(),
@@ -1176,6 +1193,19 @@ mod tests {
         assert_eq!(written[0].0, "turn-1");
         assert_eq!(written[0].1.status, TurnItemStatus::Completed);
         assert_eq!(result_of(&written[0].1).as_deref(), Some("found 2 bugs"));
+        // G25 2C: the item carries the agent's child session and the run's length, and the
+        // session can name the child for a transcript read (child id never taken from the item).
+        assert!(
+            matches!(&written[0].1.body, TurnItemBody::Subagent { child_session_id: Some(child), duration_ms: Some(_), .. } if child == "child-s"),
+            "{:?}",
+            written[0].1.body
+        );
+        assert_eq!(
+            tracker
+                .child_session_of_item(written[0].1.id.as_str())
+                .as_deref(),
+            Some("child-s")
+        );
         // The tool's own completion repeats the same status: nothing new is written.
         let done = json!({"sessionUpdate": "tool_call_update", "toolCallId": "toolu_1", "status": "completed"});
         assert_eq!(
@@ -1183,6 +1213,13 @@ mod tests {
             ToolRoute::Handled
         );
         assert_eq!(subagent_items(&out).len(), 1);
+        // Pruned once written: the finished child stays nameable for its transcript.
+        assert_eq!(
+            tracker
+                .child_session_of_item("turn-1:subagent:toolu_1")
+                .as_deref(),
+            Some("child-s")
+        );
 
         // On ACP v1 the same call is an ordinary tool (v1 adapter.ts:465-468).
         let mut v1 = SubagentTracker::default();

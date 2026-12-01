@@ -2848,6 +2848,37 @@ impl EngineSession for AcpSession {
         self.shared.pgid.get().copied()
     }
 
+    /// G25 2C: the child session comes from this session's own subagent state (never from a
+    /// stored item); the flavor reads its transcript off the runtime, outside the state lock.
+    async fn read_subagent_detail(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<goat2_engine_api::SubagentDetail>, EngineError> {
+        let child = self
+            .shared
+            .state
+            .lock()
+            .expect("state")
+            .subagents
+            .child_session_of_item(item_id);
+        let Some(child) = child else {
+            return Ok(None);
+        };
+        let flavor = Arc::clone(&self.shared.flavor);
+        let transcript = tokio::task::spawn_blocking(move || flavor.subagent_transcript(&child))
+            .await
+            .ok()
+            .flatten();
+        Ok(
+            transcript.map(|transcript| goat2_engine_api::SubagentDetail {
+                activity: transcript.activity(),
+                result: transcript.final_response.clone(),
+                model: transcript.model.clone(),
+                duration_ms: transcript.duration_ms,
+            }),
+        )
+    }
+
     async fn shutdown(&self) {
         self.shared.stop("shutdown".into()).await;
     }
@@ -3108,6 +3139,16 @@ impl EngineSession for SigninPending {
 
     fn process_group_id(&self) -> Option<i32> {
         self.live().and_then(|live| live.process_group_id())
+    }
+
+    async fn read_subagent_detail(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<goat2_engine_api::SubagentDetail>, EngineError> {
+        match self.live() {
+            Some(live) => live.read_subagent_detail(item_id).await,
+            None => Ok(None),
+        }
     }
 
     async fn shutdown(&self) {
