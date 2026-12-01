@@ -26,12 +26,14 @@ use crate::items::parse_rfc3339_ms;
 pub const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// The most steps a transcript yields (the newest are kept).
 pub const MAX_STEPS: usize = 200;
-/// The longest text one step keeps.
+/// The longest text one step keeps, in UTF-16 units (the contract's `SubagentStep.text` bound).
 pub const MAX_TEXT_CHARS: usize = 4096;
 /// The most tool names one step keeps, and the longest one.
 pub const MAX_TOOLS: usize = 16;
 pub const MAX_NAME_CHARS: usize = 200;
-const CUT_MARKER: &str = "\n… cut";
+/// The most the kept steps may weigh together (serialized), newest kept (C5-40's bound).
+pub const MAX_ACTIVITY_BYTES: usize = 256 * 1024;
+const CUT_MARKER: &str = goat2_contracts::limits::TOOL_OUTPUT_TRUNCATED_MARKER;
 
 /// What a step is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,14 +124,31 @@ pub fn read_transcript(path: &Path) -> std::io::Result<SubagentTranscript> {
     Ok(transcript)
 }
 
+/// `text` cut to at most `max` UTF-16 units, the marker included when it is cut.
 fn bounded(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if text.encode_utf16().count() <= max {
         return text.to_owned();
     }
-    let keep = max.saturating_sub(CUT_MARKER.chars().count());
-    let mut out: String = text.chars().take(keep).collect();
+    let budget = max.saturating_sub(CUT_MARKER.encode_utf16().count());
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        used += c.len_utf16();
+        if used > budget {
+            break;
+        }
+        out.push(c);
+    }
     out.push_str(CUT_MARKER);
     out
+}
+
+/// What one step weighs serialized (a close upper estimate: texts plus field overhead).
+fn weight(step: &TranscriptStep) -> usize {
+    128 + step.at.as_ref().map_or(0, String::len)
+        + step.model.as_ref().map_or(0, String::len)
+        + step.text.as_ref().map_or(0, |t| t.len() * 2)
+        + step.tools.iter().map(|t| t.len() + 4).sum::<usize>()
 }
 
 fn kept_text(value: Option<&Value>) -> Option<String> {
@@ -140,7 +159,8 @@ fn kept_text(value: Option<&Value>) -> Option<String> {
 fn one_line(value: Option<&Value>) -> Option<String> {
     let text = value?.as_str()?.trim();
     (!text.is_empty() && !text.contains(['\n', '\r']))
-        .then(|| text.chars().take(MAX_NAME_CHARS).collect())
+        .then(|| text.to_owned())
+        .filter(|t| t.encode_utf16().count() <= MAX_NAME_CHARS)
 }
 
 /// Parse transcript lines; a line that is not a JSON object is skipped.
@@ -207,6 +227,20 @@ pub fn parse_transcript(bytes: &[u8]) -> SubagentTranscript {
         transcript.steps.drain(..extra);
         transcript.truncated = true;
     }
+    // Newest first until the next older step would go over the total.
+    let mut total = 0;
+    let mut keep_from = transcript.steps.len();
+    for (index, step) in transcript.steps.iter().enumerate().rev() {
+        total += weight(step);
+        if total > MAX_ACTIVITY_BYTES {
+            break;
+        }
+        keep_from = index;
+    }
+    if keep_from > 0 {
+        transcript.steps.drain(..keep_from);
+        transcript.truncated = true;
+    }
     transcript.final_response = final_without_tools.or(last_model_text);
     transcript.duration_ms = first_ms
         .zip(last_ms)
@@ -248,7 +282,8 @@ mod tests {
     fn a_run_yields_steps_model_duration_and_final_answer() {
         let transcript = parse_transcript(&lines(&run()));
         assert_eq!(transcript.model.as_deref(), Some("gemini-4-neon-high"));
-        assert_eq!(transcript.duration_ms, Some(119_000));
+        // First to last step, the instructions' step included.
+        assert_eq!(transcript.duration_ms, Some(120_000));
         assert_eq!(
             transcript.final_response.as_deref(),
             Some("The failing test is a.")
@@ -302,8 +337,48 @@ mod tests {
             json!({"type":"GENERIC", "content":"x".repeat(10_000)}),
         ]));
         let text = long.steps[0].text.as_deref().unwrap();
-        assert_eq!(text.chars().count(), MAX_TEXT_CHARS);
+        assert_eq!(text.encode_utf16().count(), MAX_TEXT_CHARS);
         assert!(text.ends_with(CUT_MARKER));
+        // Astral characters count two UTF-16 units each.
+        let wide = parse_transcript(&lines(&[
+            json!({"type":"GENERIC", "content":"😀".repeat(5000)}),
+        ]));
+        assert!(
+            wide.steps[0]
+                .text
+                .as_deref()
+                .unwrap()
+                .encode_utf16()
+                .count()
+                <= MAX_TEXT_CHARS
+        );
+        // Long texts in every step: the newest steps that fit in the total are kept.
+        let heavy: Vec<Value> = (0..MAX_STEPS)
+            .map(|n| json!({"type":"GENERIC", "content":format!("{n} {}", "z".repeat(8000))}))
+            .collect();
+        let heavy = parse_transcript(&lines(&heavy));
+        assert!(heavy.truncated);
+        assert!(heavy.steps.len() < MAX_STEPS && !heavy.steps.is_empty());
+        assert!(
+            heavy
+                .steps
+                .last()
+                .unwrap()
+                .text
+                .as_deref()
+                .unwrap()
+                .starts_with(&format!("{} ", MAX_STEPS - 1))
+        );
+        let serialized: usize = heavy
+            .steps
+            .iter()
+            .map(|s| {
+                serde_json::to_string(&json!({"kind":"tool_output", "at":s.at, "text":s.text}))
+                    .unwrap()
+                    .len()
+            })
+            .sum();
+        assert!(serialized <= MAX_ACTIVITY_BYTES, "{serialized}");
         // A model that only called tools: its last text is the answer.
         let only_tools = parse_transcript(&lines(&[
             json!({"type":"PLANNER_RESPONSE", "content":"working", "tool_calls":[{"name":"x"}]}),
