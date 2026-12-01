@@ -1067,3 +1067,5 @@ export declare const WorkspaceRestoreBanner: ComponentType<{ threadId: string; w
 export declare const V1WorktreeCleanupNotice: ComponentType;
 export declare const V1WorktreeCleanupPreviewPanel: ComponentType;
 export declare const V1WorktreeSettingsSection: ComponentType;
+
+export declare function installDiskUsagePort(port: { watch: (cb: (status: import("../../../host/hostStatus").HostStatus | null) => void) => () => void } | null): void;

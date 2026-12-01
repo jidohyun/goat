@@ -261,3 +261,5 @@ export { useThreadWorkspaceStatus, workspaceUnavailable } from "../../components
 export { Goat2WorktreeCleanupPreviewPanel as V1WorktreeCleanupPreviewPanel } from "./worktreeCleanup";
 export { WorktreeCleanupNotice as V1WorktreeCleanupNotice } from "../../components/WorktreeCleanupNotice";
 export { V1WorktreeSettingsSection } from "./WorktreeSettingsSection";
+
+export { installDiskUsagePort } from "./diskUsage";

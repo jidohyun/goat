@@ -70,6 +70,7 @@ export function useSettingsScope(): SettingsScopeValue {
           label: GOAT2_ENVIRONMENT_LABEL,
           platform: goat2Platform(),
           capabilities: {
+            storageUsage: true,
             modelCatalogRefresh: true,
             projectProviderInstanceOverrides: false,
             providerInstancePreconditions: false,
