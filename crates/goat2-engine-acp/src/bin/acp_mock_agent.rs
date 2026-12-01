@@ -1219,7 +1219,7 @@ fn main() {
             .enable_all()
             .build()
             .unwrap();
-        let _ = runtime.block_on(goat2_acp_mcp_bridge::run_stdio_bridge(
+        let _ = runtime.block_on(goat2_engine_acp::mcp::run_stdio_bridge(
             endpoint,
             authorization,
             tokio::io::stdin(),
