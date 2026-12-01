@@ -65,6 +65,7 @@ export function DiskUsageSection() {
               ? settingsScopeEnvironmentLabel(environment, connectedEnvironments)
               : null
           }
+          scanAvailable={environment.serverConfig?.environment.capabilities.storageScan !== false}
         />
       ))}
     </SettingsSection>
@@ -76,6 +77,7 @@ const LEVEL_BADGE = { ok: null, elevated: "warning", critical: "error" } as cons
 function EnvironmentDiskUsage(props: {
   readonly environmentId: EnvironmentId;
   readonly label: string | null;
+  readonly scanAvailable: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -129,11 +131,19 @@ function EnvironmentDiskUsage(props: {
           </span>
         }
         control={
-          <Button variant="outline" size="xs" disabled={scanning} onClick={() => void rescan()}>
-            {scanning ? gt("Scanning…") : gt("Scan again")}
-          </Button>
+          props.scanAvailable ? (
+            <Button variant="outline" size="xs" disabled={scanning} onClick={() => void rescan()}>
+              {scanning ? gt("Scanning…") : gt("Scan again")}
+            </Button>
+          ) : undefined
         }
       />
+      {!props.scanAvailable ? (
+        <SettingsRow
+          title={prefix + gt("GOAT folders")}
+          description={gt("Storage scanning is not available on this host yet.")}
+        />
+      ) : (
       <SettingsRow
         title={prefix + gt("GOAT folders")}
         description={
@@ -194,6 +204,7 @@ function EnvironmentDiskUsage(props: {
           </div>
         )}
       </SettingsRow>
+      )}
       {cleaning && report !== null && (
         <StorageCleanupDialog
           environmentId={props.environmentId}

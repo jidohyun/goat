@@ -26,7 +26,11 @@ for (const theme of ["light", "dark"] as const) {
       await expect.poll(() => host.textContent).toContain("Running low");
       expect(host.textContent).toContain("18.6 GB free of 93.1 GB");
       expect(host.textContent).toContain("GOAT folders");
-      expect(host.textContent).toContain("Could not load the last scan.");
+      expect(host.textContent).toContain("Storage scanning is not available on this host yet.");
+      // No control that can only fail (owner rule "no lying controls"): no Scan again, no Clean up.
+      expect(host.textContent).not.toContain("Scan again");
+      expect(host.textContent).not.toContain("Clean up");
+      expect(host.textContent).not.toContain("Could not load the last scan.");
       await page.screenshot({ element: host, path: `../../../../../../.vitest/disk-usage-${theme}.png` });
       const fake = (window as Window & { __goat2Fake?: FakeHost }).__goat2Fake;
       if (!fake) throw new Error("Missing fake host");

@@ -315,6 +315,7 @@ export interface Goat2ServerConfig {
     /** v1 ServerCapabilities the provider screens read; GOAT 2 has no project overrides or write preconditions. */
     readonly capabilities: {
       readonly storageUsage?: boolean;
+      readonly storageScan?: boolean;
       readonly modelCatalogRefresh: boolean;
       readonly projectProviderInstanceOverrides: boolean;
       readonly providerInstancePreconditions: boolean;

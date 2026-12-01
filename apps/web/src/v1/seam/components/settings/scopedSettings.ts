@@ -14,7 +14,7 @@ export interface ScopedSettingsEnvironment {
   readonly serverConfig: {
     readonly settings: ServerSettings;
     readonly environment: {
-      readonly capabilities: { readonly projectSettingsOverrides?: boolean | undefined; readonly storageUsage?: boolean };
+      readonly capabilities: { readonly projectSettingsOverrides?: boolean | undefined; readonly storageUsage?: boolean; readonly storageScan?: boolean };
     };
   } | null;
 }
