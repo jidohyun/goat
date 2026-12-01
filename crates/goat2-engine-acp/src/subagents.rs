@@ -150,7 +150,14 @@ pub struct SubagentTracker {
     child_states: HashMap<String, (TurnItemStatus, Option<String>)>,
     /// Delegations seen before their Agent/Task tool: tool id -> child session.
     delegations: HashMap<String, String>,
+    /// Finished subagents' item ids and child sessions, newest last (G25 2C): the child's
+    /// transcript stays readable after the subagent itself is dropped. At most
+    /// [MAX_FINISHED_CHILDREN].
+    finished_children: std::collections::VecDeque<(String, String)>,
 }
+
+/// Finished subagents whose child session a session keeps for transcript reads.
+pub const MAX_FINISHED_CHILDREN: usize = 256;
 
 fn nonempty(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
@@ -423,9 +430,47 @@ impl SubagentTracker {
     /// `context.subagents` belongs to one turn and its carryover is replaced, round 7 part 3.5).
     /// Only called with no turn running.
     fn prune(&mut self) {
-        self.subagents.retain(|s| {
-            !(is_terminal(s.status.clone()) && (s.written == Some(s.status.clone()) || s.quiet))
-        });
+        let mut kept = Vec::with_capacity(self.subagents.len());
+        for s in std::mem::take(&mut self.subagents) {
+            let done =
+                is_terminal(s.status.clone()) && (s.written == Some(s.status.clone()) || s.quiet);
+            if !done {
+                kept.push(s);
+                continue;
+            }
+            if let Some(child) = s.child_session_id.clone() {
+                let item = Self::item_id_of(&s);
+                self.finished_children.retain(|(id, _)| *id != item);
+                if self.finished_children.len() >= MAX_FINISHED_CHILDREN {
+                    self.finished_children.pop_front();
+                }
+                self.finished_children.push_back((item, child));
+            }
+        }
+        self.subagents = kept;
+    }
+
+    fn item_id_of(subagent: &Subagent) -> String {
+        format!(
+            "{}:subagent:{}",
+            subagent.owner_turn_id, subagent.native_task_id
+        )
+    }
+
+    /// The child session of the subagent item `item_id` (running or finished), as this session saw
+    /// it: never taken from a stored item (G25 2C).
+    pub fn child_session_of_item(&self, item_id: &str) -> Option<String> {
+        self.subagents
+            .iter()
+            .find(|s| Self::item_id_of(s) == item_id)
+            .and_then(|s| s.child_session_id.clone())
+            .or_else(|| {
+                self.finished_children
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| id == item_id)
+                    .map(|(_, child)| child.clone())
+            })
     }
 
     /// Bind a child session; replays what it sent before (v1 :1957-1991). Returns any stashed
@@ -581,10 +626,7 @@ impl SubagentTracker {
                 .or_else(|| nonempty(&subagent.assistant_text))
         };
         TurnItem {
-            id: ItemId::new(format!(
-                "{}:subagent:{}",
-                subagent.owner_turn_id, subagent.native_task_id
-            )),
+            id: ItemId::new(Self::item_id_of(subagent)),
             thread_id: self.thread_id.clone().unwrap_or_else(|| ThreadId::new("")),
             run_id: None,
             provider_thread_id: Some(self.session_id.clone()),
