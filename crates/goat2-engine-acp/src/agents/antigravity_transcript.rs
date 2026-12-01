@@ -231,6 +231,29 @@ pub fn parse_transcript(bytes: &[u8]) -> SubagentTranscript {
 }
 
 impl SubagentTranscript {
+    /// Every kept text and the final answer through `scrub` (the session's own secrets, which the
+    /// shared ruleset cannot know: its GOAT MCP token, the instance home), then cut again to the
+    /// text bound (a replacement can be longer than what it replaced).
+    pub fn scrub(&mut self, scrub: impl Fn(&str) -> String) {
+        // A name either changes is dropped (no model or tool is named by a secret).
+        let name = |value: &mut Option<String>| {
+            if value.as_deref().is_some_and(|v| scrub(v) != v) {
+                *value = None;
+            }
+        };
+        for step in &mut self.steps {
+            if let Some(text) = &mut step.text {
+                *text = bounded(&scrub(text), MAX_TEXT_CHARS);
+            }
+            name(&mut step.model);
+            step.tools.retain(|tool| scrub(tool) == *tool);
+        }
+        if let Some(text) = &mut self.final_response {
+            *text = bounded(&scrub(text), MAX_TEXT_CHARS);
+        }
+        name(&mut self.model);
+    }
+
     /// The contract's reply-only activity (C5-40): the newest steps that fit in
     /// [MAX_ACTIVITY_BYTES] serialized, oldest first; \`truncated\` when any step or byte was left out.
     pub fn activity(&self) -> goat2_contracts::SubagentActivity {
@@ -458,5 +481,37 @@ mod tests {
         assert!(transcript.truncated);
         assert_eq!(transcript.final_response.as_deref(), Some("last answer"));
         assert!(transcript.steps.len() <= MAX_STEPS);
+    }
+
+    #[test]
+    fn the_sessions_own_token_and_home_never_reach_the_activity() {
+        // Review P1 (cc-03): GOAT's MCP token is 64 bare hex characters, which the shared ruleset
+        // does not catch; the session's own redaction must.
+        let token = "a1".repeat(32);
+        let home = "/Users/someone/.goat2-dev/providers/antigravity/abc";
+        let redaction = crate::tool_redaction::ToolRedaction::new(&token, Some(Path::new(home)));
+        let mut transcript = parse_transcript(&lines(&[
+            json!({"type":"GENERIC", "content":format!("{token}")}),
+            json!({"type":"GENERIC", "content":format!("x-goat-token: {token}")}),
+            json!({"type":"GENERIC", "content":format!("config at {home}/antigravity-acp/mcp.json")}),
+            json!({"type":"PLANNER_RESPONSE", "model":format!("m-{token}"), "content":format!("done {token}"),
+                   "tool_calls":[{"name":format!("t{token}")}, {"name":"run_command"}]}),
+        ]));
+        // Fail-before: the shared ruleset alone leaves them in.
+        assert!(
+            serde_json::to_string(&transcript.activity())
+                .unwrap()
+                .contains(&token)
+        );
+        transcript.scrub(|text| redaction.replace_all(text));
+        let activity = serde_json::to_string(&transcript.activity()).unwrap();
+        let answer = transcript.final_response.clone().unwrap();
+        for leaked in [token.as_str(), home] {
+            assert!(!activity.contains(leaked), "{activity}");
+            assert!(!answer.contains(leaked), "{answer}");
+        }
+        assert_eq!(transcript.model, None);
+        assert_eq!(transcript.steps[3].tools, ["run_command"]);
+        assert!(activity.contains(crate::tool_redaction::REDACTED_CREDENTIAL));
     }
 }
