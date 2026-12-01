@@ -10,6 +10,7 @@ mod card_forward;
 pub mod commands;
 pub(crate) mod fork;
 pub mod inbox_feed;
+pub mod instructions;
 pub mod mcp_ops;
 pub mod sched;
 pub mod settle;
@@ -438,6 +439,9 @@ pub(crate) struct Inner {
     pub opts: HostOptions,
     /// The latest storage cleanup report (P5-W, C5-37; worktree/storage.rs).
     pub storage_cleanup: crate::worktree::storage::StorageCleanup,
+    /// The worktree snapshot ledger (worktree/snapshot.rs): one per host, so its lock covers every
+    /// writer of `<data dir>/worktree-snapshots.json`.
+    pub worktree_snapshots: crate::worktree::snapshot::SnapshotStore,
     pub store: Arc<dyn ThreadStore>,
     /// Title generations at once (thread_actions/title.rs): one, apart from the run start slots
     /// so a slow title never holds up a thread's start.
@@ -744,6 +748,7 @@ impl Host {
         let host = Self {
             inner: Arc::new(Inner {
                 storage_cleanup: Default::default(),
+                worktree_snapshots: crate::worktree::snapshot::SnapshotStore::new(&opts.data_dir),
                 title_jobs: Arc::new(tokio::sync::Semaphore::new(1)),
                 title_running: Mutex::new(Default::default()),
                 sched: Scheduler::new(opts.max_runs, opts.max_starts),
@@ -850,6 +855,12 @@ impl Host {
             }),
         };
         card_forward::spawn(&host.inner);
+        // host_status.screenRelayReady follows the desktop's attachment (P3-S). The hook holds the
+        // scheduler only, never the host (tests take the host's inner with Arc::get_mut).
+        let sched = host.inner.sched.clone();
+        host.inner
+            .screen_relay
+            .set_on_change(Box::new(move || sched.touch()));
         Ok(host)
     }
 
@@ -1660,6 +1671,8 @@ impl Host {
     ) -> StoreResult<Appended> {
         // Lane A syncs send-boundary batches (run.started) before append returns.
         let _ = durable;
+        // Before sealing, so a long output moved to blobs/ is clean too.
+        crate::secrets::redact_tool_outputs(&mut events);
         let sealed = self.seal_tool_outputs(&mut events);
         let order = self.publish_order(id);
         let _ordered = order.lock().expect("publish order");
@@ -1703,6 +1716,7 @@ impl Host {
         expected: &ThreadCursor,
         mut events: Vec<LogEvent>,
     ) -> StoreResult<Option<Appended>> {
+        crate::secrets::redact_tool_outputs(&mut events);
         let sealed = self.seal_tool_outputs(&mut events);
         let order = self.publish_order(id);
         let _ordered = order.lock().expect("publish order");
@@ -1728,6 +1742,7 @@ impl Host {
         let _publication = self.inner.approval_values.publication();
         let mut safe_build = |card: &goat2_contracts::ThreadCard| {
             let mut events = build(card);
+            crate::secrets::redact_tool_outputs(&mut events);
             self.redact_approval_events(&mut events);
             events
         };
@@ -2949,12 +2964,17 @@ mod phone_invite_tests;
 mod shutdown_tests {
     use super::*;
 
+    /// Safety bound for waits on a paused cleanup. The cleanup in these tests stays paused until
+    /// the test releases it, so an operation that waited on it would never finish: a long bound
+    /// still proves it does not wait, without failing on a loaded machine's scheduling delay.
+    const PAUSED_BOUND: Duration = Duration::from_secs(60);
+
     #[tokio::test]
     async fn stalled_orphan_cleanup_does_not_block_send_input() {
         use crate::api::WsHost;
         use crate::worktree::wiring::{
             ForkAdmission, StoredLaunch,
-            test_hooks::{CLAIM_PAUSES, CLAIM_WAIT_READY, Pause},
+            test_hooks::{CLAIM_PAUSES, CLAIM_WAIT_READY, GIT_DEADLINES, Pause},
         };
         use sha2::{Digest, Sha256};
         let dir = tempfile::tempdir().unwrap();
@@ -3032,14 +3052,14 @@ mod shutdown_tests {
             &StoredLaunch {
                 strategy,
                 extras: crate::worktree::prepare::PrepareExtras {
-                    carry_snapshot: Some(reference),
+                    carry_snapshot: Some(reference.clone()),
                     carry_snapshot_oid: Some(oid.clone()),
                 },
                 planned_branch: None,
                 created: None,
                 fork_admission: Some(ForkAdmission {
                     created: orphan_created,
-                    source_root: repo,
+                    source_root: repo.clone(),
                     snapshot_oid: Some(oid),
                 }),
             },
@@ -3073,12 +3093,16 @@ mod shutdown_tests {
             .lock()
             .unwrap()
             .insert(dir.path().to_path_buf(), pause.clone());
+        GIT_DEADLINES
+            .lock()
+            .unwrap()
+            .insert(dir.path().to_path_buf(), Duration::from_secs(120));
         host.start(&[]).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(10), pause.ready.notified())
+        tokio::time::timeout(PAUSED_BOUND, pause.ready.notified())
             .await
             .expect("cleanup reached stalled git boundary");
         let frame = serde_json::from_value(serde_json::json!({"type":"send_input", "reqId":"r", "clientRequestId":"independent-send", "threadId":source, "text":"hello", "mode":"followup"})).unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(2), host.command(frame)).await;
+        let result = tokio::time::timeout(PAUSED_BOUND, host.command(frame)).await;
         assert!(result.is_ok(), "send_input waited on stalled cleanup");
         assert!(result.unwrap().is_ok());
         let waiting_ready = Arc::new(tokio::sync::Notify::new());
@@ -3091,18 +3115,37 @@ mod shutdown_tests {
             let host = host.clone();
             tokio::spawn(async move { host.command(request).await })
         };
-        tokio::time::timeout(Duration::from_secs(10), waiting_ready.notified())
+        tokio::time::timeout(PAUSED_BOUND, waiting_ready.notified())
             .await
             .expect("same-key fork waits for cleanup");
         assert!(!fork.is_finished());
         pause.release.notify_one();
-        let reply = tokio::time::timeout(Duration::from_secs(10), fork)
+        tokio::time::timeout(PAUSED_BOUND, async {
+            loop {
+                if !launch_path.exists() {
+                    let status = tokio::process::Command::new("git")
+                        .current_dir(&repo)
+                        .args(["rev-parse", "--verify", "--end-of-options", &reference])
+                        .output()
+                        .await
+                        .expect("inspect snapshot ref");
+                    if !status.status.success() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("orphan launch and snapshot ref removed");
+        let reply = tokio::time::timeout(PAUSED_BOUND, fork)
             .await
             .expect("same-key fork is released")
             .unwrap();
         assert_eq!(reply.unwrap_err().reason, "not_available");
         assert!(host.inner.fork_cleanup_claims.lock().unwrap().is_empty());
         host.shutdown().await;
+        GIT_DEADLINES.lock().unwrap().remove(dir.path());
     }
 
     #[tokio::test]
@@ -3129,10 +3172,10 @@ mod shutdown_tests {
             let host = host.clone();
             tokio::spawn(async move { host.start(&[]).await })
         };
-        tokio::time::timeout(Duration::from_secs(10), pause.ready.notified())
+        tokio::time::timeout(PAUSED_BOUND, pause.ready.notified())
             .await
             .expect("cleanup entered");
-        tokio::time::timeout(Duration::from_secs(2), starting)
+        tokio::time::timeout(PAUSED_BOUND, starting)
             .await
             .expect("startup does not wait for cleanup")
             .unwrap()

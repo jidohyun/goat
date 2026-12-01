@@ -617,7 +617,9 @@ fn redact_error(redact: &Redactor, error: EngineError) -> EngineError {
 
 /// GOAT's instructions go into Codex's developer instructions (its system slot) on thread/start
 /// and thread/resume. Codex has a system slot, so a first-message preamble goes there too.
-fn developer_instructions(spec: &SessionSpec) -> Option<String> {
+/// GOAT's instruction text for this session (the host's appended system prompt and first-message
+/// preamble), sent as turn/start additionalContext (crate::context).
+fn goat_instructions(spec: &SessionSpec) -> Option<String> {
     let parts: Vec<&str> = spec
         .instructions
         .iter()
@@ -711,6 +713,8 @@ async fn start_launched(
         options,
         spec_thread: spec.thread_id.clone(),
         cwd: spec.engine.cwd.clone(),
+        context: goat_instructions(&spec)
+            .and_then(|text| crate::context::additional_context(&text)),
         process_generation: spec.process_generation,
         codex_thread: codex_thread_id.clone(),
         runtime_mode: spec.engine.runtime_mode,
@@ -814,6 +818,9 @@ fn filter_external_mcp_servers(
             || server
                 .provider_name
                 .eq_ignore_ascii_case(crate::protocol::client::GOAT_MCP_SERVER)
+            || server
+                .provider_name
+                .eq_ignore_ascii_case(crate::protocol::client::GOAT_DIRECT_MCP_SERVER)
         {
             skipped.push(server.provider_name.clone());
             continue;
@@ -839,13 +846,18 @@ async fn open_thread(
     options: &CodexEngineOptions,
     spec: &SessionSpec,
 ) -> Result<(String, bool), (&'static str, String)> {
-    let _: Value = conn
+    let initialized: Value = conn
         .request(
             methods::INITIALIZE,
             &InitializeParams::goat(&options.client_version),
         )
         .await
         .map_err(|e| ("initialize", e.to_string()))?;
+    // The Codex version decides which subagent keys it accepts (v1 CodexAdapterV2.ts:951).
+    let codex_version = initialized
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .and_then(crate::probe::version_from_user_agent);
     conn.notify(methods::INITIALIZED, &Value::Null)
         .map_err(|e| ("initialized", e.to_string()))?;
     let external_mcp = if spec.external_mcp_servers.is_empty() {
@@ -884,10 +896,14 @@ async fn open_thread(
         cwd: spec.engine.cwd.clone(),
         approval_policy: None,
         sandbox: None,
-        developer_instructions: developer_instructions(spec),
+        // v1 never sets developerInstructions (model-catalog mode text overrides it): GOAT's
+        // instructions go with every turn as additionalContext (crate::context).
+        developer_instructions: None,
         goat_mcp: Some((spec.mcp.url.clone(), spec.mcp.bearer_token.clone())),
         thread_id: Some(spec.thread_id.to_string()),
         external_mcp,
+        native_subagent_limit: spec.native_subagent_limit,
+        codex_version,
     };
     let opened: ThreadOpenResponse = match &spec.resume {
         Some(engine_ref) => conn
@@ -1374,6 +1390,8 @@ struct Actor {
     options: CodexEngineOptions,
     spec_thread: ThreadId,
     cwd: String,
+    /// GOAT's instructions as turn/start additionalContext (crate::context), sent with every turn.
+    context: Option<Map<String, Value>>,
     process_generation: u64,
     codex_thread: String,
     runtime_mode: RuntimeMode,
@@ -1821,6 +1839,7 @@ impl Actor {
             &selection.model,
             effort.as_deref(),
         ));
+        params.additional_context = self.context.clone();
         let attempt = dispatch.attempt;
         let conn = self.conn.clone();
         let internal = self.internal.clone();
@@ -3367,6 +3386,7 @@ mod external_mcp_tests {
             instructions: None,
             instance: None,
             external_mcp_servers: servers,
+            native_subagent_limit: None,
         }
     }
 
@@ -3546,7 +3566,9 @@ mod external_mcp_tests {
                 "url": "http://127.0.0.1:4242/mcp",
                 "http_headers": {
                     "Authorization": "Bearer goat-session-token-0123456789"
-                }
+                },
+                "disabled_tools": ["goat_thread_wait", "goat_thread_start"],
+                "tool_timeout_sec": 3900
             }))
         );
     }

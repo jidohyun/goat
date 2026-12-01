@@ -118,7 +118,7 @@ mod tests {
             Effect::NotSent,
         );
         let s = Supervisor::with_app_engine(path(), Some(app.clone()));
-        let result = cell(&s, "t", "a", "await screen.list_apps()", false).await;
+        let result = cell(&s, "t", "a", "return await screen.list_apps()", false).await;
         assert_eq!(result.frame["value"], json!({"apps":[{"pid":42}]}));
         assert_eq!(app.calls().len(), 1);
         let deadline = app.calls()[0].ctx.deadline;
@@ -135,7 +135,7 @@ mod tests {
             Effect::NotSent,
         );
         let s = Supervisor::with_app_engine(path(), Some(app));
-        let result = cell(&s, "t", "a", "await screen.list_apps()", false).await;
+        let result = cell(&s, "t", "a", "return await screen.list_apps()", false).await;
         assert_eq!(result.frame["value"], json!({"v":"actual value","other":1}));
     }
     #[tokio::test]
@@ -144,7 +144,7 @@ mod tests {
         let app = Arc::new(FakeApp::new());
         app.set_not_ready("permission_missing", "Enable access.");
         let s = Supervisor::with_app_engine(path(), Some(app.clone()));
-        let result = cell(&s, "t", "a", "try { await screen.list_apps() } catch(e) { ({code:e.code, nextStep:e.nextStep, nothingSent:e.nothingSent}) }", false).await;
+        let result = cell(&s, "t", "a", "try { return await screen.list_apps() } catch(e) { return ({code:e.code, nextStep:e.nextStep, nothingSent:e.nothingSent}) }", false).await;
         assert_eq!(
             result.frame["value"],
             json!({"code":"permission_missing","nextStep":"Enable access.","nothingSent":true})
@@ -156,7 +156,7 @@ mod tests {
         use crate::screen::app_port::{AppMethod, fake::FakeApp};
         let app = Arc::new(FakeApp::new());
         let s = Supervisor::with_app_engine(path(), Some(app.clone()));
-        let result = cell(&s,"t","a", "await screen.list_apps(); let code; try { await screen.listTabs() } catch(e) { code=e.code } await screen.list_windows(); code",false).await;
+        let result = cell(&s,"t","a", "await screen.list_apps(); let code; try { await screen.listTabs() } catch(e) { code=e.code } await screen.list_windows(); return code",false).await;
         assert_eq!(result.frame["value"], "unavailable");
         assert_eq!(
             app.calls()
@@ -180,7 +180,7 @@ mod tests {
             &s,
             "t",
             "a",
-            "const a=await screen.app({window_id:7}); await a.bringToFront(); screen.debug=true; await a.getWindowState({baseObservationId:'obs',delivery:'background'}); 'ok'",
+            "const a=await screen.app({window_id:7}); await a.bringToFront(); screen.debug=true; await a.getWindowState({baseObservationId:'obs',delivery:'background'}); return 'ok'",
             false,
         )
         .await;
@@ -198,6 +198,38 @@ mod tests {
             json!({"baseObservationId":"obs","delivery":"background"})
         );
     }
+    #[test]
+    fn a_cells_action_label_names_what_its_calls_did() {
+        use super::super::{app_port::AppMethod, tabs::TabMethod};
+        use goat2_contracts::ScreenCellActionKind as K;
+        let label = |tabs: &[TabMethod], apps: &[AppMethod]| {
+            let mut actions = super::CellActions::default();
+            tabs.iter().for_each(|m| actions.note_tab(*m));
+            apps.iter().for_each(|m| actions.note_app(*m));
+            actions.kind()
+        };
+        assert_eq!(label(&[], &[]), K::Observe);
+        // The Dev smoke's cell: open a tab, read its title, close it.
+        assert_eq!(
+            label(
+                &[TabMethod::Open, TabMethod::Observe, TabMethod::Close],
+                &[]
+            ),
+            K::Open
+        );
+        assert_eq!(
+            label(&[], &[AppMethod::BindApp, AppMethod::Screenshot]),
+            K::Observe
+        );
+        assert_eq!(label(&[], &[AppMethod::LaunchApp]), K::Launch);
+        assert_eq!(
+            label(&[], &[AppMethod::BindApp, AppMethod::Click]),
+            K::Input
+        );
+        assert_eq!(label(&[TabMethod::Back], &[]), K::Input);
+        assert_eq!(label(&[TabMethod::Open], &[AppMethod::TypeText]), K::Mixed);
+    }
+
     #[tokio::test]
     async fn app_error_receipts_and_landed_calls_are_conservative() {
         use crate::screen::app_port::{AppMethod, Effect, fake::FakeApp};
@@ -206,7 +238,7 @@ mod tests {
             app.fail(AppMethod::ListApps, "failed", effect);
         }
         let s = Supervisor::with_app_engine(path(), Some(app));
-        let result = cell(&s,"t","a", "const out=[]; for(let i=0;i<3;i++) { try { await screen.list_apps() } catch(e) { out.push(e.nothingSent) } } out",false).await;
+        let result = cell(&s,"t","a", "const out=[]; for(let i=0;i<3;i++) { try { await screen.list_apps() } catch(e) { out.push(e.nothingSent) } } return out",false).await;
         assert_eq!(result.frame["value"], json!([true, false, false]));
         assert_eq!(result.possibly_landed_call_ids, vec![2, 3]);
     }
@@ -230,14 +262,16 @@ mod tests {
     #[tokio::test]
     async fn reuses_resets_and_expires_once() {
         let s = Supervisor::with_idle(path(), Duration::from_millis(100));
-        cell(&s, "t", "a", "screen.state.a=5", false).await;
+        cell(&s, "t", "a", "return screen.state.a=5", false).await;
         assert_eq!(
-            cell(&s, "t", "b", "screen.state.a", false).await.frame["value"],
+            cell(&s, "t", "b", "return screen.state.a", false)
+                .await
+                .frame["value"],
             5
         );
-        let reset = cell(&s, "t", "c", "screen.state.a", true).await;
+        let reset = cell(&s, "t", "c", "return screen.state.a", true).await;
         assert!(reset.frame.get("value").is_none());
-        cell(&s, "t", "d", "screen.state.a=7", false).await;
+        cell(&s, "t", "d", "return screen.state.a=7", false).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if s.threads.lock().unwrap()["t"].state.lock().unwrap().lost {
@@ -248,10 +282,10 @@ mod tests {
         })
         .await
         .unwrap();
-        let result = cell(&s, "t", "e", "screen.state.a", false).await;
+        let result = cell(&s, "t", "e", "return screen.state.a", false).await;
         assert!(result.context_reset);
         assert!(result.frame.get("value").is_none());
-        assert!(!cell(&s, "t", "f", "1", false).await.context_reset);
+        assert!(!cell(&s, "t", "f", "return 1", false).await.context_reset);
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if s.threads.lock().unwrap()["t"].state.lock().unwrap().lost {
@@ -262,8 +296,8 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(!cell(&s, "t", "g", "1", true).await.context_reset);
-        assert!(!cell(&s, "t", "h", "1", false).await.context_reset);
+        assert!(!cell(&s, "t", "g", "return 1", true).await.context_reset);
+        assert!(!cell(&s, "t", "h", "return 1", false).await.context_reset);
     }
 
     #[tokio::test]
@@ -302,15 +336,19 @@ mod tests {
         let ticket = s.admit("waiting").unwrap();
         let s2 = s.clone();
         let waiting = tokio::spawn(async move {
-            s2.run(ticket, request("waiting", "screen.state.ran=true", false))
-                .await
+            s2.run(
+                ticket,
+                request("waiting", "return screen.state.ran=true", false),
+            )
+            .await
         });
         s.cancel("waiting");
         assert!(matches!(
             waiting.await.unwrap(),
             Err(SupervisorError::Stopped)
         ));
-        let mut next = Box::pin(s.run(s.admit("next").unwrap(), request("next", "2", false)));
+        let mut next =
+            Box::pin(s.run(s.admit("next").unwrap(), request("next", "return 2", false)));
         assert!(futures_util::poll!(next.as_mut()).is_pending());
         s.cancel("a");
         let completed = tokio::time::timeout(Duration::from_secs(10), next)
@@ -329,25 +367,33 @@ mod tests {
             ));
         }
         assert!(
-            cell(&s, "waiting", "after", "screen.state.ran", false)
+            cell(&s, "waiting", "after", "return screen.state.ran", false)
                 .await
                 .frame
                 .get("value")
                 .is_none()
         );
-        assert!(cell(&s, "a", "after", "1", false).await.context_reset);
-        assert!(!cell(&s, "a", "after2", "1", false).await.context_reset);
+        assert!(
+            cell(&s, "a", "after", "return 1", false)
+                .await
+                .context_reset
+        );
+        assert!(
+            !cell(&s, "a", "after2", "return 1", false)
+                .await
+                .context_reset
+        );
     }
 
     #[tokio::test]
     async fn queued_cell_gets_its_full_wall_budget() {
         let s = Supervisor::new(path());
-        cell(&s, "queued", "ready", "1", false).await;
+        cell(&s, "queued", "ready", "return 1", false).await;
         let mut permits = Vec::new();
         for _ in 0..CAPACITY {
             permits.push(s.slots.clone().acquire_owned().await.unwrap());
         }
-        let mut req = request("queued", "42", false);
+        let mut req = request("queued", "return 42", false);
         req.wall_ms = 200;
         let mut waiting = Box::pin(s.run(s.admit("queued").unwrap(), req));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
@@ -366,8 +412,14 @@ mod tests {
         for _ in 0..4 {
             permits.push(s.slots.clone().acquire_owned().await.unwrap());
         }
-        let mut first = Box::pin(s.run(s.admit("first").unwrap(), request("first", "1", false)));
-        let mut second = Box::pin(s.run(s.admit("second").unwrap(), request("second", "2", false)));
+        let mut first = Box::pin(s.run(
+            s.admit("first").unwrap(),
+            request("first", "return 1", false),
+        ));
+        let mut second = Box::pin(s.run(
+            s.admit("second").unwrap(),
+            request("second", "return 2", false),
+        ));
         // Poll in the reverse of admission order: admission defines FIFO.
         assert!(futures_util::poll!(second.as_mut()).is_pending());
         assert!(futures_util::poll!(first.as_mut()).is_pending());
@@ -386,12 +438,13 @@ mod tests {
     #[tokio::test]
     async fn child_expires_even_while_its_next_cell_waits() {
         let s = Supervisor::with_idle(path(), Duration::from_millis(100));
-        cell(&s, "t", "first", "screen.state.a=1", false).await;
+        cell(&s, "t", "first", "return screen.state.a=1", false).await;
         let mut permits = Vec::new();
         for _ in 0..4 {
             permits.push(s.slots.clone().acquire_owned().await.unwrap());
         }
-        let mut waiting = Box::pin(s.run(s.admit("t").unwrap(), request("waiting", "1", false)));
+        let mut waiting =
+            Box::pin(s.run(s.admit("t").unwrap(), request("waiting", "return 1", false)));
         assert!(futures_util::poll!(waiting.as_mut()).is_pending());
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -406,7 +459,11 @@ mod tests {
         s.cancel("t");
         assert!(matches!(waiting.await, Err(SupervisorError::Stopped)));
         drop(permits);
-        assert!(cell(&s, "t", "after", "1", false).await.context_reset);
+        assert!(
+            cell(&s, "t", "after", "return 1", false)
+                .await
+                .context_reset
+        );
     }
 
     #[tokio::test]
@@ -418,7 +475,7 @@ mod tests {
         }
         assert!(s.threads.lock().unwrap()["a"].state.lock().unwrap().lost);
         assert!(
-            cell(&s, "a", "again", "screen.state.saved", false)
+            cell(&s, "a", "again", "return screen.state.saved", false)
                 .await
                 .context_reset
         );
@@ -437,9 +494,9 @@ mod tests {
             cell(&s, thread, "first", "screen.state.saved=1", false).await;
         }
         let a = s.admit("a").unwrap();
-        cell(&s, "e", "new", "1", false).await;
+        cell(&s, "e", "new", "return 1", false).await;
         let result = s
-            .run(a, request("again", "screen.state.saved", false))
+            .run(a, request("again", "return screen.state.saved", false))
             .await
             .unwrap();
         assert_eq!(result.frame["value"], 1);
@@ -450,8 +507,8 @@ mod tests {
     #[tokio::test]
     async fn eviction_selects_another_child_after_oldest_is_taken() {
         let s = Arc::new(Supervisor::new(path()));
-        cell(&s, "a", "a", "1", false).await;
-        cell(&s, "b", "b", "1", false).await;
+        cell(&s, "a", "a", "return 1", false).await;
+        cell(&s, "b", "b", "return 1", false).await;
         let a = s.threads.lock().unwrap()["a"].clone();
         let (mut running, mut evicted) = {
             let mut a_state = a.state.lock().unwrap();
@@ -489,7 +546,9 @@ mod tests {
             let ticket = s.admit("t").unwrap();
             let owner = s.clone();
             let mut task =
-                tokio::spawn(async move { owner.run(ticket, request("test", "1", false)).await });
+                tokio::spawn(
+                    async move { owner.run(ticket, request("test", "return 1", false)).await },
+                );
             // The fake proves it has started before the cancellation deadline is armed.
             tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
@@ -609,6 +668,7 @@ pub struct Ticket {
     thread_id: String,
     landed: Arc<Mutex<std::collections::BTreeSet<u64>>>,
     images: Arc<Mutex<Vec<super::app_port::AppImage>>>,
+    actions: Arc<Mutex<CellActions>>,
     thread: Arc<Thread>,
     cancel: watch::Receiver<u64>,
     owns_child: bool,
@@ -626,6 +686,55 @@ impl Ticket {
     /// whose imageRef the cell returned and drops the rest.
     pub fn images(&self) -> Arc<Mutex<Vec<super::app_port::AppImage>>> {
         self.images.clone()
+    }
+
+    /// What the cell's calls did, for its row's action label.
+    pub fn actions(&self) -> Arc<Mutex<CellActions>> {
+        self.actions.clone()
+    }
+}
+
+/// The kinds of call a cell made, for its ScreenCell row's fixed action label (no target, value
+/// or title): opening a page, launching an app, input, or only observing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CellActions {
+    pub open: bool,
+    pub launch: bool,
+    pub input: bool,
+}
+
+impl CellActions {
+    pub(super) fn note_tab(&mut self, method: super::tabs::TabMethod) {
+        use super::tabs::TabMethod::*;
+        match method {
+            Open | Navigate => self.open = true,
+            Back | Forward => self.input = true,
+            // Closing a tab ends what the cell opened; it is not input of its own.
+            Close | Observe | Logs => {}
+        }
+    }
+
+    pub(super) fn note_app(&mut self, method: super::app_port::AppMethod) {
+        use super::app_port::AppMethod::*;
+        match method {
+            LaunchApp => self.launch = true,
+            Click | RightClick | Hover | Drag | Scroll | TypeText | PressKey | SetValue
+            | SelectText | InvokeMenu => self.input = true,
+            ListApps | ListWindows | ListMenuBarExtras | BindApp | BringToFront | EndForeground
+            | GetWindowState | GetAccessibilityTree | VerifyState | Screenshot => {}
+        }
+    }
+
+    /// The row's label: the one kind it did, mixed for more than one, observe for none.
+    pub fn kind(self) -> goat2_contracts::ScreenCellActionKind {
+        use goat2_contracts::ScreenCellActionKind as K;
+        match (self.open, self.launch, self.input) {
+            (false, false, false) => K::Observe,
+            (true, false, false) => K::Open,
+            (false, true, false) => K::Launch,
+            (false, false, true) => K::Input,
+            _ => K::Mixed,
+        }
     }
 }
 
@@ -717,6 +826,7 @@ impl Supervisor {
             thread_id: thread_id.to_owned(),
             landed: Arc::default(),
             images: Arc::default(),
+            actions: Arc::default(),
             thread,
             cancel,
             owns_child: false,
@@ -846,7 +956,7 @@ impl Supervisor {
         let reset = request.reset;
         let result = tokio::select! { biased;
             _ = ticket.cancel.changed() => { child.kill().await; return Err(SupervisorError::Stopped); },
-            result = child.child().run_with_engine(request, &ticket.thread_id, self.app_engine.clone(), self.tab_port.clone(), ticket.thread.bindings.clone(), ticket.landed.clone(), ticket.images.clone()) => result,
+            result = child.child().run_with_engine(request, &ticket.thread_id, self.app_engine.clone(), self.tab_port.clone(), ticket.thread.bindings.clone(), ticket.landed.clone(), ticket.images.clone(), ticket.actions.clone()) => result,
         };
         let frame = result?;
         let expired = matches!(frame["status"].as_str(), Some("deadline" | "stopped"));

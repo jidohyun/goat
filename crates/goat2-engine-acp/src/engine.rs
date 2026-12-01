@@ -72,8 +72,8 @@ use crate::wire::{
     str_field, text_field,
 };
 
-type Conn = agent_client_protocol::v1::ConnectionTo<Agent>;
-type ValueResponder = Responder<Value, agent_client_protocol::V1>;
+type Conn = agent_client_protocol::ConnectionTo<Agent>;
+type ValueResponder = Responder<Value>;
 
 /// Finds the saved file of an attachment (the host knows the thread folder; v1
 /// `resolveAttachmentPath`).
@@ -113,6 +113,9 @@ impl Default for AcpTimeouts {
 /// v1 `ACP_DEFERRED_FINALIZE_DEBOUNCE` (deferredBackground.ts:45-47): Grok summaries can trail
 /// hydrated tools by over two seconds.
 pub const DEFERRED_FINALIZE_DEBOUNCE: Duration = Duration::from_millis(3000);
+
+/// The ACP version `initialize` offers (v1 AcpSessionRuntime.ts:1427).
+pub const OFFERED_PROTOCOL_VERSION: u16 = 2;
 
 /// Starts ACP agent processes for one flavor.
 #[derive(Clone)]
@@ -267,6 +270,9 @@ enum Pending {
         /// The tool this approval showed, with the session its call belongs to (P2-B). Re-checked
         /// against the driver's record before an accept is sent.
         identity: Option<PermissionIdentity>,
+        /// The turn of an `execute` approval: accepting it opens client terminals (v1
+        /// adapter.ts:5261-5269).
+        execute_turn: Option<String>,
     },
     Elicitation {
         responder: ValueResponder,
@@ -282,6 +288,31 @@ enum Pending {
 }
 
 /// The tool a pending approval showed (P2-B).
+/// v1 `AcpClientPolicyGrants` (clientPolicy.ts:352-373).
+#[derive(Default)]
+struct ExecuteGrants {
+    session: bool,
+    turn: Option<String>,
+}
+
+impl ExecuteGrants {
+    fn allows(&self, turn: Option<&str>) -> bool {
+        self.session || (turn.is_some() && self.turn.as_deref() == turn)
+    }
+}
+
+fn respond_terminal(
+    responder: ValueResponder,
+    result: Result<Value, crate::client_terminals::TerminalError>,
+) {
+    let _ = match result {
+        Ok(value) => responder.respond(value),
+        Err((code, message)) => {
+            responder.respond_with_error(agent_client_protocol::Error::new(code, message))
+        }
+    };
+}
+
 struct PermissionIdentity {
     /// The session the call belongs to (a subagent's for its own calls).
     session: String,
@@ -388,6 +419,10 @@ struct Shared {
     mcp_over_acp: OnceLock<Arc<crate::mcp_over_acp::McpOverAcp>>,
     /// The environment the agent process runs with (v1 `watchPromptOutcome` reads it).
     agent_env: AgentEnv,
+    /// The agent's client terminals, for flavors that use them (see [crate::client_terminals]).
+    terminals: Option<crate::client_terminals::ClientTerminals>,
+    /// Approved `execute` permissions that open client terminals under an asking policy.
+    execute_grants: Mutex<ExecuteGrants>,
     deferred_finalize: Duration,
     cwd: String,
     /// The agent program the session launched (v1 Grok runs `grok inspect` with it).
@@ -719,6 +754,11 @@ impl Shared {
                 .unread_tool_calls
                 .add(session.as_deref(), tool_call.as_deref());
         }
+        // v1 adapter.ts:4873-4879: a tool call's embedded terminal shows that terminal's output.
+        let resolved = self.terminals.as_ref().and_then(|terminals| {
+            crate::client_terminals::resolve_embedded_terminals(params, terminals)
+        });
+        let params = resolved.as_ref().unwrap_or(params);
         let Some(update) = params.get("update") else {
             return;
         };
@@ -939,6 +979,15 @@ impl Shared {
                     }
                 }
             }
+            "terminal/create"
+            | "terminal/output"
+            | "terminal/wait_for_exit"
+            | "terminal/kill"
+            | "terminal/release"
+                if self.terminals.is_some() =>
+            {
+                self.on_terminal_request(method, params, responder);
+            }
             _ => match self.flavor.ext_request_action(method, &params) {
                 ExtRequest::Respond(result) => {
                     let _ = responder.respond(result);
@@ -973,6 +1022,66 @@ impl Shared {
                 } => self.on_ext_question(native_id, summary, questions, answer, responder),
             },
         }
+    }
+
+    /// v1 `wireAcpRuntimeTerminalHandlers` (adapter.ts:4950-4961).
+    fn on_terminal_request(&self, method: &str, params: Value, responder: ValueResponder) {
+        let Some(terminals) = self.terminals.clone() else {
+            return;
+        };
+        match method {
+            "terminal/create" => {
+                let result = self
+                    .allow_client_execute()
+                    .and_then(|()| terminals.create(&params));
+                respond_terminal(responder, result);
+            }
+            "terminal/output" => respond_terminal(responder, terminals.output(&params)),
+            "terminal/kill" => respond_terminal(responder, terminals.kill(&params)),
+            "terminal/wait_for_exit" => {
+                tokio::spawn(async move {
+                    respond_terminal(responder, terminals.wait_for_exit(&params).await);
+                });
+            }
+            _ => {
+                tokio::spawn(async move {
+                    respond_terminal(responder, terminals.release(&params).await);
+                });
+            }
+        }
+    }
+
+    /// v1 `guardClientTerminalCreate` (adapter.ts:4916-4948): client terminals run with GOAT's
+    /// privileges, so the thread's policy decides; under an asking policy an approved `execute`
+    /// permission of this turn (or one accepted for the session) opens them.
+    fn allow_client_execute(&self) -> Result<(), crate::client_terminals::TerminalError> {
+        let policy = self.policy.lock().expect("policy").clone();
+        let disposition = crate::policy::operation_disposition(
+            &policy,
+            Some("execute"),
+            &crate::policy::ChangedPaths::Known(Vec::new()),
+        );
+        let turn = self
+            .state
+            .lock()
+            .expect("state")
+            .turn
+            .as_ref()
+            .map(|t| t.turn_id.clone());
+        let granted = self
+            .execute_grants
+            .lock()
+            .expect("grants")
+            .allows(turn.as_deref());
+        let message = match disposition {
+            Disposition::Allow => return Ok(()),
+            Disposition::Ask if granted => return Ok(()),
+            Disposition::Ask => {
+                "The active GOAT runtime policy requires approval for terminal/create. Request permission with session/request_permission before retrying."
+            }
+            Disposition::Deny => "The active GOAT runtime policy does not allow terminal/create.",
+        };
+        Err((-32603, message.to_owned()))
     }
 
     fn on_permission(&self, params: Value, responder: ValueResponder) {
@@ -1199,6 +1308,7 @@ impl Shared {
                         identity,
                         recorded,
                     }),
+                    execute_turn: (kind.as_deref() == Some("execute")).then(|| turn_id.clone()),
                 },
             );
             out.push(EngineEvent::RequestOpened {
@@ -2170,6 +2280,10 @@ impl Shared {
         if let Some(tx) = self.shutdown_tx.lock().expect("shutdown").take() {
             let _ = tx.send(());
         }
+        // v1 adapter.ts:380-382: the session's end ends its client terminals.
+        if let Some(terminals) = &self.terminals {
+            terminals.dispose_all().await;
+        }
         if let Some(mut child) = self.child.lock().await.take() {
             child.shutdown().await;
         }
@@ -2183,6 +2297,11 @@ impl Shared {
         }
         let reason = crate::stderr::redact_extra_secrets(&reason, &self.extra_secrets);
         abort_url_auth_waits(&self.url_auth_waits);
+        // v1 adapter.ts:380-382: the session scope ends its client terminals on every end, the
+        // agent exiting on its own included (review P2: stop alone missed that path).
+        if let Some(terminals) = self.terminals.clone() {
+            tokio::spawn(async move { terminals.dispose_all().await });
+        }
         let mut out = Vec::new();
         {
             let mut guard = self.state.lock().expect("state");
@@ -2721,6 +2840,7 @@ impl EngineSession for AcpSession {
                 responder,
                 options,
                 identity,
+                execute_turn,
             } => {
                 let choice = match answer.outcome {
                     RequestOutcome::Accept => Some(PermissionChoice::Accept),
@@ -2760,10 +2880,19 @@ impl EngineSession for AcpSession {
                     );
                     return Ok(());
                 }
-                let response = choice
-                    .and_then(|c| self.shared.flavor.permission_option_id(&options, c))
-                    .map(|id| selected(&id))
-                    .unwrap_or_else(cancelled);
+                let option =
+                    choice.and_then(|c| self.shared.flavor.permission_option_id(&options, c));
+                // v1 makeAcpClientPolicyGrants (clientPolicy.ts:357-373): an accepted execute
+                // approval opens client terminals for its turn, or for the session.
+                if let (Some(turn), Some(_)) = (&execute_turn, &option) {
+                    let mut grants = self.shared.execute_grants.lock().expect("grants");
+                    match choice {
+                        Some(PermissionChoice::AcceptForSession) => grants.session = true,
+                        Some(PermissionChoice::Accept) => grants.turn = Some(turn.clone()),
+                        _ => {}
+                    }
+                }
+                let response = option.map(|id| selected(&id)).unwrap_or_else(cancelled);
                 responder
                     .respond(response)
                     .map_err(|e| EngineError::Transport(e.to_string()))?;
@@ -3423,6 +3552,21 @@ impl AcpEngineFactory {
         extra_secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         extra_secrets.dedup();
 
+        // v1 adapter.ts:368-382: a session's client terminals start from the agent's environment.
+        let terminals = (!self.probe && !self.text_generation)
+            .then(|| flavor.client_terminals())
+            .flatten()
+            .map(|options| {
+                crate::client_terminals::ClientTerminals::new(
+                    options,
+                    spec.engine.cwd.clone(),
+                    crate::client_terminals::TerminalEnvironment {
+                        set: agent_env.set.clone(),
+                        removed: agent_env.removed.clone(),
+                        removed_prefixes: agent_env.removed_prefixes.clone(),
+                    },
+                )
+            });
         let shared = Arc::new(Shared {
             flavor: Arc::clone(&flavor),
             thread_id: spec.thread_id.clone(),
@@ -3452,6 +3596,8 @@ impl AcpEngineFactory {
             url_auth_waits: Mutex::new(Vec::new()),
             last_stderr: Mutex::new(String::new()),
             agent_env,
+            terminals,
+            execute_grants: Mutex::new(ExecuteGrants::default()),
             deferred_finalize: self.deferred_finalize,
             cwd: spec.engine.cwd.clone(),
             program: launch.program.clone(),
@@ -3577,8 +3723,9 @@ impl AcpEngineFactory {
         *shared.shutdown_tx.lock().expect("shutdown") = Some(shutdown_tx);
         let notif_shared = Arc::downgrade(&shared);
         let req_shared = Arc::downgrade(&shared);
-        let builder = Client
-            .v1()
+        // Raw builder (no version guard): GOAT offers ACP v2 as GOAT 1 did and speaks whichever
+        // version the agent answers; a `.v1()` connection rewrites `initialize` to version 1.
+        let builder = agent_client_protocol::Builder::new(Client)
             .name("goat")
             .on_receive_notification(
                 async move |message: UntypedMessage, _cx| {
@@ -3698,7 +3845,7 @@ impl AcpEngineFactory {
             .fs(FileSystemCapabilities::new()
                 .read_text_file(caps.read_text_file)
                 .write_text_file(caps.write_text_file))
-            .terminal(caps.terminal);
+            .terminal(caps.terminal || shared.terminals.is_some());
         let mut init_params = {
             let mut request = InitializeRequest::new(ProtocolVersion::V1).client_info(
                 Implementation::new("goat", self.client_version.clone()).title("GOAT".to_owned()),
@@ -3707,7 +3854,12 @@ impl AcpEngineFactory {
                 request = request.meta(meta);
             }
             request = request.client_capabilities(client_caps);
-            json_or_null(&request)
+            let mut params = json_or_null(&request);
+            // v1 AcpSessionRuntime.ts:1427 offers ACP v2; the agent answers the version it speaks
+            // (1 or 2) and [InitializeInfo::protocol_version] keeps that answer. The crate's
+            // `ProtocolVersion::V2` needs its preview feature, so the number is written here.
+            params["protocolVersion"] = json!(OFFERED_PROTOCOL_VERSION);
+            params
         };
         // v1 clientCapabilitiesMeta (adapter.ts:1018): agent-specific opt-ins (Devin, Copilot).
         if let Some(meta) = flavor.client_capabilities_meta()

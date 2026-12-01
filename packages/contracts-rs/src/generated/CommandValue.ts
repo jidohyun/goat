@@ -27,6 +27,7 @@ import type { StorageCleanupReport } from "./StorageCleanupReport.ts";
 import type { SubagentActivity } from "./SubagentActivity.ts";
 import type { TerminalSummary } from "./TerminalSummary.ts";
 import type { ThreadId } from "./ThreadId.ts";
+import type { ThreadSearchResults } from "./ThreadSearchResults.ts";
 import type { ThreadWorkspaceRestoreResult } from "./ThreadWorkspaceRestoreResult.ts";
 import type { ThreadWorkspaceStatus } from "./ThreadWorkspaceStatus.ts";
 import type { TurnItem } from "./TurnItem.ts";
@@ -35,12 +36,14 @@ import type { WorkspaceFile } from "./WorkspaceFile.ts";
 import type { WorkspaceFileWritten } from "./WorkspaceFileWritten.ts";
 import type { WorkspaceGitStatusList } from "./WorkspaceGitStatusList.ts";
 import type { WorkspaceListing } from "./WorkspaceListing.ts";
+import type { WorktreeInventory } from "./WorktreeInventory.ts";
 import type { WorktreeMcpHandoffResult } from "./WorktreeMcpHandoffResult.ts";
+import type { WorktreeRemoval } from "./WorktreeRemoval.ts";
 
 /**
  * `command_result.value`: ids the command created or touched.
  */
-export type CommandValue = { storageCleanupReport?: StorageCleanupReport, threadWorkspaceStatus?: ThreadWorkspaceStatus, threadWorkspaceRestore?: ThreadWorkspaceRestoreResult,
+export type CommandValue = { worktreeInventory?: WorktreeInventory, worktreeRemoval?: WorktreeRemoval, storageCleanupReport?: StorageCleanupReport, threadWorkspaceStatus?: ThreadWorkspaceStatus, threadWorkspaceRestore?: ThreadWorkspaceRestoreResult,
 /**
  * Result of handoff_worktree.
  */
@@ -78,6 +81,10 @@ terminals?: Array<TerminalSummary>,
  * Result of list_refs.
  */
 listRefs?: VcsListRefsResult,
+/**
+ * Result of search_threads (P5-S).
+ */
+searchThreads?: ThreadSearchResults,
 /**
  * `create_asset_url`: the minted URL.
  */

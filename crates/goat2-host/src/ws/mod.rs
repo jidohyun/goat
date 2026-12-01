@@ -1,6 +1,8 @@
 //! Authenticated WebSocket subscriptions for the UI.
 
 pub mod peer;
+#[cfg(test)]
+pub(crate) mod test_ping;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
@@ -418,6 +420,9 @@ impl Tx {
 /// Changes tab reads (vcs_diff / vcs_patch) one connection may have in flight (v1 review.ts:48 reads 4
 /// patches at once); more are refused with busy.
 const VCS_READS_IN_FLIGHT: usize = 4;
+/// Thread searches (`search_threads`, P5-S) running at once on one connection; later ones wait for
+/// a slot, so a UI searching on every keystroke cannot pile up index reads.
+const SEARCHES_IN_FLIGHT: usize = 2;
 
 fn send(tx: &Tx, frame: impl serde::Serialize) {
     let Ok(text) = serde_json::to_string(&frame) else {
@@ -594,6 +599,31 @@ fn error(
 /// The bad_frame message for a frame that failed to parse or decode. serde's own text can quote
 /// the offending input (`invalid type: string "..."`), and a frame can carry secrets (credentials in
 /// provider_auth_respond, message text), so the reply names only the position or the frame type.
+// Only classify a path length error as a command refusal if the rest of the frame decodes. This
+// preserves the normal bad_frame path for malformed requests and never includes the input in reply.
+fn overlong_worktree_path(value: &Value) -> Option<String> {
+    let key = match value.get("type")?.as_str()? {
+        "list_worktrees" => "repo",
+        "remove_worktree" => "path",
+        _ => return None,
+    };
+    let raw = value.get(key)?.as_str()?;
+    let path = goat2_contracts::ProjectText::parse(raw).ok()?;
+    if path.as_str().encode_utf16().count() <= 4096 {
+        return None;
+    }
+    let mut checked = value.clone();
+    checked[key] = Value::String("/worktree".into());
+    let frame: ClientFrame = serde_json::from_value(checked).ok()?;
+    if !matches!(
+        frame,
+        ClientFrame::ListWorktrees { .. } | ClientFrame::RemoveWorktree { .. }
+    ) {
+        return None;
+    }
+    value.get("reqId")?.as_str().map(str::to_owned)
+}
+
 fn bad_frame_message(value: Option<&Value>, parse: Option<&serde_json::Error>) -> String {
     if let Some(e) = parse {
         return format!(
@@ -638,6 +668,7 @@ async fn connection(socket: WebSocket, app: App) {
     // Changes tab reads in flight on this connection (lane P3-D): at most VCS_READS_IN_FLIGHT, and
     // each answer waits for the client to read the queue down before it is queued.
     let vcs_slots = Arc::new(tokio::sync::Semaphore::new(VCS_READS_IN_FLIGHT));
+    let search_slots = Arc::new(tokio::sync::Semaphore::new(SEARCHES_IN_FLIGHT));
     // Workspace listings and open-folder watches (lane P3-F); their frames share the control channel.
     let mut files_conn = crate::files::ws::Conn::default();
     // Terminal command results and errors: small control frames, never dropped.
@@ -659,7 +690,14 @@ async fn connection(socket: WebSocket, app: App) {
                         // first, then version), never through the command path or its cache.
                         if value.get("type").and_then(Value::as_str) == Some("desktop_screen_attach") { relay_attach(&app, &tx, &value, &mut relay_seq); continue; }
                         let req_id = value.get("reqId").and_then(Value::as_str).map(str::to_owned);
-                        let frame: ClientFrame = match serde_json::from_value(value.clone()) { Ok(f) => f, Err(_) => { error(&tx,None,None,"bad_frame",bad_frame_message(Some(&value),None)); continue; } };
+                        let frame: ClientFrame = match serde_json::from_value(value.clone()) { Ok(f) => f, Err(_) => {
+                            if let Some(req_id) = overlong_worktree_path(&value) {
+                                send(&tx, HostFrame::command_err(req_id, crate::api::command_error(crate::api::Reason::InvalidRequest, "worktree path is too long")));
+                            } else {
+                                error(&tx,None,None,"bad_frame",bad_frame_message(Some(&value),None));
+                            }
+                            continue;
+                        } };
                         // Terminal frames (lane P3-T) and workspace frames (lane P3-F) are served by their
                         // modules, outside the command lock.
                         let frame = { let mut spawn_sub = |sub_id: String, handle: JoinHandle<()>, live: Option<Arc<AtomicBool>>| { subs.insert(sub_id,Sub::new(handle,None,live)); };
@@ -668,6 +706,11 @@ async fn connection(socket: WebSocket, app: App) {
                         // list_refs (lane R-REF) is a git read: answered by the vcs_refs module, outside the command lock.
                         let frame = match crate::vcs_refs::take_frame(frame) {
                             Ok((req_id, request)) => { let tx=tx.clone(); tokio::spawn(async move { send(&tx, crate::vcs_refs::reply(req_id, request).await) }); continue; }
+                            Err(frame) => frame,
+                        };
+                        // search_threads (P5-S) is an index read: answered by the search module, outside the command lock.
+                        let frame = match crate::search::ws::take_frame(frame) {
+                            Ok(taken) => { let (tx, host, slots) = (tx.clone(), app.host.clone(), search_slots.clone()); tokio::spawn(async move { let Ok(_slot) = slots.acquire_owned().await else { return }; send(&tx, crate::search::ws::serve(&*host, taken).await) }); continue; }
                             Err(frame) => frame,
                         };
                         if is_command(&frame) {
@@ -1608,6 +1651,7 @@ async fn host_status(
                     computer_use_permissions: host.serves_computer_use_permissions(),
                     // P3-S: the desktop attaches only when this host serves the relay (the switch).
                     screen_relay: host.screen_relay().is_some_and(|relay| relay.serves()),
+                    screen_relay_ready: value.screen_relay_ready,
                 },
             );
             last = Some(value);
@@ -3537,11 +3581,16 @@ mod tests {
         store_override: std::sync::Mutex<Option<Arc<dyn ThreadStore>>>,
         /// The desktop tab relay (P3-S).
         screen_relay: Arc<crate::screen::relay::TabRelay>,
+        /// What [WsHost::search_index] answers (P5-S `search_threads`).
+        search: std::sync::Mutex<Option<Arc<crate::search::SearchIndex>>>,
     }
     /// The start of the large answers the fake host gives, so a test can tell content in a log.
     const ANSWER_MARK: &str = "ANSWER-CONTENT-";
     #[async_trait]
     impl WsHost for Fake {
+        fn search_index(&self) -> Option<Arc<crate::search::SearchIndex>> {
+            self.search.lock().unwrap().clone()
+        }
         fn remote_cards(&self) -> Option<Arc<RemoteCards>> {
             self.remote.lock().unwrap().clone()
         }
@@ -3801,6 +3850,7 @@ mod tests {
             attention_reads: Default::default(),
             answer_bytes: std::sync::atomic::AtomicUsize::new(0),
             store_override: std::sync::Mutex::new(None),
+            search: Default::default(),
             screen_relay: Arc::new(crate::screen::relay::TabRelay::with_credential(
                 crate::screen::relay::new_credential(),
             )),
@@ -3843,7 +3893,18 @@ mod tests {
             .await
             .unwrap();
     }
+    /// The next frame other than the host's heartbeat, which is answered and skipped
+    /// ([super::test_ping]).
     async fn read(ws: &mut Socket) -> Value {
+        loop {
+            let frame = read_with_pings(ws).await;
+            if !test_ping::answered_ping(ws, &frame).await {
+                return frame;
+            }
+        }
+    }
+    /// The next frame, pings included, for the tests of the heartbeat itself.
+    async fn read_with_pings(ws: &mut Socket) -> Value {
         let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
             .await
             .unwrap()
@@ -3854,16 +3915,22 @@ mod tests {
     /// The next frame before `deadline`, else a panic with `stalled()`'s account: one deadline for
     /// a whole phase whose time grows with its frames, where read's 2 s per frame would fire while
     /// a loaded machine has the host serialize thousands of frames before the first goes out.
+    /// Pings are answered and skipped as in [read].
     async fn read_by(
         ws: &mut Socket,
         deadline: tokio::time::Instant,
         stalled: impl FnOnce() -> String,
     ) -> Value {
-        let Ok(msg) = tokio::time::timeout_at(deadline, ws.next()).await else {
-            panic!("{}", stalled());
-        };
-        let msg = msg.unwrap().unwrap();
-        serde_json::from_str(msg.to_text().unwrap()).unwrap()
+        loop {
+            let Ok(msg) = tokio::time::timeout_at(deadline, ws.next()).await else {
+                panic!("{}", stalled());
+            };
+            let msg = msg.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if !test_ping::answered_ping(ws, &frame).await {
+                return frame;
+            }
+        }
     }
     #[tokio::test]
     async fn auth_commands_bad_frame_and_page() {
@@ -3940,6 +4007,106 @@ mod tests {
         assert_eq!(reply["code"], "bad_frame");
         assert!(reply.get("reqId").is_none());
         assert!(reply.to_string().len() < 256);
+    }
+    #[tokio::test]
+    async fn search_threads_answers_from_the_index_outside_the_command_path() {
+        let (dir, host, url) = setup().await;
+        let mut ws = connect(&url).await;
+        // No index on this host: not_available.
+        write(
+            &mut ws,
+            json!({"type":"search_threads","reqId":"s1","clientRequestId":"k1","query":"test"}),
+        )
+        .await;
+        let reply = read(&mut ws).await;
+        assert_eq!(
+            (
+                reply["reqId"].as_str(),
+                reply["ok"].as_bool(),
+                reply["error"]["reason"].as_str()
+            ),
+            (Some("s1"), Some(false), Some("not_available")),
+            "{reply}"
+        );
+        let index = crate::search::SearchIndex::open(dir.path()).unwrap();
+        index.rebuild(&*host.store).unwrap();
+        *host.search.lock().unwrap() = Some(index);
+        write(
+            &mut ws,
+            json!({"type":"search_threads","reqId":"s2","clientRequestId":"k1","query":" test ","limit":10}),
+        )
+        .await;
+        let reply = read(&mut ws).await;
+        assert_eq!(
+            (
+                reply["type"].as_str(),
+                reply["reqId"].as_str(),
+                reply["ok"].as_bool()
+            ),
+            (Some("command_result"), Some("s2"), Some(true)),
+            "{reply}"
+        );
+        let found = &reply["value"]["searchThreads"];
+        assert_eq!(found["matches"][0]["threadId"], "t", "{reply}");
+        assert_eq!(found["matches"][0]["source"], "title", "{reply}");
+        assert_eq!(found["matches"][0]["snippet"], "test", "{reply}");
+        assert_eq!(
+            (
+                found["total"].as_u64(),
+                found["hasMore"].as_bool(),
+                found["indexComplete"].as_bool()
+            ),
+            (Some(1), Some(false), Some(true)),
+            "{reply}"
+        );
+        assert!(found["nextOffset"].is_null(), "{reply}");
+        // Another query under its own key (the real host reserves keys, tests/search_threads.rs).
+        write(
+            &mut ws,
+            json!({"type":"search_threads","reqId":"s3","clientRequestId":"k2","query":"nothing like it"}),
+        )
+        .await;
+        let reply = read(&mut ws).await;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["value"]["searchThreads"]["total"], 0, "{reply}");
+        // v1 query bounds (2..=200 once trimmed) and limit 1..=50: invalid_request.
+        for (req, frame) in [
+            (
+                "b1",
+                json!({"type":"search_threads","reqId":"b1","clientRequestId":"k","query":" a "}),
+            ),
+            (
+                "b2",
+                json!({"type":"search_threads","reqId":"b2","clientRequestId":"k","query":"x".repeat(201)}),
+            ),
+            (
+                "b3",
+                json!({"type":"search_threads","reqId":"b3","clientRequestId":"k","query":"test","limit":51}),
+            ),
+            (
+                "b4",
+                json!({"type":"search_threads","reqId":"b4","clientRequestId":"k","query":"test","limit":0}),
+            ),
+        ] {
+            write(&mut ws, frame).await;
+            let reply = read(&mut ws).await;
+            assert_eq!(
+                (
+                    reply["reqId"].as_str(),
+                    reply["ok"].as_bool(),
+                    reply["error"]["reason"].as_str()
+                ),
+                (Some(req), Some(false), Some("invalid_request")),
+                "{reply}"
+            );
+        }
+        // Options are absent-only: null is a bad frame.
+        write(
+            &mut ws,
+            json!({"type":"search_threads","reqId":"b5","clientRequestId":"k","query":"test","limit":null}),
+        )
+        .await;
+        assert_eq!(read(&mut ws).await["type"], "error");
     }
     #[tokio::test]
     async fn list_refs_answers_the_folders_refs_or_is_repo_false() {
@@ -5136,7 +5303,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut ws = connect(&format!("ws://{addr}/ws")).await;
         for _ in 0..4 {
-            assert_eq!(read(&mut ws).await["type"], "ping");
+            assert_eq!(read_with_pings(&mut ws).await["type"], "ping");
         }
         host.stalled_ms
             .store(0, std::sync::atomic::Ordering::SeqCst);
@@ -5310,7 +5477,8 @@ mod tests {
         store.append(&id, events).unwrap().lines
     }
     /// Frames until one matches, waiting up to 10 s for each: these tests write the store (with
-    /// fsync) inside the subscribe, which a loaded machine can slow past [read]'s 2 s.
+    /// fsync) inside the subscribe, which a loaded machine can slow past [read]'s 2 s. Pings are
+    /// answered as in [read].
     async fn read_until_slow(ws: &mut Socket, want: impl Fn(&Value) -> bool) -> Value {
         loop {
             let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
@@ -5319,7 +5487,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
-            if want(&v) {
+            if !test_ping::answered_ping(ws, &v).await && want(&v) {
                 return v;
             }
         }
@@ -6482,6 +6650,7 @@ mod tests {
             attention_reads: Default::default(),
             answer_bytes: std::sync::atomic::AtomicUsize::new(0),
             store_override: std::sync::Mutex::new(None),
+            search: Default::default(),
             screen_relay: Arc::new(crate::screen::relay::TabRelay::with_credential(
                 crate::screen::relay::new_credential(),
             )),
@@ -10162,11 +10331,20 @@ mod tests {
         .await;
         let attached = read_until(&mut ws, |f| f["type"] == "command_result").await;
         assert_eq!(attached["ok"], true, "{attached}");
-        // From here the desktop reads nothing: ~16 MB of requests fill every buffer on the way.
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        // From here the desktop reads nothing. Requests go out in waves until one write is stuck
+        // past its deadline and the host drops the connection: a loaded machine may admit only a
+        // few frames per wave, and those can all fit in the socket buffers (E2 flake, load 40),
+        // so the test keeps adding bytes rather than assume the first burst fills every buffer.
         let long = format!("http://x.test/{}", "a".repeat(7_900));
-        let sends: Vec<_> = (0..2_000)
-            .map(|_| {
+        let gone_by = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut sends = Vec::new();
+        while host.screen_relay.is_attached() {
+            assert!(
+                tokio::time::Instant::now() < gone_by,
+                "the host drops a connection whose relay write outlived its deadline"
+            );
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+            sends.extend((0..200).map(|_| {
                 let relay = host.screen_relay.clone();
                 let url = ScreenRelayUrl::new(long.clone()).unwrap();
                 tokio::spawn(async move {
@@ -10178,22 +10356,20 @@ mod tests {
                         )
                         .await
                 })
-            })
-            .collect();
+            }));
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        // None is answered: unwritten (NotSent), written but unanswered (NoAnswer), or sent after
+        // the drop to a host with no desktop attached (Unavailable, nothing sent).
         for send in sends {
             let ended = send.await.unwrap();
             assert!(
-                matches!(ended, TabSend::NoAnswer | TabSend::NotSent),
+                matches!(
+                    ended,
+                    TabSend::NoAnswer | TabSend::NotSent | TabSend::Unavailable
+                ),
                 "{ended:?}"
             );
-        }
-        let gone_by = tokio::time::Instant::now() + Duration::from_secs(5);
-        while host.screen_relay.is_attached() {
-            assert!(
-                tokio::time::Instant::now() < gone_by,
-                "the host drops a connection whose relay write outlived its deadline"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         drop(ws);
     }

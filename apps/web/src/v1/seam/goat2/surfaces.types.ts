@@ -67,6 +67,12 @@ export declare const ThreadTitlebarControls: ComponentType<{
   /** Open sidebar: the row's width (to the sidebar's right edge) and the bell + needs-you count at its end. */
   readonly width?: number | undefined;
   readonly bell?: { readonly count: number; readonly props: HTMLAttributes<HTMLButtonElement> } | undefined;
+  /** Whether to show the full GOAT wordmark (defaults to sidebarOpen). */
+  readonly wordmark?: boolean | undefined;
+  /** Fill available horizontal width inside a flex container (shared TopBar). */
+  readonly fill?: boolean | undefined;
+  /** Disable the sidebar toggle on screens that have no sidebar (Inbox, Usage). */
+  readonly sidebarToggleDisabled?: boolean | undefined;
 }>;
 /** The thread sidebar's list from v1 (structure/72): Pinned, Priority, the Threads fold, launch groups; v1 two-line rows. */
 export declare const ThreadSidebarList: ComponentType<{
@@ -143,7 +149,7 @@ export declare function resolveHostThreadSearcher(client: unknown): HostThreadSe
 /** G20: Single app-root mount of GOAT 1's verbatim lifted CommandPalette (@916b5ccc1b2). */
 export declare const V1CommandPalette: ComponentType<{
   readonly browse: (partialPath: string, cwd?: string) => Promise<import("@goat2/contracts-rs").DirectoryBrowse | { readonly error: { readonly code?: string; readonly reason?: string; readonly message: string } }>;
-  readonly openProjectFolder: (workspaceRoot: string) => Promise<{ readonly project: import("@goat2/contracts-rs").Project; readonly created: boolean } | { readonly error: string }>;
+  readonly openProjectFolder: (workspaceRoot: string, options?: { readonly createIfMissing: boolean; readonly title: string }) => Promise<{ readonly project: import("@goat2/contracts-rs").Project; readonly created: boolean } | { readonly error: string }>;
   readonly cards: () => Readonly<Record<string, import("@goat2/contracts-rs").ThreadCard>>;
   readonly openThread: (threadId: string) => void;
   readonly openNewThread: () => void;
@@ -438,7 +444,7 @@ export declare const setV1Navigator: (navigate: (to: Required<V1Location>) => vo
  * A GOAT 2 thread drawn by v1's own MessagesTimeline (lane F, wp7): the thread's log lines and streaming text become v1
  * projected turn items; every row, markdown included, is v1's.
  */
-export declare const V1ThreadTerminal: ComponentType<{ threadId: string | null; cwd: string | null }>;
+export declare const V1ThreadTerminal: ComponentType<{ threadId: string | null; cwd: string | null; composerArea?: HTMLElement | null }>;
 /**
  * v1's ProjectScriptsControl for the thread's project (P3-T project scripts): Run <script> with the script menu, or
  * "Add project script" without scripts; a run opens a new drawer terminal and types the command into it. Draws nothing
@@ -1058,6 +1064,8 @@ export interface CleanupPortShape {
   readonly respond: (input: { previewId: string; response: "seen" | "confirm" }) => Promise<void>;
 }
 export declare function installCleanupPort(port: CleanupPortShape | null): void;
+/** P5-U: feeds the snooze menu and Settings > General snooze rows from the host's settings (C5-32); returns the disconnect. */
+export declare function connectSnoozeSettings(client: import("../../../host/client.ts").HostClient): () => void;
 export declare function installStorageCleanupSettingsWrite(write: ((patch: import("../../../host/wire.ts").StorageCleanupSettingsPatch) => Promise<void>) | null): void;
 export declare function installWorkspaceRestorePort(port: {
   status(threadId: string): Promise<import("../../../host/wire.ts").CommandResult>;
@@ -1067,3 +1075,8 @@ export declare const WorkspaceRestoreBanner: ComponentType<{ threadId: string; w
 export declare const V1WorktreeCleanupNotice: ComponentType;
 export declare const V1WorktreeCleanupPreviewPanel: ComponentType;
 export declare const V1WorktreeSettingsSection: ComponentType;
+
+export declare function installDiskUsagePort(port: { watch: (cb: (status: import("../../../host/hostStatus").HostStatus | null) => void) => () => void } | null): void;
+export declare const V1DiskUsageSection: ComponentType;
+export declare const V1DiskPressureNotificationCoordinator: ComponentType;
+export declare const V1WorktreeTableSection: ComponentType;

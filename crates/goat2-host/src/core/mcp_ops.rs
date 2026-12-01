@@ -537,6 +537,7 @@ impl Host {
         }
         let landed_calls = ticket.landed_calls();
         let held_images = ticket.images();
+        let cell_actions = ticket.actions();
         let cell_id = new_id("cell");
         let started = std::time::Instant::now();
         let started_at = crate::util::now_rfc3339();
@@ -609,6 +610,15 @@ impl Host {
             _ => goat2_contracts::ScreenRunStatus::Failed,
         };
         let possibly_landed: Vec<_> = landed_calls.lock().unwrap().iter().copied().collect();
+        // Screenshots reach the model only when the cell returned their imageRef (v1 attached
+        // reply.image to the result the same way); the rest are dropped here and never stored.
+        let images = attached_images(
+            status.clone(),
+            frame.get("value"),
+            std::mem::take(&mut *held_images.lock().unwrap()),
+        );
+        let thumbnails =
+            keep_screen_thumbnails(&self.inner.assets, &caller.thread_id, &cell_id, &images);
         let completed_at = crate::util::now_rfc3339();
         let item = goat2_contracts::TurnItem {
             id: ItemId::from(cell_id.as_str()),
@@ -626,14 +636,19 @@ impl Host {
             updated_at: completed_at,
             body: goat2_contracts::TurnItemBody::ScreenCell {
                 cell_status: status.clone(),
-                action: if possibly_landed.is_empty() {
+                // From the calls the cell made (v1 ScreenCellRow verbs): an effect the label
+                // cannot name still never reads as observe-only.
+                action: match cell_actions.lock().unwrap().kind() {
                     goat2_contracts::ScreenCellActionKind::Observe
-                } else {
-                    goat2_contracts::ScreenCellActionKind::Input
+                        if !possibly_landed.is_empty() =>
+                    {
+                        goat2_contracts::ScreenCellActionKind::Input
+                    }
+                    kind => kind,
                 },
                 engine: None,
                 duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                images: vec![],
+                images: thumbnails,
             },
         };
         // Run end cannot pass this fence until the cell's row is persisted.
@@ -661,8 +676,16 @@ impl Host {
         if reset {
             truncated.push("context_reset");
         }
+        // Tabs are available only while a desktop adapter is attached to the relay (P3-S); else the
+        // desktop helper is missing and tab calls answer browser_unavailable with a next step.
+        let relay = &self.inner.screen_relay;
+        let tabs_ready = relay.serves() && relay.is_attached();
+        let mut tab_availability = json!({"kind":"tab", "available": tabs_ready});
+        if !tabs_ready {
+            tab_availability["reason"] = json!("helper_unavailable");
+        }
         let mut value = json!({"runId":caller.run_id, "turnId":turn_id, "cellId":cell_id,
-            "status":status, "console":frame["console"], "availability":[], "possiblyLandedCallIds":possibly_landed});
+            "status":status, "console":frame["console"], "availability":[tab_availability], "possiblyLandedCallIds":possibly_landed});
         if let Some(result) = frame.get("value") {
             value["value"] = result.clone();
         }
@@ -682,19 +705,115 @@ impl Host {
                 "effectStarted":frame["error"]["effectStarted"].as_bool().unwrap_or(false) || !possibly_landed.is_empty(),
                 "nextStep":frame["error"]["nextStep"].as_str().unwrap_or("Inspect the cell and retry if appropriate."), "cellId":cell_id});
         }
-        // Screenshots reach the model only when the cell returned their imageRef (v1 attached
-        // reply.image to the result the same way); the rest are dropped here and never stored.
-        let images = attached_images(
-            status,
-            frame.get("value"),
-            std::mem::take(&mut *held_images.lock().unwrap()),
-        );
         SurfaceResult::Ok {
             value,
             meta: waited.then(|| json!({"waitedReason":"Waiting for screen cell capacity."})),
             images,
         }
     }
+}
+
+/// Keeps up to [goat2_contracts::SCREEN_CELL_MAX_IMAGES] of the screenshots a completed cell
+/// returned as the row's thumbnails (decision 2026-11-30: the ScreenCell row holds image refs only;
+/// the bytes go to the thread's asset store, never the log). Only images the engine already
+/// redacted at capture reach here (AppImage obligations: P3-V masking, none while secure input is
+/// focused), and only those the cell returned, so nothing is kept that the model did not see. An
+/// image whose size cannot be read, or that the store refuses, is left out; the cell's result is
+/// unaffected.
+fn keep_screen_thumbnails(
+    assets: &crate::assets::AssetService,
+    thread_id: &ThreadId,
+    cell_id: &str,
+    images: &[crate::screen::app_port::AppImage],
+) -> Vec<goat2_contracts::ScreenCellImageRef> {
+    let mut kept = Vec::new();
+    for (index, image) in images.iter().enumerate() {
+        if kept.len() == goat2_contracts::SCREEN_CELL_MAX_IMAGES {
+            break;
+        }
+        let mime_type = match image.mime_type {
+            "image/png" => goat2_contracts::ScreenCellImageMime::Png,
+            "image/jpeg" => goat2_contracts::ScreenCellImageMime::Jpeg,
+            _ => continue,
+        };
+        let Some((width, height)) = image_size(image.mime_type, &image.bytes) else {
+            continue;
+        };
+        let attachment_id = format!("{cell_id}.{index}");
+        if !goat2_contracts::is_valid_screen_cell_attachment_id(&attachment_id) {
+            continue;
+        }
+        if assets
+            .put_thread_blob(thread_id, &attachment_id, image.mime_type, &image.bytes)
+            .is_err()
+        {
+            continue;
+        }
+        kept.push(goat2_contracts::ScreenCellImageRef {
+            attachment_id,
+            mime_type,
+            width,
+            height,
+            byte_len: image.bytes.len() as u64,
+        });
+    }
+    kept
+}
+
+/// Pixel size from a PNG IHDR or a JPEG start-of-frame header; None when neither reads.
+fn image_size(mime: &str, bytes: &[u8]) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
+    let be16 = |at: usize| -> Option<u32> {
+        Some(u32::from(u16::from_be_bytes(
+            bytes.get(at..at + 2)?.try_into().ok()?,
+        )))
+    };
+    let (width, height) = match mime {
+        "image/png" => {
+            if bytes.get(..8)? != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+                || bytes.get(12..16)? != b"IHDR"
+            {
+                return None;
+            }
+            let be32 = |at: usize| -> Option<u32> {
+                Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+            };
+            (be32(16)?, be32(20)?)
+        }
+        "image/jpeg" => {
+            if bytes.get(..2)? != [0xFF, 0xD8] {
+                return None;
+            }
+            let mut at = 2;
+            loop {
+                if *bytes.get(at)? != 0xFF {
+                    return None;
+                }
+                let marker = *bytes.get(at + 1)?;
+                if marker == 0xFF {
+                    at += 1;
+                    continue;
+                }
+                if matches!(marker, 0xD8 | 0x01 | 0xD0..=0xD7) {
+                    at += 2;
+                    continue;
+                }
+                let length = be16(at + 2)? as usize;
+                // Start of frame: every SOFn except DHT (C4), JPG (C8) and DAC (CC).
+                if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
+                    break (be16(at + 7)?, be16(at + 5)?);
+                }
+                if marker == 0xDA || length < 2 {
+                    return None;
+                }
+                at += 2 + length;
+            }
+        }
+        _ => return None,
+    };
+    Some((
+        std::num::NonZeroU32::new(width)?,
+        std::num::NonZeroU32::new(height)?,
+    ))
 }
 
 /// The screenshots a finished cell's live result carries: only for a completed cell, and only
@@ -1881,22 +2000,27 @@ impl McpHost for Host {
             };
         }
         // Held until the child's first input made it busy, so parallel starts cannot pass the cap.
-        // G9c: the child runs on this thread's provider instance, so a model id another provider
-        // lists (and this one does not) would run under the wrong driver; refused before any
-        // write. Ids nobody lists (custom models) stay allowed.
-        if let (Some(model), Some(parent)) = (&args.model, self.inner.store.card(&caller.thread_id))
+        let Some(parent_card) = self.inner.store.card(&caller.thread_id) else {
+            return internal("caller thread missing");
+        };
+        let selection = match child_selection(self, &parent_card, &args) {
+            Ok(selection) => selection,
+            Err(e) => return *e,
+        };
+        // v1 task.create runtimeMode: a child never runs above this thread (an unknown mode on
+        // either side counts as above).
+        if let Some(mode) = &args.runtime_mode
+            && crate::bot::routing::exceeds(&parent_card.engine.runtime_mode, mode)
         {
-            let instance = parent.engine.provider_instance_id.to_string();
-            if let Some(other) = self.inner.providers.model_elsewhere(&instance, model) {
-                let (own, theirs) = crate::core::commands::provider_names(self, &instance, &other);
-                return err(
-                    ErrorCode::InvalidRequest,
-                    "model_provider",
-                    format!(
-                        "This thread runs on {own}, and {model} is a {theirs} model. Omit model to give the child this thread's model."
-                    ),
-                );
-            }
+            return err(
+                ErrorCode::InvalidRequest,
+                "invalid_params",
+                format!(
+                    "runtimeMode {} is above this thread's {}; a child never runs above its parent.",
+                    mode.as_str(),
+                    parent_card.engine.runtime_mode.as_str()
+                ),
+            );
         }
         let Some(reservation) = self.reserve_child(&caller.thread_id) else {
             return SurfaceResult::err(
@@ -1937,16 +2061,10 @@ impl McpHost for Host {
                     by_item_id: by_item_id.clone(),
                 }),
                 engine: EngineConfig {
-                    provider_instance_id: parent.engine.provider_instance_id.clone(),
-                    model_selection: goat2_contracts::ModelSelection {
-                        model: args
-                            .model
-                            .clone()
-                            .unwrap_or_else(|| parent.engine.model_selection.model.clone()),
-                        ..parent.engine.model_selection.clone()
-                    },
+                    provider_instance_id: selection.instance_id.clone(),
+                    model_selection: selection,
                     runtime_mode: crate::core::commands::start_runtime_mode(
-                        None,
+                        args.runtime_mode.clone(),
                         Some(&parent.engine.runtime_mode),
                     ),
                     cwd: args
@@ -1996,6 +2114,10 @@ impl McpHost for Host {
         let started = json!({
             "childThreadId": child.id,
             "title": child.title,
+            "providerInstanceId": child.engine.provider_instance_id,
+            "model": child.engine.model_selection.model,
+            "options": child.engine.model_selection.options,
+            "runtimeMode": child.engine.runtime_mode,
             "mode": if wait { "wait" } else { "async" },
             "link": format!("[{}](goat-thread://v1/{})", child.title, child.id),
         });
@@ -3333,7 +3455,7 @@ mod handoff_tests {
                 .await
             }
         };
-        let returned = run("const r = await screen.list_apps(); r").await;
+        let returned = run("const r = await screen.list_apps(); return r").await;
         let SurfaceResult::Ok { value, images, .. } = &returned else {
             panic!("{returned:?}")
         };
@@ -3345,7 +3467,7 @@ mod handoff_tests {
         assert!(!serialized.contains("images"), "{serialized}");
         assert!(!serialized.contains("PNG"), "image bytes never serialize");
 
-        let dropped = run("await screen.list_apps(); 'not returned'").await;
+        let dropped = run("await screen.list_apps(); return 'not returned'").await;
         let SurfaceResult::Ok { value, images, .. } = &dropped else {
             panic!("{dropped:?}")
         };
@@ -3354,6 +3476,118 @@ mod handoff_tests {
             images.is_empty(),
             "an image the cell did not return is dropped"
         );
+    }
+
+    fn png(width: u32, height: u32, tag: u8) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0, tag]);
+        bytes
+    }
+
+    #[test]
+    fn image_size_reads_png_and_jpeg_headers_only() {
+        let size = |mime: &str, bytes: &[u8]| {
+            super::image_size(mime, bytes).map(|(w, h)| (w.get(), h.get()))
+        };
+        assert_eq!(size("image/png", &png(640, 480, 0)), Some((640, 480)));
+        assert_eq!(size("image/png", &png(0, 480, 0)), None, "zero width");
+        assert_eq!(
+            size("image/png", &png(640, 480, 0)[..20]),
+            None,
+            "truncated"
+        );
+        assert_eq!(size("image/jpeg", &png(640, 480, 0)), None, "type mismatch");
+        // SOI, an APP0 segment, then SOF0 with height 300 and width 400.
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0, 0xFF, 0xC0, 0, 11, 8, 0x01, 0x2C, 0x01, 0x90, 3,
+        ];
+        assert_eq!(size("image/jpeg", &jpeg), Some((400, 300)));
+        assert_eq!(size("image/jpeg", &jpeg[..10]), None, "truncated");
+        assert_eq!(size("image/gif", &jpeg), None);
+    }
+
+    /// Thumbnails (decision 2026-11-30): a completed cell's row keeps refs to at most four of the
+    /// redacted screenshots it returned, stored in the thread's asset store; the log holds no
+    /// bytes, and a failed cell keeps none.
+    #[tokio::test]
+    async fn a_completed_cell_row_keeps_up_to_four_returned_thumbnails() {
+        use crate::screen::app_port::{AppImage, AppMethod, Effect, fake::FakeApp};
+        crate::screen::test_support::ensure_helper();
+        let app = Arc::new(FakeApp::new());
+        for n in 0..6u8 {
+            app.reply_with_image(
+                AppMethod::ListApps,
+                serde_json::json!({"imageRef": format!("shot-{n}")}),
+                AppImage {
+                    image_ref: format!("shot-{n}"),
+                    mime_type: "image/png",
+                    bytes: png(32, 24, n),
+                },
+                Effect::NotSent,
+            );
+        }
+        let (_dir, host, thread, caller) = test_host_with_app(Some(app.clone()));
+        let returned = host
+            .screen_run(
+                &caller,
+                serde_json::from_value(serde_json::json!({"code":
+                    "const out = []; for (let i = 0; i < 5; i++) out.push(await screen.list_apps()); return out"}))
+                .unwrap(),
+                true,
+            )
+            .await;
+        let SurfaceResult::Ok { value, images, .. } = &returned else {
+            panic!("{returned:?}")
+        };
+        assert_eq!(value["status"], "completed", "{value}");
+        assert_eq!(
+            images.len(),
+            5,
+            "the live result carries every returned image"
+        );
+        let failed = host
+            .screen_run(
+                &caller,
+                serde_json::from_value(serde_json::json!({"code":
+                    "const r = await screen.list_apps(); throw new Error(r.imageRef)"}))
+                .unwrap(),
+                true,
+            )
+            .await;
+        assert!(matches!(failed, SurfaceResult::Ok { .. }), "{failed:?}");
+        let rows: Vec<_> = host
+            .inner
+            .store
+            .read_after(&thread, 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|line| match line.event {
+                LogEvent::ItemCompleted(done) => match done.item.body {
+                    goat2_contracts::TurnItemBody::ScreenCell { images, .. } => Some(images),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), 2, "one row per cell");
+        let kept = &rows[0];
+        assert_eq!(kept.len(), 4, "at most four thumbnails");
+        for (n, image) in kept.iter().enumerate() {
+            assert_eq!(
+                (image.width.get(), image.height.get(), image.byte_len),
+                (32, 24, png(32, 24, n as u8).len() as u64)
+            );
+            let (bytes, mime) = host
+                .inner
+                .assets
+                .read_thread_blob(&thread, &image.attachment_id)
+                .unwrap();
+            assert_eq!((bytes, mime.as_str()), (png(32, 24, n as u8), "image/png"));
+        }
+        assert!(rows[1].is_empty(), "a failed cell keeps no thumbnails");
     }
 
     #[tokio::test]
@@ -3372,7 +3606,7 @@ mod handoff_tests {
             Effect::Started,
         );
         let (_dir, host, _, caller) = test_host_with_app(Some(app.clone()));
-        let value = screen_value(&host, &caller, "screen.debug=true; const a=await screen.app({window_id:7}); const r=await a.click({window:[3,4]}); ({windowId:a.windowId, result:r.result.debug.value})").await;
+        let value = screen_value(&host, &caller, "screen.debug=true; const a=await screen.app({window_id:7}); const r=await a.click({window:[3,4]}); return ({windowId:a.windowId, result:r.result.debug.value})").await;
         assert_eq!(
             value,
             serde_json::json!({"windowId":7,"result":{"clicked":true}})
@@ -3401,7 +3635,7 @@ mod handoff_tests {
         crate::screen::test_support::ensure_helper();
         let app = Arc::new(FakeApp::new());
         let (_dir, host, _, caller) = test_host_with_app(Some(app.clone()));
-        let value = screen_value(&host,&caller,"for (let i=0;i<16;i++) await screen.list_apps(); try { await screen.list_apps(); 'sent' } catch(e) { ({code:e.code,nothingSent:e.nothingSent,message:e.message}) }").await;
+        let value = screen_value(&host,&caller,"for (let i=0;i<16;i++) await screen.list_apps(); try { await screen.list_apps(); return 'sent' } catch(e) { return ({code:e.code,nothingSent:e.nothingSent,message:e.message}) }").await;
         assert_eq!(value["nothingSent"], true, "{value}");
         assert_eq!(value["code"], "call_limit", "{value}");
         assert_eq!(app.calls().len(), 16);
@@ -3413,7 +3647,7 @@ mod handoff_tests {
         crate::screen::test_support::ensure_helper();
         let app = Arc::new(FakeApp::new());
         let (_dir, host, _, caller) = test_host_with_app(Some(app.clone()));
-        let value = screen_value(&host,&caller,"await screen.list_apps(); let error; try { await screen.listTabs() } catch(e) { error={code:e.code,nothingSent:e.nothingSent} } await screen.list_windows(); error").await;
+        let value = screen_value(&host,&caller,"await screen.list_apps(); let error; try { await screen.listTabs() } catch(e) { error={code:e.code,nothingSent:e.nothingSent} } await screen.list_windows(); return error").await;
         assert_eq!(
             value,
             serde_json::json!({"code":"unavailable","nothingSent":true})
@@ -3435,12 +3669,17 @@ mod handoff_tests {
             Effect::NotSent,
         );
         let (dir, host, thread, caller) = test_host_with_app(Some(app.clone()));
-        let bound = screen_value(&host, &caller, "await screen.bind_app({window_id:7})").await;
+        let bound = screen_value(
+            &host,
+            &caller,
+            "return await screen.bind_app({window_id:7})",
+        )
+        .await;
         let reference = bound["targetRef"].clone();
         assert!(reference["id"].is_string(), "{bound}");
         let try_ref = |reference: &serde_json::Value| {
             format!(
-                "try {{ await screen.click({{targetRef:{reference}, x:3,y:4}}); 'sent' }} catch(e) {{ ({{code:e.code,nothingSent:e.nothingSent}}) }}"
+                "try {{ await screen.click({{targetRef:{reference}, x:3,y:4}}); return 'sent' }} catch(e) {{ return ({{code:e.code,nothingSent:e.nothingSent}}) }}"
             )
         };
         let before = app.calls().len();
@@ -3558,7 +3797,7 @@ mod handoff_tests {
                 .screen_run(
                     &invoking,
                     serde_json::from_value(
-                        serde_json::json!({"code":"await screen.launch({name:'Example'})"}),
+                        serde_json::json!({"code":"return await screen.launch({name:'Example'})"}),
                     )
                     .unwrap(),
                     true,
@@ -3633,7 +3872,7 @@ mod handoff_tests {
                 .screen_run(
                     &invoking,
                     serde_json::from_value(
-                        serde_json::json!({"code":"await screen.launch({name:'Example'})"}),
+                        serde_json::json!({"code":"return await screen.launch({name:'Example'})"}),
                     )
                     .unwrap(),
                     true,
@@ -3654,6 +3893,73 @@ mod handoff_tests {
         assert_eq!(value["error"]["code"], "unknown_outcome");
         assert_eq!(value["error"]["effectStarted"], true);
         assert_eq!(value["possiblyLandedCallIds"], serde_json::json!([1]));
+    }
+
+    /// G30: the screen_run tool's own registry example (registry.json screen.run, return 1) runs
+    /// end to end and returns 1.
+    #[tokio::test]
+    async fn the_registry_example_cell_returns_its_value() {
+        crate::screen::test_support::ensure_helper();
+        let registry: serde_json::Value =
+            serde_json::from_str(include_str!("../mcp/registry.json")).unwrap();
+        let entry = registry
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["path"] == "screen.run")
+            .expect("screen.run in the registry");
+        let example = entry["examples"][0]["args"].clone();
+        assert_eq!(example, serde_json::json!({"code":"return 1"}));
+        let (_dir, host, _thread, caller) = test_host();
+        let SurfaceResult::Ok { value, .. } = host
+            .screen_run(&caller, serde_json::from_value(example).unwrap(), true)
+            .await
+        else {
+            panic!("unexpected result")
+        };
+        assert_eq!(value["status"], "completed", "{value}");
+        assert_eq!(value["value"], 1, "{value}");
+    }
+
+    /// P3-S (owner 2026-12-01): screen_run says whether tabs are ready, host_status follows the
+    /// desktop's attachment, and nothing is ready without an attached desktop.
+    #[tokio::test]
+    async fn tabs_are_ready_only_while_a_desktop_is_attached() {
+        use crate::api::WsHost;
+        crate::screen::test_support::ensure_helper();
+        let (_dir, host, _thread, caller) = test_host();
+        let run = |host: Host, caller: Caller| async move {
+            let SurfaceResult::Ok { value, .. } = host
+                .screen_run(
+                    &caller,
+                    serde_json::from_value(serde_json::json!({"code":"1"})).unwrap(),
+                    true,
+                )
+                .await
+            else {
+                panic!("unexpected result")
+            };
+            value["availability"].clone()
+        };
+        assert_eq!(
+            run(host.clone(), caller.clone()).await,
+            serde_json::json!([{"kind":"tab","available":false,"reason":"helper_unavailable"}])
+        );
+        assert!(!host.host_status().unwrap().screen_relay_ready);
+        let mut status = host.watch_host_status().unwrap();
+        status.borrow_and_update();
+        let relay = host.inner.screen_relay.clone();
+        relay.serve_for_tests();
+        relay.set_environment("env".into());
+        let desktop = crate::screen::relay::fake::FakeDesktop::attach(&relay, |_| None);
+        assert!(status.has_changed().unwrap(), "attaching wakes host_status");
+        assert!(host.host_status().unwrap().screen_relay_ready);
+        assert_eq!(
+            run(host.clone(), caller.clone()).await,
+            serde_json::json!([{"kind":"tab","available":true}])
+        );
+        relay.detach(desktop.seq);
+        assert!(!host.host_status().unwrap().screen_relay_ready);
     }
 
     #[tokio::test]
@@ -4178,4 +4484,297 @@ mod fork_workspace_tests {
             assert_eq!(options.include_uncommitted, expected);
         }
     }
+}
+
+/// The child's provider, model and options (v1 OrchestratorMcpService.resolveTarget,
+/// OrchestratorMcpService.ts:796-923, ProviderConstraints.ts:9-34, ModelSelectionValidation.ts,
+/// antigravityDelegatedModel.ts and modelOptionOverrides.ts @ 916b5ccc1b2).
+/// Without `target.providerInstanceId` the child inherits this thread's instance, and a model
+/// another provider lists is refused (G9c: it would run under the wrong driver). With one, the
+/// child runs there: an unknown instance, or one that cannot run (turned off, not installed, in
+/// error, signed out), is refused as `provider_unavailable`. The model defaults to this thread's
+/// on the same instance, else the instance's first listed model; one the instance's list does not
+/// hold (slug or alias) is `model_unavailable` (an instance with no list yet takes any id). An
+/// Antigravity `<family>-<thinking>` id becomes the family model with that thinking option.
+/// Options inherit only on the same instance and model; each requested id replaces its
+/// inherited value, others stay, an empty list clears them; options the model's descriptors do
+/// not allow are refused as `invalid_request`.
+#[allow(clippy::result_large_err)]
+fn child_selection(
+    host: &Host,
+    parent: &goat2_contracts::ThreadCard,
+    args: &ThreadStartArgs,
+) -> Result<goat2_contracts::ModelSelection, Box<SurfaceResult>> {
+    use goat2_contracts::{
+        ProviderOptionDescriptor, ProviderOptionSelection, ProviderOptionSelectionValue,
+    };
+    let invalid =
+        |message: String| Box::new(err(ErrorCode::InvalidRequest, "invalid_params", message));
+    let unavailable = |reason: &str, message: String| {
+        Box::new(SurfaceResult::err(
+            ErrorCode::Unavailable,
+            reason,
+            message,
+            false,
+        ))
+    };
+    let target = args.target.clone().unwrap_or_default();
+    if args.model.is_some() && target.model.is_some() {
+        return Err(invalid(
+            "Name the model once: target.model (model is its older spelling).".into(),
+        ));
+    }
+    let requested_model = target.model.clone().or_else(|| args.model.clone());
+    let requested_options = target.options.as_ref().map(|o| o.selections());
+    let inherited = &parent.engine.model_selection;
+    let own = parent.engine.provider_instance_id.to_string();
+    let explicit = target.provider_instance_id.is_some();
+    let wanted = target
+        .provider_instance_id
+        .clone()
+        .unwrap_or_else(|| own.clone());
+    if !explicit
+        && let Some(model) = &requested_model
+        && let Some(other) = host.inner.providers.model_elsewhere(&own, model)
+    {
+        let (own, theirs) = crate::core::commands::provider_names(host, &own, &other);
+        return Err(Box::new(err(
+            ErrorCode::InvalidRequest,
+            "model_provider",
+            format!(
+                "This thread runs on {own}, and {model} is a {theirs} model. Omit model to give the child this thread's model, or name its provider with target.providerInstanceId."
+            ),
+        )));
+    }
+    let entry = host.inner.providers.current().and_then(|list| {
+        list.into_iter()
+            .find(|e| e.instance_id.to_string() == wanted)
+    });
+    if explicit {
+        let Some(instance) = host.inner.providers.instance(&wanted) else {
+            return Err(unavailable(
+                "provider_unavailable",
+                format!("Provider instance {wanted} is not registered."),
+            ));
+        };
+        let mut constraints = Vec::new();
+        if !instance.enabled || entry.as_ref().is_some_and(|e| !e.enabled) {
+            constraints.push("Provider instance is disabled.".to_owned());
+        } else if let Some(entry) = &entry {
+            if !entry.probe.installed {
+                constraints.push("Provider executable is not installed.".to_owned());
+            }
+            if matches!(
+                entry.probe.status,
+                goat2_contracts::ServerProviderState::Error
+                    | goat2_contracts::ServerProviderState::Disabled
+            ) {
+                constraints.push(entry.probe.message.clone().unwrap_or_else(|| {
+                    format!(
+                        "Provider status is {}.",
+                        serde_json::to_value(entry.probe.status)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default()
+                    )
+                }));
+            }
+            if entry.probe.auth.status == goat2_contracts::ServerProviderAuthStatus::Unauthenticated
+            {
+                constraints.push("Provider is not authenticated.".to_owned());
+            }
+        }
+        if !constraints.is_empty() {
+            return Err(unavailable(
+                "provider_unavailable",
+                format!(
+                    "Provider {wanted} cannot run a child task: {}",
+                    constraints.join(" ")
+                ),
+            ));
+        }
+    }
+    let models: &[goat2_contracts::ServerProviderModel] =
+        entry.as_ref().map_or(&[], |e| e.probe.models.as_slice());
+    let advertised = |model: &str| {
+        models.iter().find(|m| m.slug == model).or_else(|| {
+            models.iter().find(|m| {
+                m.aliases
+                    .as_ref()
+                    .is_some_and(|a| a.iter().any(|alias| alias.eq_ignore_ascii_case(model)))
+            })
+        })
+    };
+    let descriptors = |model: &str| {
+        advertised(model)
+            .and_then(|m| m.capabilities.as_ref())
+            .and_then(|c| c.option_descriptors.clone())
+    };
+    // v1 antigravityDelegatedModel: "<family>-<thinking>" on Antigravity is the family model with
+    // its reasoning option set.
+    let mut thinking: Option<ProviderOptionSelection> = None;
+    let mut model = requested_model.clone();
+    if let (Some(name), Some(entry)) = (&requested_model, &entry)
+        && entry.driver == "antigravity"
+        && advertised(name).is_none()
+        && let Some((family, value)) = name.rsplit_once('-')
+        && let Some(id) = descriptors(family).and_then(|d| {
+            d.into_iter().find_map(|d| match d {
+                ProviderOptionDescriptor::Select {
+                    id, options, role, ..
+                } if role == Some(goat2_contracts::ProviderOptionRole::Reasoning)
+                    && options.iter().any(|c| c.id == value) =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+        })
+    {
+        thinking = Some(ProviderOptionSelection {
+            id,
+            value: ProviderOptionSelectionValue::Text(value.to_owned()),
+        });
+        model = Some(family.to_owned());
+    }
+    let same = wanted == own;
+    let model = match model {
+        Some(model) => {
+            if explicit && !models.is_empty() && advertised(&model).is_none() {
+                return Err(unavailable(
+                    "model_unavailable",
+                    format!(
+                        "Model {} is not advertised by provider {wanted}.",
+                        requested_model.as_deref().unwrap_or(&model)
+                    ),
+                ));
+            }
+            model
+        }
+        None if same => inherited.model.clone(),
+        None => match models.first() {
+            Some(first) => first.slug.clone(),
+            None => {
+                return Err(unavailable(
+                    "model_unavailable",
+                    format!("Provider {wanted} has no model available for inheritance."),
+                ));
+            }
+        },
+    };
+    let model_descriptors = descriptors(&model);
+    if let Some(requested) = &requested_options {
+        let mut problems = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for selection in requested {
+            if !seen.insert(selection.id.clone()) {
+                problems.push(format!(
+                    "Option {} was specified more than once.",
+                    selection.id
+                ));
+                continue;
+            }
+            let Some(list) = &model_descriptors else {
+                continue;
+            };
+            match list.iter().find(|d| descriptor_id(d) == selection.id) {
+                None => problems.push(format!(
+                    "Unknown option {}; supported options: {}.",
+                    selection.id,
+                    if list.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        list.iter()
+                            .map(descriptor_id)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                )),
+                Some(ProviderOptionDescriptor::Boolean { .. })
+                    if !matches!(selection.value, ProviderOptionSelectionValue::Flag(_)) =>
+                {
+                    problems.push(format!("Option {} expects a boolean value.", selection.id));
+                }
+                Some(ProviderOptionDescriptor::Select { options, .. }) if !matches!(&selection.value, ProviderOptionSelectionValue::Text(v) if options.iter().any(|c| &c.id == v)) =>
+                {
+                    problems.push(format!(
+                        "Option {} must be one of: {}.",
+                        selection.id,
+                        options
+                            .iter()
+                            .map(|c| c.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if !problems.is_empty() {
+            return Err(invalid(format!(
+                "Model {model} on provider {wanted} rejected options: {}",
+                problems.join(" ")
+            )));
+        }
+    }
+    // Options inherit only for the same instance and model (v1 inheritsOptions), filtered to
+    // ids the model still knows (knownOptions).
+    let canonical = |m: &str| advertised(m).map_or(m.to_owned(), |a| a.slug.clone());
+    let inherits = same && canonical(&model) == canonical(&inherited.model);
+    let base = if inherits {
+        inherited
+            .options
+            .clone()
+            .map(|list| match &model_descriptors {
+                Some(d) => list
+                    .into_iter()
+                    .filter(|o| d.iter().any(|x| descriptor_id(x) == o.id))
+                    .collect(),
+                None => list,
+            })
+    } else {
+        None
+    };
+    let base = match (&thinking, &requested_options) {
+        (Some(t), r) if r.as_ref().is_none_or(|r| !r.is_empty()) => {
+            override_options(base, Some(vec![t.clone()]))
+        }
+        _ => base,
+    };
+    let options = override_options(base, requested_options);
+    Ok(goat2_contracts::ModelSelection {
+        instance_id: wanted.into(),
+        model,
+        options,
+    })
+}
+
+fn descriptor_id(d: &goat2_contracts::ProviderOptionDescriptor) -> String {
+    match d {
+        goat2_contracts::ProviderOptionDescriptor::Select { id, .. }
+        | goat2_contracts::ProviderOptionDescriptor::Boolean { id, .. } => id.clone(),
+    }
+}
+
+/// v1 overrideOptionSelections (modelOptionOverrides.ts): each requested id replaces its
+/// inherited value, other inherited values stay, and an empty request clears them.
+fn override_options(
+    inherited: Option<Vec<goat2_contracts::ProviderOptionSelection>>,
+    requested: Option<Vec<goat2_contracts::ProviderOptionSelection>>,
+) -> Option<Vec<goat2_contracts::ProviderOptionSelection>> {
+    let Some(requested) = requested else {
+        return inherited;
+    };
+    let mut out = if requested.is_empty() {
+        Vec::new()
+    } else {
+        inherited.unwrap_or_default()
+    };
+    for selection in requested {
+        match out.iter_mut().find(|o| o.id == selection.id) {
+            Some(slot) => *slot = selection,
+            None => out.push(selection),
+        }
+    }
+    Some(out)
 }

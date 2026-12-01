@@ -5,7 +5,8 @@ use goat2_contracts::{
     ModelSelection, ProviderOptionSelection, ProviderOptionSelectionValue, RuntimeMode,
 };
 use goat2_engine_claude::launch::{
-    CompiledModel, LaunchOptions, LaunchRequest, PermissionMode, SessionIdentity, build_launch,
+    CompiledModel, LaunchOptions, LaunchRequest, PermissionMode, SessionIdentity, SubagentPolicy,
+    build_launch,
 };
 
 fn args(launch: &goat2_engine_claude::process::Launch) -> Vec<String> {
@@ -17,9 +18,13 @@ fn args(launch: &goat2_engine_claude::process::Launch) -> Vec<String> {
 }
 
 fn model(options: Option<Vec<ProviderOptionSelection>>) -> CompiledModel {
+    model_of("claude-opus-5-5", options)
+}
+
+fn model_of(slug: &str, options: Option<Vec<ProviderOptionSelection>>) -> CompiledModel {
     CompiledModel::compile(&ModelSelection {
         instance_id: "claudeAgent".into(),
-        model: "claude-opus-5-5".into(),
+        model: slug.into(),
         options,
     })
 }
@@ -71,6 +76,7 @@ fn full_access_launches_and_resumes_with_bypass_permissions() {
                     permission_mode: PermissionMode::for_runtime_mode(runtime),
                     identity: &identity,
                     mcp_url: None,
+                    subagents: SubagentPolicy::Default,
                 },
             )
             .unwrap();
@@ -113,6 +119,7 @@ fn argv_follows_the_sdk_order_and_options() {
             permission_mode: PermissionMode::Default,
             identity: &identity,
             mcp_url: Some("http://127.0.0.1:4555/mcp"),
+            subagents: SubagentPolicy::Default,
         },
     )
     .unwrap();
@@ -178,10 +185,14 @@ fn argv_follows_the_sdk_order_and_options() {
 
 #[test]
 fn thinking_off_drops_summaries() {
-    let model = model(Some(vec![ProviderOptionSelection {
-        id: "thinking".into(),
-        value: ProviderOptionSelectionValue::Flag(false),
-    }]));
+    // A catalog model that offers the thinking choice (v1 compiles it only for those).
+    let model = model_of(
+        "claude-haiku-4-5",
+        Some(vec![ProviderOptionSelection {
+            id: "thinking".into(),
+            value: ProviderOptionSelectionValue::Flag(false),
+        }]),
+    );
     let identity = SessionIdentity::Resume("s-2".into());
     let (launch, _, _) = build_launch(
         &LaunchOptions::default(),
@@ -191,6 +202,7 @@ fn thinking_off_drops_summaries() {
             permission_mode: PermissionMode::BypassPermissions,
             identity: &identity,
             mcp_url: None,
+            subagents: SubagentPolicy::Default,
         },
     )
     .unwrap();
@@ -241,6 +253,7 @@ fn launch_args_fold_like_v1() {
             permission_mode: PermissionMode::Default,
             identity: &identity,
             mcp_url: None,
+            subagents: SubagentPolicy::Default,
         },
     )
     .unwrap();
@@ -275,6 +288,7 @@ fn launch_args_fold_like_v1() {
             permission_mode: PermissionMode::Default,
             identity: &identity,
             mcp_url: None,
+            subagents: SubagentPolicy::Default,
         },
     )
     .unwrap_err();
@@ -340,7 +354,8 @@ fn terminal_resume_keeps_configuration_and_drops_stream_json_flags() {
             "--mcp-config",
             "/opt/mcp.json",
             "--settings",
-            r#"{"cleanupPeriodDays":3}"#,
+            // v1 compiles Fast Mode off for a model that offers it (claudeModelOptions.ts).
+            r#"{"cleanupPeriodDays":3,"fastMode":false}"#,
             "--append-system-prompt",
             "Be brief.",
             "--resume",
@@ -369,6 +384,7 @@ fn auto_compact_window_env_folds_into_settings_and_preserves_user_keys() {
             permission_mode: PermissionMode::Default,
             identity: &identity,
             mcp_url: None,
+            subagents: SubagentPolicy::Default,
         },
     )
     .unwrap();
@@ -409,6 +425,7 @@ fn auto_compact_window_env_folds_into_settings_and_preserves_user_keys() {
             permission_mode: PermissionMode::Default,
             identity: &identity,
             mcp_url: None,
+            subagents: SubagentPolicy::Default,
         },
     )
     .unwrap();
@@ -437,6 +454,7 @@ fn default_effort_omits_effort_flag() {
                 permission_mode: PermissionMode::Default,
                 identity: &identity,
                 mcp_url: None,
+                subagents: SubagentPolicy::Default,
             },
         )
         .unwrap();
@@ -446,4 +464,225 @@ fn default_effort_omits_effort_flag() {
             "{raw} must omit --effort: {argv:?}"
         );
     }
+}
+
+/// v1 claudeNativeSubagentPolicy (ClaudeNativeSubagentPolicy.ts): zero removes Agent and Task, a
+/// positive limit caps them in the process env and the flag-tier settings env, none keeps
+/// Claude Code's default.
+#[test]
+fn subagent_policy_shapes_the_launch_like_v1() {
+    let model = model(None);
+    let identity = SessionIdentity::New("s-subagents".into());
+    let launch_for = |subagents| {
+        build_launch(
+            &LaunchOptions::default(),
+            &LaunchRequest {
+                cwd: "/tmp",
+                model: &model,
+                permission_mode: PermissionMode::Default,
+                identity: &identity,
+                mcp_url: None,
+                subagents,
+            },
+        )
+        .unwrap()
+        .0
+    };
+    let cap_env = |launch: &goat2_engine_claude::process::Launch| {
+        launch
+            .env_set
+            .iter()
+            .find(|(k, _)| k == "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS")
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+    };
+    let settings_env = |argv: &[String]| {
+        argv.iter()
+            .position(|a| a == "--settings")
+            .and_then(|at| serde_json::from_str::<serde_json::Value>(&argv[at + 1]).ok())
+            .and_then(|s| {
+                s.pointer("/env/CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS")
+                    .cloned()
+            })
+    };
+
+    let off = launch_for(SubagentPolicy::Off);
+    let argv = args(&off);
+    let at = argv
+        .iter()
+        .position(|a| a == "--disallowedTools")
+        .expect("disallowed");
+    assert_eq!(argv[at + 1], "Agent,Task");
+    assert_eq!(cap_env(&off), None);
+
+    let cap = launch_for(SubagentPolicy::Cap(3));
+    let argv = args(&cap);
+    assert!(!argv.contains(&"--disallowedTools".to_string()));
+    assert_eq!(cap_env(&cap).as_deref(), Some("3"));
+    assert_eq!(settings_env(&argv), Some(serde_json::json!("3")));
+
+    let default = launch_for(SubagentPolicy::Default);
+    let argv = args(&default);
+    assert!(!argv.contains(&"--disallowedTools".to_string()));
+    assert_eq!(cap_env(&default), None);
+    assert_eq!(settings_env(&argv), None);
+
+    assert_eq!(SubagentPolicy::for_limit(None), SubagentPolicy::Default);
+    assert_eq!(SubagentPolicy::for_limit(Some(0)), SubagentPolicy::Off);
+    assert_eq!(SubagentPolicy::for_limit(Some(4)), SubagentPolicy::Cap(4));
+}
+
+/// v1 claudeIgnoresSubagentCap: older (before 2.1.217) or unreadable versions ignore the cap.
+#[test]
+fn an_old_or_unreadable_cli_ignores_the_subagent_cap() {
+    use goat2_engine_claude::launch::ignores_subagent_cap;
+    assert!(ignores_subagent_cap(None));
+    assert!(ignores_subagent_cap(Some("garbage")));
+    assert!(ignores_subagent_cap(Some("2.1.216")));
+    assert!(!ignores_subagent_cap(Some("2.1.217")));
+    assert!(!ignores_subagent_cap(Some("2.1.332")));
+    assert!(!ignores_subagent_cap(Some("3.0.0")));
+}
+
+/// v1 claudeToolSearchOverride with Claude Code's auto:N parse (ClaudeAdapterV2.ts:560-574,
+/// ClaudeQueryFlags.ts:21-33).
+#[test]
+fn tool_search_auto_becomes_true_like_v1() {
+    use goat2_engine_claude::launch::{parse_claude_integer, tool_search_override};
+    assert!(!tool_search_override(None));
+    assert!(tool_search_override(Some("auto")));
+    assert!(tool_search_override(Some("auto:50")));
+    assert!(
+        tool_search_override(Some("auto:abc")),
+        "unparsable N counts as auto"
+    );
+    assert!(
+        !tool_search_override(Some("auto:0")),
+        "auto:0 already means on"
+    );
+    assert!(
+        !tool_search_override(Some("auto:100")),
+        "auto:100 means off"
+    );
+    assert!(!tool_search_override(Some("auto:250")), "clamped to 100");
+    assert!(!tool_search_override(Some("true")));
+    assert!(!tool_search_override(Some("false")));
+    assert_eq!(parse_claude_integer("1e1"), Some(10));
+    assert_eq!(parse_claude_integer("1.5e0"), None);
+    assert_eq!(parse_claude_integer("1_000"), Some(1000));
+    assert_eq!(parse_claude_integer("1,000"), Some(1000));
+    assert_eq!(parse_claude_integer("12abc"), Some(12));
+    assert_eq!(parse_claude_integer(" -7 "), Some(-7));
+    assert_eq!(parse_claude_integer("abc"), None);
+}
+
+/// The effective value comes from the launch arguments' settings env first, then the Claude
+/// home's settings, then the launch environment (v1 resolveToolSearchOverride, :2352-2362); an
+/// `auto` one adds `ENABLE_TOOL_SEARCH: "true"` to the --settings env.
+#[test]
+fn tool_search_override_reads_launch_settings_then_files_then_env() {
+    let home = std::env::temp_dir().join(format!("goat2-claude-toolsearch-{}", std::process::id()));
+    let cwd = home.join("work");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let model = model(None);
+    let identity = SessionIdentity::New("s-toolsearch".into());
+    let settings_env = |options: &LaunchOptions| {
+        let (launch, _, _) = build_launch(
+            options,
+            &LaunchRequest {
+                cwd: cwd.to_str().unwrap(),
+                model: &model,
+                permission_mode: PermissionMode::Default,
+                identity: &identity,
+                mcp_url: None,
+                subagents: SubagentPolicy::Default,
+            },
+        )
+        .unwrap();
+        let argv = args(&launch);
+        argv.iter()
+            .position(|a| a == "--settings")
+            .and_then(|at| serde_json::from_str::<serde_json::Value>(&argv[at + 1]).ok())
+            .and_then(|s| s.pointer("/env/ENABLE_TOOL_SEARCH").cloned())
+    };
+    let options_with = |env: Vec<(&str, &str)>, launch_args: Vec<&str>| LaunchOptions {
+        env: env
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        launch_args: launch_args.into_iter().map(String::from).collect(),
+        ..LaunchOptions::default()
+    };
+    let home_str = home.to_str().unwrap();
+    // Nothing set anywhere (an empty Claude home): no override.
+    let plain = options_with(
+        vec![("CLAUDE_CONFIG_DIR", home_str), ("ENABLE_TOOL_SEARCH", "")],
+        vec![],
+    );
+    assert_eq!(settings_env(&plain), None);
+    // The launch environment says auto.
+    let env_auto = options_with(
+        vec![
+            ("CLAUDE_CONFIG_DIR", home_str),
+            ("ENABLE_TOOL_SEARCH", "auto"),
+        ],
+        vec![],
+    );
+    assert_eq!(settings_env(&env_auto), Some(serde_json::json!("true")));
+    // The Claude home's settings beat the environment.
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"env":{"ENABLE_TOOL_SEARCH":"auto:100"}}"#,
+    )
+    .unwrap();
+    assert_eq!(settings_env(&env_auto), None, "user settings say auto:100");
+    // The launch arguments' settings beat the files.
+    let launch_auto = options_with(
+        vec![("CLAUDE_CONFIG_DIR", home_str)],
+        vec!["--settings", r#"{"env":{"ENABLE_TOOL_SEARCH":"auto:10"}}"#],
+    );
+    assert_eq!(settings_env(&launch_auto), Some(serde_json::json!("true")));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A read-only folder adds Edit and Write deny rules after the person's own (`--settings`
+/// permissions), so the thread's attachments and stored tool outputs cannot be rewritten.
+#[test]
+fn read_only_dirs_deny_edits_and_keep_the_persons_rules() {
+    let model = model(None);
+    let identity = SessionIdentity::New("s-readonly".into());
+    let options = LaunchOptions {
+        launch_args: vec![
+            "--settings".into(),
+            r#"{"permissions":{"deny":["Bash(rm:*)"],"allow":["Read"]}}"#.into(),
+        ],
+        read_only_dirs: vec![std::path::PathBuf::from("/data/threads/t1/blobs/")],
+        ..LaunchOptions::default()
+    };
+    let (launch, _, _) = build_launch(
+        &options,
+        &LaunchRequest {
+            cwd: "/tmp",
+            model: &model,
+            permission_mode: PermissionMode::AcceptEdits,
+            identity: &identity,
+            mcp_url: None,
+            subagents: SubagentPolicy::Default,
+        },
+    )
+    .unwrap();
+    let argv = args(&launch);
+    let at = argv.iter().position(|a| a == "--settings").unwrap();
+    let settings: serde_json::Value = serde_json::from_str(&argv[at + 1]).unwrap();
+    assert_eq!(
+        settings["permissions"]["deny"],
+        serde_json::json!([
+            "Bash(rm:*)",
+            "Edit(//data/threads/t1/blobs/**)",
+            "Write(//data/threads/t1/blobs/**)"
+        ])
+    );
+    assert_eq!(
+        settings["permissions"]["allow"],
+        serde_json::json!(["Read"])
+    );
 }

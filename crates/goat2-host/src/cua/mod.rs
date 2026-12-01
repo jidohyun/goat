@@ -11,9 +11,12 @@
 
 pub mod action_outcome;
 pub mod approvals;
+pub mod desk;
 pub mod desktop;
 pub mod driver;
 pub mod driver_outcome;
+pub mod engine;
+pub mod human_input;
 pub mod input_log;
 pub mod js;
 pub mod lease_messages;

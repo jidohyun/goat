@@ -10,9 +10,22 @@ use goat2_host::engine::fake::{FakeCall, FakeEngine, FakeScript};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
-async fn next_json(
-    ws: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
-) -> Value {
+/// A UI WebSocket client: frames in, and pongs out ([next_json]).
+trait Client:
+    StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + SinkExt<Message> + Unpin
+{
+}
+impl<T> Client for T where
+    T: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + SinkExt<Message>
+        + Unpin
+{
+}
+
+/// The next text frame. The host's heartbeat ping is answered with the pong the app sends
+/// (apps/web/src/host/store.ts) and skipped: a run past the 30 s ping interval would otherwise
+/// read it among the frames it asserts on, and a client silent for three intervals is dropped.
+async fn next_json(ws: &mut impl Client) -> Value {
     loop {
         let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
             .await
@@ -20,15 +33,18 @@ async fn next_json(
             .expect("open")
             .expect("ok");
         if let Message::Text(text) = msg {
-            return serde_json::from_str(&text).unwrap();
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            if frame["type"] == "ping" {
+                let pong = json!({"type": "pong", "at": frame["at"]}).to_string();
+                let _ = ws.send(Message::text(pong)).await;
+                continue;
+            }
+            return frame;
         }
     }
 }
 
-async fn until(
-    ws: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
-    pred: impl Fn(&Value) -> bool,
-) -> (Value, Vec<Value>) {
+async fn until(ws: &mut impl Client, pred: impl Fn(&Value) -> bool) -> (Value, Vec<Value>) {
     let mut seen = Vec::new();
     loop {
         let frame = next_json(ws).await;
@@ -158,7 +174,7 @@ async fn ui_and_agent_paths_through_the_real_server() {
         .collect();
     assert_eq!(names, vec!["goat_describe", "goat_call", "goat_screen_run"]);
     let (_, refused) = mcp(&ready.mcp_url, &token, "tools/call", json!({
-        "name":"goat_screen_run", "arguments":{"code":"1+1", "invocationToken":format!("scrnv1_{}", "A".repeat(43))}
+        "name":"goat_screen_run", "arguments":{"code":"return 1+1", "invocationToken":format!("scrnv1_{}", "A".repeat(43))}
     })).await;
     assert_eq!(
         refused["result"]["structuredContent"]["error"]["reason"],
@@ -170,7 +186,7 @@ async fn ui_and_agent_paths_through_the_real_server() {
         &token,
         "tools/call",
         json!({
-            "name":"goat_screen_run", "arguments":{"code":"1+1", "title":"private title"}
+            "name":"goat_screen_run", "arguments":{"code":"return 1+1", "title":"private title"}
         }),
     )
     .await;
@@ -201,7 +217,7 @@ async fn ui_and_agent_paths_through_the_real_server() {
         &token,
         "tools/call",
         json!({
-            "name":"goat_screen_run", "arguments":{"code":"'abcdefgh'", "limits":{"returnBytes":2}}
+            "name":"goat_screen_run", "arguments":{"code":"return 'abcdefgh'", "limits":{"returnBytes":2}}
         }),
     )
     .await;
@@ -221,7 +237,7 @@ async fn ui_and_agent_paths_through_the_real_server() {
         &token,
         "tools/call",
         json!({
-            "name":"goat_screen_run", "arguments":{"code":"await screen.listTabs()"}
+            "name":"goat_screen_run", "arguments":{"code":"return await screen.listTabs()"}
         }),
     )
     .await;
@@ -272,12 +288,12 @@ async fn ui_and_agent_paths_through_the_real_server() {
         (
             "screen-acp",
             "Run mcp_goat_goat_screen_run?",
-            json!({"code":"SOURCE_CANARY"}),
+            json!({"code":"return SOURCE_CANARY"}),
         ),
         (
             "screen-acp-conflicting-tool-name",
             "goat_call",
-            json!({"path":"screen.run","args":{"code":"SOURCE_CANARY"},"tool_name":"other__read"}),
+            json!({"path":"screen.run","args":{"code":"return SOURCE_CANARY"},"tool_name":"other__read"}),
         ),
         (
             "screen-grok-direct",
@@ -947,7 +963,7 @@ async fn stop_then_reload_keeps_the_cut_off_answer() {
 
 /// Every frame read so far, and the first one matching `pred`.
 async fn until_all(
-    ws: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
+    ws: &mut impl Client,
     all: &mut Vec<Value>,
     pred: impl Fn(&Value) -> bool,
 ) -> Value {

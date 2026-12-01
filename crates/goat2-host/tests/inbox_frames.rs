@@ -543,6 +543,70 @@ async fn inbox_frames_answer_or_refuse_and_never_echo_a_secret() {
             assert_eq!(response["error"]["reason"], "not_available", "{response}");
         }
     }
+    // list_worktrees answers (P5-W): no project, so an empty inventory, each use scanned again.
+    for attempt in 0..2 {
+        let req = format!("list-{attempt}");
+        ws.send(Message::text(
+            json!({"type":"list_worktrees","reqId":req,"clientRequestId":"list_worktrees"})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+        let response = until(&mut ws, &mut all, |f| {
+            f["type"] == "command_result" && f["reqId"] == req
+        })
+        .await;
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(
+            response["value"]["worktreeInventory"],
+            json!({"worktrees": [], "snapshots": [], "truncated": false}),
+            "{response}"
+        );
+    }
+    // remove_worktree answers (P5-W): a path that is no worktree is refused not_a_worktree, a
+    // passing refusal, so the same key is refused again rather than replayed as cached.
+    for attempt in 0..2 {
+        let req = format!("remove-{attempt}");
+        ws.send(Message::text(json!({"type":"remove_worktree","reqId":req,"clientRequestId":"remove_worktree","path":"/repo/worktree"}).to_string())).await.unwrap();
+        let response = until(&mut ws, &mut all, |f| {
+            f["type"] == "command_result" && f["reqId"] == req
+        })
+        .await;
+        assert_eq!(response["error"]["reason"], "not_a_worktree", "{response}");
+    }
+    ws.send(Message::text(json!({"type":"remove_worktree","reqId":"list-as-remove","clientRequestId":"list_worktrees","path":"/repo/worktree"}).to_string())).await.unwrap();
+    let as_remove = until(&mut ws, &mut all, |f| {
+        f["type"] == "command_result" && f["reqId"] == "list-as-remove"
+    })
+    .await;
+    assert_eq!(
+        as_remove["error"]["reason"], "idempotency_conflict",
+        "{as_remove}"
+    );
+    ws.send(Message::text(json!({"type":"list_worktrees","reqId":"list-other-repo","clientRequestId":"list_worktrees","repo":"/another"}).to_string())).await.unwrap();
+    let other_repo = until(&mut ws, &mut all, |f| {
+        f["type"] == "command_result" && f["reqId"] == "list-other-repo"
+    })
+    .await;
+    assert_eq!(
+        other_repo["error"]["reason"], "idempotency_conflict",
+        "{other_repo}"
+    );
+    for (kind, field) in [("list_worktrees", "repo"), ("remove_worktree", "path")] {
+        let req = format!("{kind}-long-path");
+        let mut request = json!({"type":kind,"reqId":req,"clientRequestId":req});
+        request[field] = json!(format!("/{}", "x".repeat(4096)));
+        ws.send(Message::text(request.to_string())).await.unwrap();
+        let result = until(&mut ws, &mut all, |f| {
+            f["type"] == "command_result" && f["reqId"] == req
+        })
+        .await;
+        assert_eq!(result["error"]["reason"], "invalid_request", "{result}");
+        assert_eq!(
+            result["error"]["message"], "worktree path is too long",
+            "{result}"
+        );
+    }
     // A workspace status read reserves its key with its arguments (C5-37 review P1): the same key
     // for another thread, or for a command, is an idempotency_conflict; an identical read reran above.
     ws.send(Message::text(json!({"type":"get_thread_workspace_status","reqId":"status-other","clientRequestId":"get_thread_workspace_status","threadId":"another"}).to_string())).await.unwrap();

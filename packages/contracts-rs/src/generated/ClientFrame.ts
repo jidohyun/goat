@@ -76,7 +76,7 @@ import type { JsonValue } from "./serde_json/JsonValue.ts";
  * envelopes small. JSON Schema counts code points rather than UTF-16 units; serde is
  * authoritative.
  */
-export type ClientFrame = { "type": "open_machine", reqId: string, clientRequestId: string, machine: MachineRef, } | { "type": "set_machine_interest", reqId: string, clientRequestId: string, machine: MachineRef, level: MachineInterest, } | { "type": "subscribe_fleet", subId: string, } | { "type": "subscribe_phones", subId: string, } | { "type": "subscribe_storage_cleanup", subId: string, } | { "type": "run_storage_cleanup", reqId: string, clientRequestId: string, } | { "type": "respond_worktree_cleanup_preview", reqId: string, clientRequestId: string, previewId: CleanupPreviewId, response: CleanupPreviewResponse, } | { "type": "get_thread_workspace_status", reqId: string, clientRequestId: string, threadId: ThreadId, } | { "type": "restore_thread_workspace", reqId: string, clientRequestId: string, threadId: ThreadId, mode: WorkspaceRestoreMode, } | { "type": "subscribe_providers", subId: string, } | { "type": "subscribe_inbox", subId: string,
+export type ClientFrame = { "type": "open_machine", reqId: string, clientRequestId: string, machine: MachineRef, } | { "type": "set_machine_interest", reqId: string, clientRequestId: string, machine: MachineRef, level: MachineInterest, } | { "type": "subscribe_fleet", subId: string, } | { "type": "subscribe_phones", subId: string, } | { "type": "subscribe_storage_cleanup", subId: string, } | { "type": "run_storage_cleanup", reqId: string, clientRequestId: string, } | { "type": "respond_worktree_cleanup_preview", reqId: string, clientRequestId: string, previewId: CleanupPreviewId, response: CleanupPreviewResponse, } | { "type": "list_worktrees", reqId: string, clientRequestId: string, repo?: string, } | { "type": "remove_worktree", reqId: string, clientRequestId: string, path?: string, threadId?: ThreadId, force?: boolean, deleteBranch?: boolean, deleteUnsavedBranch?: boolean, } | { "type": "get_thread_workspace_status", reqId: string, clientRequestId: string, threadId: ThreadId, } | { "type": "restore_thread_workspace", reqId: string, clientRequestId: string, threadId: ThreadId, mode: WorkspaceRestoreMode, } | { "type": "subscribe_providers", subId: string, } | { "type": "subscribe_inbox", subId: string,
 /**
  * `true`: this client understands `inbox` frames with `part` (C5-20; absent-only, null is
  * invalid). Absent or `false`: the host sends every `inbox` frame whole, as before, and
@@ -220,7 +220,27 @@ includeMatchingRemoteRefs?: boolean, refKind?: VcsRefKind, refresh?: boolean,
 /**
  * 1..=200 (v1 `GIT_LIST_BRANCHES_MAX_LIMIT`); 100 when absent.
  */
-limit?: number, } | { "type": "subscribe_terminal", subId: string, terminalId: string, after?: TerminalCursor, cols: number, rows: number, } | { "type": "terminal_input", terminalId: string, data: string, } | { "type": "terminal_resize", terminalId: string, cols: number, rows: number, } | { "type": "workspace_list_entries", reqId: string, clientRequestId: string, cwd: string, directoryPath: string, } | { "type": "browse_directory", reqId: string, clientRequestId: string, partialPath: string, cwd?: string, } | { "type": "workspace_read_file", reqId: string, clientRequestId: string, cwd: string, relativePath: string,
+limit?: number, } | { "type": "search_threads", reqId: string, clientRequestId: string, query: string,
+/**
+ * Only threads in these projects (v1 `projectIds`); absent searches every project.
+ */
+projectIds?: Array<ProjectId>,
+/**
+ * Archived threads too (default false).
+ */
+includeArchived?: boolean,
+/**
+ * Titles only, no message search (v1 `titlesOnly`, for pickers).
+ */
+titlesOnly?: boolean,
+/**
+ * Page size, 1..=50 (v1 `limit`); 50 when absent.
+ */
+limit?: number,
+/**
+ * Matches to skip: a previous answer's `nextOffset`.
+ */
+offset?: number, } | { "type": "subscribe_terminal", subId: string, terminalId: string, after?: TerminalCursor, cols: number, rows: number, } | { "type": "terminal_input", terminalId: string, data: string, } | { "type": "terminal_resize", terminalId: string, cols: number, rows: number, } | { "type": "workspace_list_entries", reqId: string, clientRequestId: string, cwd: string, directoryPath: string, } | { "type": "browse_directory", reqId: string, clientRequestId: string, partialPath: string, cwd?: string, } | { "type": "workspace_read_file", reqId: string, clientRequestId: string, cwd: string, relativePath: string,
 /**
  * An absent file answers `exists: false` with empty contents instead of a refusal.
  */

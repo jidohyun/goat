@@ -1,0 +1,615 @@
+//! `remove_worktree` (C5-39) on this host: one worktree removed on a person's request.
+//!
+//! v1 `WorktreeInventoryService.removeChecked` (`apps/server/src/mcp/WorktreeInventoryService.ts`
+//! :634-720 @ `916b5ccc1b2`): find the worktree among the projects' repositories on fresh facts,
+//! refuse a main checkout, a project folder or a busy thread whatever the flags, refuse unsaved
+//! work unless `force`, refuse deleting a branch whose commits nothing else holds unless
+//! `deleteUnsavedBranch`, recheck the holders right before the removal, then remove and delete the
+//! branch if asked. The removal itself is the owner's snapshot + rename-to-trash
+//! (`worktree/removal.rs`), so even a forced removal keeps a restorable snapshot.
+
+use std::path::{Path, PathBuf};
+
+use goat2_contracts::{InventoryNote, ProjectText, WorktreeRemoval};
+
+use super::git::{Git, GitOptions};
+use super::inventory::{
+    InventoryError, WorktreeFacts, host_context, saved_by, scan, threads_within, unsaved_work,
+};
+use super::removal::{RemovalInput, RemovalOutcome, remove};
+
+/// Why a removal was refused (C5-39 reasons), or that its outcome is unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoveRefusal {
+    Busy(String),
+    MainCheckout(String),
+    ProjectFolder(String),
+    UnsavedWork(String),
+    InUse(String),
+    NotAWorktree(String),
+    Unavailable(String),
+    /// The clientRequestId was used for another removal.
+    Conflict(String),
+    /// deleteBranch refused: it is (or may be) the repository's default branch, whatever the flags.
+    DefaultBranch(String),
+    /// A step after the folder was moved failed; never retried.
+    Unknown(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RemoveRequest {
+    pub path: Option<PathBuf>,
+    pub thread_id: Option<String>,
+    pub force: bool,
+    pub delete_branch: bool,
+    pub delete_unsaved_branch: bool,
+    /// Set by [host_remove_worktree_keyed]: written right before the folder moves.
+    pub pending: Option<PendingReceipt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingReceipt {
+    pub data_dir: PathBuf,
+    pub key: String,
+    pub args: String,
+}
+
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn note(text: String) -> InventoryNote {
+    let mut t = text;
+    while t.encode_utf16().count() > 1024 {
+        t.pop();
+    }
+    InventoryNote(t)
+}
+
+/// The threads bound to `path` that would make a removal unsafe now: busy (a run, a queue, an ask)
+/// or with a live engine session (its process may have files open there).
+fn holder_now(host: &crate::core::Host, path: &Path) -> Option<String> {
+    let ctx = host_context(host).ok()?;
+    let alive: Vec<String> = host
+        .inner
+        .runtime
+        .lock()
+        .expect("runtime")
+        .iter()
+        .filter(|(_, rt)| rt.session_alive)
+        .map(|(id, _)| id.as_str().to_string())
+        .collect();
+    threads_within(&ctx.threads, path)
+        .into_iter()
+        .find_map(|t| {
+            if t.busy {
+                Some(format!(
+                    "thread {} ({}) is running or has pending work",
+                    t.thread_id, t.title
+                ))
+            } else if alive.contains(&t.thread_id) {
+                Some(format!(
+                    "thread {} ({}) still has its agent session open",
+                    t.thread_id, t.title
+                ))
+            } else {
+                None
+            }
+        })
+}
+
+pub async fn host_remove_worktree(
+    host: &crate::core::Host,
+    request: &RemoveRequest,
+) -> Result<WorktreeRemoval, RemoveRefusal> {
+    let git = Git::default();
+    let target = match (&request.path, &request.thread_id) {
+        (Some(path), None) => path.clone(),
+        (None, Some(id)) => {
+            let card = host
+                .inner
+                .store
+                .card(&goat2_contracts::ThreadId::from(id.as_str()))
+                .ok_or_else(|| RemoveRefusal::NotAWorktree(format!("no thread {id}")))?;
+            let path = card
+                .workspace
+                .and_then(|w| w.worktree_path)
+                .ok_or_else(|| {
+                    RemoveRefusal::NotAWorktree(format!("thread {id} has no worktree"))
+                })?;
+            PathBuf::from(path)
+        }
+        _ => {
+            return Err(RemoveRefusal::NotAWorktree(
+                "give exactly one of path and threadId".into(),
+            ));
+        }
+    };
+    let ctx = host_context(host).map_err(|e| match e {
+        InventoryError::Unavailable(m) | InventoryError::InvalidRequest(m) => {
+            RemoveRefusal::Unavailable(m)
+        }
+    })?;
+    let key = real(&target);
+    let facts = scan(&git, &ctx, Some(&target)).await.map_err(|e| match e {
+        InventoryError::InvalidRequest(m) | InventoryError::Unavailable(m) => {
+            RemoveRefusal::NotAWorktree(m)
+        }
+    })?;
+    let Some(facts) = facts.into_iter().find(|f| real(&f.entry.path) == key) else {
+        return Err(RemoveRefusal::NotAWorktree(format!(
+            "{} is not a worktree of a GOAT project",
+            target.display()
+        )));
+    };
+    let shown = facts.entry.path.display().to_string();
+    if facts.entry.main {
+        return Err(RemoveRefusal::MainCheckout(format!(
+            "Refused to remove {shown}: it is the repository's main checkout."
+        )));
+    }
+    if facts.holds_project {
+        return Err(RemoveRefusal::ProjectFolder(format!(
+            "Refused to remove {shown}: it is, or contains, a GOAT project's folder."
+        )));
+    }
+    if let Some(busy) = facts.entry.threads.iter().find(|t| t.busy) {
+        return Err(RemoveRefusal::Busy(format!(
+            "Refused to remove {shown}: thread {} ({}) is running or has pending work; interrupt it or wait for it to finish.",
+            busy.thread_id, busy.title
+        )));
+    }
+    let work = unsaved_work(&git, &facts).await;
+    let mut notes = Vec::new();
+    match &work {
+        Err(blocker) if !request.force => {
+            return Err(RemoveRefusal::UnsavedWork(format!(
+                "Refused to remove {shown}: {blocker}. Pass force to remove it anyway (a snapshot is saved first)."
+            )));
+        }
+        Err(blocker) => notes.push(note(format!("Forced past: {blocker}."))),
+        Ok(_) => {}
+    }
+    let branch = facts.entry.branch.clone();
+    if request.delete_branch
+        && let Some(refusal) = branch_blocker(&git, &facts, request.delete_unsaved_branch).await
+    {
+        return Err(match refusal {
+            BranchRefusal::Default(why) => {
+                RemoveRefusal::DefaultBranch(format!("Refused to remove {shown}: {why}."))
+            }
+            BranchRefusal::Unsaved(why) => {
+                RemoveRefusal::UnsavedWork(format!("Refused to remove {shown}: {why}."))
+            }
+        });
+    }
+    let repository = facts.entry.repository.clone();
+    let mut recoverable = None;
+    let mut retained = false;
+    if facts.entry.missing {
+        // No folder to snapshot or move: only git's entry goes (v1 removed it the same way).
+        super::remove::prune_worktrees(&git, &repository)
+            .await
+            // Nothing was changed when the prune fails: a passing refusal (review P3).
+            .map_err(|e| {
+                RemoveRefusal::Unavailable(format!("git worktree prune failed: {}", e.detail))
+            })?;
+    } else {
+        let data_dir = &host.inner.opts.data_dir;
+        let input = RemovalInput {
+            thread_id: facts
+                .entry
+                .threads
+                .first()
+                .map(|t| t.thread_id.clone())
+                .unwrap_or_else(|| "worktree".into()),
+            project_id: None,
+            worktree_path: facts.entry.path.clone(),
+            branch: branch.clone(),
+            base_ref: None,
+            reason: "removed on request".into(),
+            trash_root: data_dir.join("trash").join("worktrees"),
+        };
+        let path = facts.entry.path.clone();
+        let pending = request.pending.clone();
+        match remove(
+            &git,
+            &host.inner.worktree_snapshots,
+            &input,
+            None,
+            move || {
+                if let Some(reason) = holder_now(host, &path) {
+                    return Some(reason);
+                }
+                // The last step before the folder moves: a pending receipt, so a host that stops now
+                // replays unknown for this key.
+                if let Some(p) = pending {
+                    let receipt = Receipt {
+                        key: p.key,
+                        args: p.args,
+                        at_ms: super::snapshot::now_ms(),
+                        removal: None,
+                        unknown: Some(PENDING.into()),
+                    };
+                    if let Err(e) = record_receipt(&p.data_dir, receipt) {
+                        return Some(format!("its removal could not be recorded ({e})"));
+                    }
+                }
+                None
+            },
+        )
+        .await
+        {
+            RemovalOutcome::Kept { reason } => {
+                return Err(RemoveRefusal::InUse(format!(
+                    "Refused to remove {shown}: {reason}."
+                )));
+            }
+            RemovalOutcome::Removed { snapshot_ref, .. } => {
+                notes.push(note(format!("A snapshot was saved as {snapshot_ref}.")));
+            }
+            RemovalOutcome::Retained {
+                snapshot_ref,
+                recoverable_path,
+                reason,
+                ..
+            } => {
+                notes.push(note(format!(
+                    "The folder was moved to {} instead of deleted: {reason}. A snapshot was saved as {snapshot_ref}.",
+                    recoverable_path.display()
+                )));
+                recoverable = Some(recoverable_path);
+                // The folder changed during the removal: its branch may hold commits made since the
+                // snapshot, so it stays, and so does the scratch folder (review P3).
+                retained = true;
+            }
+            RemovalOutcome::Unknown {
+                snapshot_ref,
+                recoverable_path,
+                reason,
+            } => {
+                return Err(RemoveRefusal::Unknown(format!(
+                    "The removal of {shown} did not finish: {reason}. Snapshot {snapshot_ref}{}.",
+                    recoverable_path
+                        .map(|p| format!("; the folder is at {}", p.display()))
+                        .unwrap_or_default()
+                )));
+            }
+        }
+        // The worktree's scratch folder goes with it.
+        let scratch = super::directory::scratch_dir(
+            &super::directory::scratch_root(&data_dir.join("worktrees")),
+            &facts.entry.path,
+        );
+        if !retained
+            && scratch.exists()
+            && let Err(e) = std::fs::remove_dir_all(&scratch)
+        {
+            tracing::warn!(path = %scratch.display(), error = %e, "could not remove the worktree's scratch folder");
+        }
+    }
+    let mut branch_deleted = false;
+    if request.delete_branch
+        && retained
+        && let Some(b) = &branch
+    {
+        notes.push(note(format!(
+            "Branch {b} was kept: the folder changed while it was removed."
+        )));
+    } else if request.delete_branch
+        && let Some(b) = &branch
+    {
+        match git
+            .run(
+                "worktree.remove",
+                &repository,
+                &["branch", "-D", "--", b],
+                GitOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => branch_deleted = true,
+            Err(e) => notes.push(note(format!("Branch {b} was kept: {}", e.detail))),
+        }
+    }
+    Ok(WorktreeRemoval {
+        removed: true,
+        branch: branch.as_deref().and_then(|b| ProjectText::parse(b).ok()),
+        branch_deleted,
+        notes,
+        recoverable_path: recoverable.and_then(|p| ProjectText::parse(&p.to_string_lossy()).ok()),
+    })
+}
+
+/// One line of `git` output, or None.
+async fn line(git: &Git, cwd: &Path, args: &[&str], secs: u64) -> Option<String> {
+    let out = git
+        .run(
+            "worktree.remove",
+            cwd,
+            args,
+            GitOptions {
+                allow_non_zero_exit: true,
+                timeout: Some(std::time::Duration::from_secs(secs)),
+                ..Default::default()
+            },
+        )
+        .await
+        .ok()?;
+    if !out.success() {
+        return None;
+    }
+    super::git::complete("worktree.remove", cwd, &out).ok()?;
+    Some(out.stdout)
+}
+
+/// v1 `remoteDefaultBranch` (WorktreeInventoryService.ts:544-562): the recorded remote HEAD, or
+/// the remote's own answer when none is recorded.
+async fn remote_default_branch(git: &Git, repo: &Path, remote: &str) -> Option<String> {
+    if let Some(recorded) = line(
+        git,
+        repo,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            &format!("refs/remotes/{remote}/HEAD"),
+        ],
+        10,
+    )
+    .await
+        && let Some(b) = recorded
+            .trim()
+            .strip_prefix(&format!("refs/remotes/{remote}/"))
+        && !b.is_empty()
+    {
+        return Some(b.to_string());
+    }
+    let listed = line(git, repo, &["ls-remote", "--symref", remote, "HEAD"], 15).await?;
+    listed.lines().find_map(|l| {
+        let rest = l.strip_prefix("ref: refs/heads/")?;
+        let (name, tail) = rest.split_once('\t')?;
+        (tail == "HEAD" && !name.is_empty()).then(|| name.to_string())
+    })
+}
+
+/// v1 `branchBlocker` (WorktreeInventoryService.ts:565-605): why the branch must outlive its
+/// worktree, or None when deleting it loses nothing. The default branch is refused whatever the
+/// flags; when the remote cannot name its default, main/master and any branch the remote also has
+/// are treated as possibly the default. Commits nothing else holds need deleteUnsavedBranch.
+enum BranchRefusal {
+    Default(String),
+    Unsaved(String),
+}
+
+async fn branch_blocker(
+    git: &Git,
+    facts: &WorktreeFacts,
+    delete_unsaved: bool,
+) -> Option<BranchRefusal> {
+    let branch = facts.entry.branch.as_deref()?;
+    let repo = &facts.entry.repository;
+    let remotes: Vec<String> = line(git, repo, &["remote"], 10)
+        .await
+        .map(|s| {
+            s.lines()
+                .map(str::to_string)
+                .filter(|r| !r.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let remote = super::create::primary_remote(&remotes);
+    let default = match &remote {
+        Some(r) => remote_default_branch(git, repo, r).await,
+        None => None,
+    };
+    match default {
+        Some(d) if d == branch => {
+            return Some(BranchRefusal::Default(format!(
+                "branch {branch} is the repository's default branch"
+            )));
+        }
+        Some(_) => {}
+        None => {
+            if branch == "main" || branch == "master" {
+                return Some(BranchRefusal::Default(format!(
+                    "branch {branch} is the repository's default branch"
+                )));
+            }
+            if let Some(r) = &remote {
+                // A remote that cannot be asked counts as having the branch (fail closed, v1).
+                let on_remote = match line(
+                    git,
+                    repo,
+                    &["ls-remote", "--heads", r, &format!("refs/heads/{branch}")],
+                    15,
+                )
+                .await
+                {
+                    Some(out) => !out.trim().is_empty(),
+                    None => true,
+                };
+                if on_remote {
+                    return Some(BranchRefusal::Default(format!(
+                        "branch {branch} may be the repository's default branch: {r} could not be asked for its default and has a branch of this name"
+                    )));
+                }
+            }
+        }
+    }
+    if saved_by(git, facts).await.is_none() && !delete_unsaved {
+        return Some(BranchRefusal::Unsaved(format!(
+            "branch {branch} holds commits on no remote or other branch. Pass deleteUnsavedBranch to delete it anyway"
+        )));
+    }
+    None
+}
+
+/// One removal's durable answer by its clientRequestId (lane E P2 on 251d33ddf0d): a same-key retry
+/// after a restart, or after the in-memory command cache let the key go, gets the original answer
+/// (the folder is gone by then, so running again would say not_a_worktree). Kept in
+/// `<data dir>/worktree-removals.json`, the newest 500 for 30 days, written whole and atomically;
+/// like the C5-36 upload record. Only outcomes are kept: a refusal before the move passes and reruns.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Receipt {
+    pub key: String,
+    pub args: String,
+    pub at_ms: i64,
+    /// The answer, or the unknown outcome's text.
+    pub removal: Option<WorktreeRemoval>,
+    pub unknown: Option<String>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ReceiptsFile {
+    version: u32,
+    receipts: Vec<Receipt>,
+}
+
+static RECEIPTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const RECEIPT_KEEP: usize = 500;
+const RECEIPT_DAYS_MS: i64 = 30 * 86_400_000;
+
+fn receipts_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("worktree-removals.json")
+}
+
+fn read_receipts(file: &Path) -> Result<Vec<Receipt>, String> {
+    match std::fs::read(file) {
+        Ok(bytes) => {
+            let parsed: ReceiptsFile = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("cannot read the worktree removal receipts: {e}"))?;
+            if parsed.version > 1 {
+                return Err("the worktree removal receipts are from a newer GOAT".into());
+            }
+            Ok(parsed.receipts)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("cannot read the worktree removal receipts: {e}")),
+    }
+}
+
+/// The receipt for `key`, if any. An unreadable file is an error, never "no receipt" (that would
+/// run a removal again).
+pub fn find_receipt(data_dir: &Path, key: &str) -> Result<Option<Receipt>, String> {
+    let _g = RECEIPTS.lock().unwrap();
+    Ok(read_receipts(&receipts_file(data_dir))?
+        .into_iter()
+        .find(|r| r.key == key))
+}
+
+pub fn record_receipt(data_dir: &Path, receipt: Receipt) -> Result<(), String> {
+    let _g = RECEIPTS.lock().unwrap();
+    let file = receipts_file(data_dir);
+    let mut receipts = read_receipts(&file)?;
+    let cutoff = receipt.at_ms - RECEIPT_DAYS_MS;
+    receipts.retain(|r| r.key != receipt.key && r.at_ms > cutoff);
+    receipts.push(receipt);
+    if receipts.len() > RECEIPT_KEEP {
+        let extra = receipts.len() - RECEIPT_KEEP;
+        receipts.drain(..extra);
+    }
+    write_receipts(data_dir, &file, receipts)
+}
+
+fn write_receipts(data_dir: &Path, file: &Path, receipts: Vec<Receipt>) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(&ReceiptsFile {
+        version: 1,
+        receipts,
+    })
+    .map_err(|e| e.to_string())?;
+    let tmp = file.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, file).map_err(|e| e.to_string())?;
+    std::fs::File::open(data_dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| e.to_string())
+}
+
+/// Text of a pending receipt: written right before the folder moves, replaced by the outcome.
+const PENDING: &str = "the host stopped while this worktree was being removed; its folder may be in the trash folder under the data dir";
+
+/// `remove_worktree` under its clientRequestId (lane E and cc-03 review of the receipts): a stored
+/// outcome replays (other args under the key conflict); a pending receipt is written right before
+/// the folder moves, so a host that stops between the move and the outcome replays unknown, never
+/// "not a worktree"; a refusal before the move forgets the key, so a retry runs again.
+pub async fn host_remove_worktree_keyed(
+    host: &crate::core::Host,
+    key: &str,
+    args: &str,
+    request: &RemoveRequest,
+) -> Result<WorktreeRemoval, RemoveRefusal> {
+    let data_dir = host.inner.opts.data_dir.clone();
+    let found = {
+        let (data_dir, key) = (data_dir.clone(), key.to_string());
+        tokio::task::spawn_blocking(move || find_receipt(&data_dir, &key))
+            .await
+            .map_err(|e| RemoveRefusal::Unavailable(e.to_string()))?
+            .map_err(RemoveRefusal::Unavailable)?
+    };
+    if let Some(receipt) = found {
+        if receipt.args != args {
+            return Err(RemoveRefusal::Conflict(
+                "this clientRequestId was used for another removal".into(),
+            ));
+        }
+        return match (receipt.removal, receipt.unknown) {
+            (Some(removal), _) => Ok(removal),
+            (None, unknown) => {
+                Err(RemoveRefusal::Unknown(unknown.unwrap_or_else(|| {
+                    "the removal's outcome is unknown".into()
+                })))
+            }
+        };
+    }
+    let mut keyed = request.clone();
+    keyed.pending = Some(PendingReceipt {
+        data_dir: data_dir.clone(),
+        key: key.to_string(),
+        args: args.to_string(),
+    });
+    let result = host_remove_worktree(host, &keyed).await;
+    let receipt = |removal: Option<WorktreeRemoval>, unknown: Option<String>| Receipt {
+        key: key.to_string(),
+        args: args.to_string(),
+        at_ms: super::snapshot::now_ms(),
+        removal,
+        unknown,
+    };
+    let write = match &result {
+        Ok(removal) => Some(receipt(Some(removal.clone()), None)),
+        Err(RemoveRefusal::Unknown(m)) => Some(receipt(None, Some(m.clone()))),
+        Err(_) => None,
+    };
+    let (dir, key) = (data_dir, key.to_string());
+    let stored = tokio::task::spawn_blocking(move || match write {
+        Some(r) => record_receipt(&dir, r),
+        None => forget_receipt(&dir, &key),
+    })
+    .await;
+    match stored {
+        Ok(Ok(())) => {}
+        // The outcome stands; only a same-key retry after a restart could then run again.
+        Ok(Err(e)) => tracing::warn!(error = %e, "could not update a worktree removal receipt"),
+        Err(e) => tracing::warn!(error = %e, "could not update a worktree removal receipt"),
+    }
+    result
+}
+
+/// Drops `key`'s receipt (a refusal before the move: nothing happened).
+pub fn forget_receipt(data_dir: &Path, key: &str) -> Result<(), String> {
+    let _g = RECEIPTS.lock().unwrap();
+    let file = receipts_file(data_dir);
+    let mut receipts = read_receipts(&file)?;
+    let before = receipts.len();
+    receipts.retain(|r| r.key != key);
+    if receipts.len() == before {
+        return Ok(());
+    }
+    write_receipts(data_dir, &file, receipts)
+}

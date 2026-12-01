@@ -21,7 +21,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use goat2_contracts::{ModelSelection, ProviderOptionSelectionValue, RuntimeMode};
+use goat2_contracts::{ModelSelection, RuntimeMode};
 use serde_json::{Map, Value, json};
 
 use crate::process::Launch;
@@ -72,49 +72,28 @@ impl PermissionMode {
     }
 }
 
-/// The model part of a v1 `ModelSelection` as Claude Code takes it (v1
-/// `compileClaudeModelSelection`, `claudeModelOptions.ts:31-79`, without the model catalog:
-/// the model id goes through as written and only the `effort`, `thinking` and `fastMode` options
-/// are read).
+/// The model part of a v1 `ModelSelection` as Claude Code takes it: v1
+/// `compileClaudeModelSelection` (`claudeModelOptions.ts`) against the bundled catalog
+/// ([crate::catalog::compile]): catalog effort with its `effortMap`, the `[1m]` model suffix, the
+/// Ultracode toggle and Ultrathink as a prompt prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledModel {
     pub api_model_id: String,
     pub effort: Option<String>,
-    /// Claude settings from the options (`alwaysThinkingEnabled`, `fastMode`).
+    /// An effort sent as a prompt prefix, not `--effort` (v1 `promptEffort`: `ultrathink`).
+    pub prompt_effort: Option<String>,
+    /// Claude settings from the options (`alwaysThinkingEnabled`, `fastMode`, `ultracode`).
     pub settings: Vec<(String, bool)>,
 }
 
 impl CompiledModel {
     pub fn compile(selection: &ModelSelection) -> Self {
-        let option = |id: &str| {
-            selection
-                .options
-                .iter()
-                .flatten()
-                .find(|option| option.id == id)
-                .map(|option| &option.value)
-        };
-        // `"default"` means "let Claude Code pick" (v1 ClaudeReportedModels.ts:73-77,
-        // ClaudeModelCatalog.ts:436-441): omit `--effort` because the CLI rejects `--effort default`.
-        let effort = match option("effort") {
-            Some(ProviderOptionSelectionValue::Text(value))
-                if !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("default") =>
-            {
-                Some(value.trim().to_string())
-            }
-            _ => None,
-        };
-        let mut settings = Vec::new();
-        if let Some(ProviderOptionSelectionValue::Flag(value)) = option("thinking") {
-            settings.push(("alwaysThinkingEnabled".to_string(), *value));
-        }
-        if let Some(ProviderOptionSelectionValue::Flag(value)) = option("fastMode") {
-            settings.push(("fastMode".to_string(), *value));
-        }
+        let compiled = crate::catalog::compile(selection);
         Self {
-            api_model_id: selection.model.trim().to_string(),
-            effort,
-            settings,
+            api_model_id: compiled.api_model_id,
+            effort: compiled.effort,
+            prompt_effort: compiled.prompt_effort,
+            settings: compiled.settings,
         }
     }
 
@@ -153,6 +132,10 @@ pub struct LaunchOptions {
     pub env: Vec<(String, String)>,
     pub nice: i32,
     pub kill_grace: Duration,
+    /// Folders Claude may read but never edit: `Edit` and `Write` deny rules in the launch's
+    /// `--settings` (the thread's attachments folder, which also holds the host's stored tool
+    /// outputs).
+    pub read_only_dirs: Vec<PathBuf>,
 }
 
 impl Default for LaunchOptions {
@@ -163,6 +146,7 @@ impl Default for LaunchOptions {
             env: Vec::new(),
             nice: 10,
             kill_grace: Duration::from_secs(5),
+            read_only_dirs: Vec::new(),
         }
     }
 }
@@ -176,6 +160,54 @@ pub struct LaunchRequest<'a> {
     pub identity: &'a SessionIdentity,
     /// GOAT MCP endpoint URL, for the proxy exemption.
     pub mcp_url: Option<&'a str>,
+    /// How the process holds native subagents to the thread's limit.
+    pub subagents: SubagentPolicy,
+}
+
+/// v1 `claudeNativeSubagentPolicy` (ClaudeNativeSubagentPolicy.ts:12-26): Claude Code counts its
+/// running subagents itself. No limit keeps its default; zero removes the Agent tool (also
+/// covering internal launches, and every GOAT bot session); a positive limit caps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubagentPolicy {
+    #[default]
+    Default,
+    /// `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`, read at every subagent launch (2.1.217 and later).
+    Cap(u32),
+    /// `--disallowedTools Agent,Task`.
+    Off,
+}
+
+impl SubagentPolicy {
+    /// From `SessionSpec.native_subagent_limit`.
+    pub fn for_limit(limit: Option<u32>) -> Self {
+        match limit {
+            None => Self::Default,
+            Some(0) => Self::Off,
+            Some(n) => Self::Cap(n),
+        }
+    }
+}
+
+/// v1 `CLAUDE_MAX_CONCURRENT_SUBAGENTS` (ClaudeNativeSubagentPolicy.ts:4).
+const CLAUDE_MAX_CONCURRENT_SUBAGENTS: &str = "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS";
+
+/// v1 `CLAUDE_SUBAGENT_CAP_VERSION`: older Claude Code ignores the cap.
+const CLAUDE_SUBAGENT_CAP_VERSION: (u64, u64, u64) = (2, 1, 217);
+
+/// v1 `claudeIgnoresSubagentCap` (ClaudeNativeSubagentPolicy.ts:8-11): an older or unreadable
+/// Claude Code version ignores the cap, so a capped process opens without Agent instead.
+pub fn ignores_subagent_cap(version: Option<&str>) -> bool {
+    let Some(version) = version else {
+        return true;
+    };
+    let mut parts = version.trim().split(['.', '-', '+']);
+    let mut next = || parts.next().and_then(|p| p.parse::<u64>().ok());
+    match (next(), next(), next()) {
+        (Some(major), Some(minor), Some(patch)) => {
+            (major, minor, patch) < CLAUDE_SUBAGENT_CAP_VERSION
+        }
+        _ => true,
+    }
 }
 
 /// What the launch arguments fold into the session instead of argv.
@@ -369,6 +401,52 @@ pub fn build_launch(
     for (key, value) in &model.settings {
         settings.insert(key.clone(), json!(value));
     }
+    // v1 puts the cap in the flag-tier settings env as well as the process env
+    // (ClaudeAdapterV2.ts:8994, 9042), so a user settings env cannot lift it.
+    if let SubagentPolicy::Cap(limit) = request.subagents {
+        let mut env_obj = match settings.remove("env") {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        env_obj.insert(
+            CLAUDE_MAX_CONCURRENT_SUBAGENTS.into(),
+            json!(limit.to_string()),
+        );
+        settings.insert("env".into(), Value::Object(env_obj));
+    }
+    // v1 resolveToolSearchOverride (ClaudeAdapterV2.ts:2352-2362, 560-574): Claude Code's `auto`
+    // tool search sends every MCP schema in full while they fit under a share of the context
+    // window, which GOAT's tools do on 1M models, so an `auto` setting becomes `true`.
+    if tool_search_override(resolve_tool_search(&settings, request.cwd, options).as_deref()) {
+        let mut env_obj = match settings.remove("env") {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        env_obj.insert("ENABLE_TOOL_SEARCH".into(), json!("true"));
+        settings.insert("env".into(), Value::Object(env_obj));
+    }
+    // GOAT 2 keeps attachments beside the host's stored tool outputs, so the folder is added for
+    // reading only: deny rules win over allow rules and every permission mode (Claude Code
+    // permission rules; an absolute path is written `//path`).
+    if !options.read_only_dirs.is_empty() {
+        let mut permissions = match settings.remove("permissions") {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        let mut deny = match permissions.remove("deny") {
+            Some(Value::Array(rules)) => rules,
+            _ => Vec::new(),
+        };
+        for dir in &options.read_only_dirs {
+            let path = dir.to_string_lossy();
+            let rooted = format!("/{}", path.trim_end_matches('/'));
+            for tool in ["Edit", "Write"] {
+                deny.push(json!(format!("{tool}({rooted}/**)")));
+            }
+        }
+        permissions.insert("deny".into(), Value::Array(deny));
+        settings.insert("permissions".into(), Value::Object(permissions));
+    }
     // v1: thinking summaries unless thinking is off or the launch args omit them.
     let summaries = model.thinking_enabled() && thinking_display.as_deref() != Some("omitted");
 
@@ -406,6 +484,9 @@ pub fn build_launch(
         ]);
     }
     args.extend(["--tools", "default"].map(String::from));
+    if request.subagents == SubagentPolicy::Off {
+        args.extend(["--disallowedTools", "Agent,Task"].map(String::from));
+    }
     args.extend([
         "--permission-mode".to_string(),
         permission_mode.as_str().to_string(),
@@ -458,6 +539,9 @@ pub fn build_launch(
         env.push(("MCP_CONNECTION_NONBLOCKING".into(), "0".into()));
     }
     env.extend(options.env.iter().cloned());
+    if let SubagentPolicy::Cap(limit) = request.subagents {
+        env.push((CLAUDE_MAX_CONCURRENT_SUBAGENTS.into(), limit.to_string()));
+    }
     if let Some(url) = request.mcp_url {
         env.extend(proxy_bypass(url, &options.env));
     }
@@ -491,6 +575,7 @@ pub fn terminal_resume_args(
             permission_mode,
             identity: &identity,
             mcp_url: None,
+            subagents: SubagentPolicy::Default,
         },
     )?;
     let mut out = Vec::new();
@@ -595,4 +680,138 @@ fn proxy_bypass(url: &str, instance_env: &[(String, String)]) -> Vec<(String, St
         out.push(("no_proxy".to_string(), value));
     }
     out
+}
+
+/// The effective `ENABLE_TOOL_SEARCH` (v1 resolveToolSearchOverride, ClaudeAdapterV2.ts:2352-2362):
+/// the launch arguments' settings env, then local, project and user settings files (the Claude
+/// home's `settings.json`), then the process environment.
+fn resolve_tool_search(
+    launch_settings: &Map<String, Value>,
+    cwd: &str,
+    options: &LaunchOptions,
+) -> Option<String> {
+    let from = |settings: &Value| {
+        settings
+            .get("env")
+            .and_then(|env| env.get("ENABLE_TOOL_SEARCH"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    if let Some(value) = from(&Value::Object(launch_settings.clone())) {
+        return Some(value);
+    }
+    let launch_env = |name: &str| {
+        options
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    let config_dir = launch_env("CLAUDE_CONFIG_DIR")
+        .filter(|dir| !dir.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".claude")));
+    if let Some(config_dir) = config_dir {
+        for file in crate::usage::settings_files(cwd, &config_dir) {
+            let value = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .and_then(|settings| from(&settings));
+            if value.is_some() {
+                return value;
+            }
+        }
+    }
+    launch_env("ENABLE_TOOL_SEARCH").or_else(|| std::env::var("ENABLE_TOOL_SEARCH").ok())
+}
+
+/// v1 `claudeToolSearchOverride` (ClaudeAdapterV2.ts:560-574): `auto` or `auto:N` with N in
+/// 1..=99 (Claude Code clamps N to 0..=100; an unparsable N counts as `auto`) becomes `true`;
+/// `auto:0` already means on and `auto:100` off.
+pub fn tool_search_override(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    if value == "auto" {
+        return true;
+    }
+    let Some(percent) = value.strip_prefix("auto:") else {
+        return false;
+    };
+    match parse_claude_integer(percent) {
+        None => true,
+        Some(n) => {
+            let clamped = n.clamp(0, 100);
+            clamped > 0 && clamped < 100
+        }
+    }
+}
+
+/// v1 `parseClaudeInteger` (ClaudeQueryFlags.ts:21-33, Claude Code 2.1.310's `auto:N` parse):
+/// scientific notation counts when it is an integer, grouped digits (`1_000`, `1,000`,
+/// `1 000`) are joined, anything else is JavaScript `parseInt` (leading digits). None is NaN.
+pub fn parse_claude_integer(text: &str) -> Option<i64> {
+    let value = text.trim();
+    if value.len() <= 32
+        && let Some((mantissa, exponent)) = value.split_once(['e', 'E'])
+        && is_decimal(mantissa)
+        && is_signed_digits(exponent)
+    {
+        let number: f64 = value.parse().ok()?;
+        return (number.is_finite() && number.fract() == 0.0).then_some(number as i64);
+    }
+    if value.len() <= 32
+        && let Some(joined) = grouped_integer(value)
+    {
+        return joined.parse().ok();
+    }
+    // parseInt: optional sign, then the leading run of digits.
+    let (sign, rest) = match value.strip_prefix('-') {
+        Some(rest) => (-1, rest),
+        None => (1, value.strip_prefix('+').unwrap_or(value)),
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<i64>().ok().map(|n| sign * n)
+}
+
+/// The mantissa of v1's scientific pattern: `[+-]?(\d+(\.\d*)?|\.\d+)`.
+fn is_decimal(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let all_digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    match unsigned.split_once('.') {
+        Some((whole, fraction)) => {
+            all_digits(whole) && all_digits(fraction) && !(whole.is_empty() && fraction.is_empty())
+        }
+        None => !unsigned.is_empty() && all_digits(unsigned),
+    }
+}
+
+fn is_signed_digits(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    !unsigned.is_empty() && unsigned.chars().all(|c| c.is_ascii_digit())
+}
+
+/// v1 `[+-]?\d{1,3}([_,\u00A0\u202F ])\d{3}(?:\1\d{3})*`: the digits joined.
+fn grouped_integer(text: &str) -> Option<String> {
+    let (sign, rest) = match text.strip_prefix(['+', '-']) {
+        Some(rest) => (&text[..1], rest),
+        None => ("", text),
+    };
+    let separator = rest.chars().find(|c| !c.is_ascii_digit())?;
+    if !['_', ',', '\u{00A0}', '\u{202F}', ' '].contains(&separator) {
+        return None;
+    }
+    let groups: Vec<&str> = rest.split(separator).collect();
+    let first = groups.first()?;
+    let valid = (1..=3).contains(&first.len())
+        && groups.len() >= 2
+        && first.chars().all(|c| c.is_ascii_digit())
+        && groups[1..]
+            .iter()
+            .all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()));
+    valid.then(|| format!("{sign}{}", groups.concat()))
 }

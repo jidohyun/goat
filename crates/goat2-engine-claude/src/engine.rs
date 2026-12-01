@@ -54,7 +54,8 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::items;
 use crate::launch::{
-    CompiledModel, LaunchOptions, LaunchRequest, PermissionMode, SessionIdentity, build_launch,
+    CompiledModel, LaunchOptions, LaunchRequest, PermissionMode, SessionIdentity, SubagentPolicy,
+    build_launch,
 };
 use crate::process::{ChildProcess, StderrTail, group_rss_bytes_of};
 use crate::protocol::{self, Inbound};
@@ -67,12 +68,18 @@ const BACKGROUND_WORK_BLOCKS_REOPEN: &str = "Claude is still running background 
 /// v1 `ProviderDriverKind` slug for Claude.
 pub const DRIVER: &str = "claudeAgent";
 
+/// Tool-name prefix of GOAT 1's computer-use MCP server `cua-driver` (ClaudeAdapterV2.ts:747).
+const CUA_MCP_TOOL_PREFIX: &str = "mcp__cua-driver__";
+
 /// The quiet system line for a turn Claude began on its own after background work finished.
 const WAKE_TEXT: &str = "Claude continued after background work finished.";
 
 /// Finds the saved file of an attachment (the host knows the thread folder).
 pub type AttachmentResolver =
     Arc<dyn Fn(&ThreadId, &ChatAttachment) -> Option<PathBuf> + Send + Sync>;
+
+/// Finds a thread's attachments folder (the host knows the thread folder).
+pub type AttachmentsDir = Arc<dyn Fn(&ThreadId) -> Option<PathBuf> + Send + Sync>;
 
 /// Driver options. Defaults carry v1's values.
 #[derive(Clone)]
@@ -93,6 +100,9 @@ pub struct ClaudeEngineOptions {
     /// v1 `CLAUDE_GOAT_MCP_TOOL_TIMEOUT_MS` (65 minutes): GOAT's wait tools block up to an hour.
     pub mcp_tool_timeout_ms: u64,
     pub attachments: Option<AttachmentResolver>,
+    /// The thread's attachments folder, readable by Claude through `--add-dir` (v1 passes
+    /// `attachmentsDir` after the cwd, ClaudeAdapterV2.ts:737-743).
+    pub attachments_dir: Option<AttachmentsDir>,
     /// Test seam: called with the process generation and the raw line after a stdout line is
     /// received and before it is applied, so tests can hold a frame across a generation change.
     #[doc(hidden)]
@@ -120,6 +130,7 @@ impl Default for ClaudeEngineOptions {
             steer_ack_timeout: Duration::from_secs(10),
             mcp_tool_timeout_ms: 65 * 60 * 1000,
             attachments: None,
+            attachments_dir: None,
             frame_hook: None,
             write_hook: None,
         }
@@ -636,6 +647,9 @@ struct State {
     replaying: bool,
     /// The `--settings` object from the launch arguments.
     launch_settings: Map<String, Value>,
+    /// The running turn's prompt effort (v1 `promptEffort`, `ultrathink`): its prompt and steers
+    /// carry it as a prefix (ClaudeAdapterV2.ts:9351-9353, 9949-9957).
+    prompt_effort: Option<String>,
     /// Context windows Claude reported per API model id (v1 `createClaudeReportedContext`).
     reported_windows: HashMap<String, u64>,
 }
@@ -673,6 +687,8 @@ struct Inner {
     cwd: String,
     mcp_url: String,
     mcp_token: String,
+    /// `SessionSpec.native_subagent_limit` (the thread's goatclaw limit; 0 for a bot).
+    subagent_limit: Option<u32>,
     external_mcp_servers: Vec<ResolvedExternalMcpServer>,
     extra_secret_needles: Vec<String>,
     append_system_prompt: Option<String>,
@@ -714,7 +730,19 @@ async fn start_session(
     usage_cache: ClaudeUsageCache,
     model_routes: ClaudeModelRoutes,
 ) -> Result<EngineHandle, EngineError> {
-    let (launch, home_from_instance) = instance_launch(&options.launch, spec.instance.as_ref());
+    let (mut launch, home_from_instance) = instance_launch(&options.launch, spec.instance.as_ref());
+    // v1 order: the cwd, the attachments folder, then the launch arguments' own folders.
+    if let Some(dir) = options
+        .attachments_dir
+        .as_ref()
+        .and_then(|find| find(&spec.thread_id))
+    {
+        launch.launch_args.splice(
+            0..0,
+            ["--add-dir".to_string(), dir.to_string_lossy().into_owned()],
+        );
+        launch.read_only_dirs.push(dir);
+    }
     let identity = match &spec.resume {
         Some(reference) if reference.driver == EngineDriver::ClaudeAgent => {
             SessionIdentity::Resume(reference.id.clone())
@@ -752,6 +780,7 @@ async fn start_session(
         cwd: spec.engine.cwd.clone(),
         mcp_url: spec.mcp.url.clone(),
         mcp_token: spec.mcp.bearer_token.clone(),
+        subagent_limit: spec.native_subagent_limit,
         external_mcp_servers: spec.external_mcp_servers.clone(),
         extra_secret_needles,
         home_from_instance,
@@ -786,6 +815,7 @@ async fn start_session(
             wake: None,
             replaying: false,
             launch_settings: Map::new(),
+            prompt_effort: None,
             reported_windows: HashMap::new(),
         }),
         events,
@@ -970,6 +1000,20 @@ impl Inner {
         if self.state.lock().map(|s| s.shutting_down).unwrap_or(true) {
             return Err("Claude is shutting down".into());
         }
+        // v1 reads the CLI version as each capped process opens (the binary can change); an older
+        // or unreadable one ignores the cap, so the process opens without Agent instead
+        // (ClaudeAdapterV2.ts:2213-2223, 8970-8974).
+        let mut subagents = SubagentPolicy::for_limit(self.subagent_limit);
+        if let SubagentPolicy::Cap(_) = subagents {
+            let version = crate::probe::run(&self.launch, &["--version"])
+                .await
+                .ok()
+                .filter(|(ok, _)| *ok)
+                .and_then(|(_, stdout)| crate::probe::parse_version(&stdout));
+            if crate::launch::ignores_subagent_cap(version.as_deref()) {
+                subagents = SubagentPolicy::Off;
+            }
+        }
         let (launch, folds, effective_mode) = build_launch(
             &self.launch,
             &LaunchRequest {
@@ -978,6 +1022,7 @@ impl Inner {
                 permission_mode,
                 identity,
                 mcp_url: Some(&self.mcp_url),
+                subagents,
             },
         )?;
         let mut child = ChildProcess::spawn(&launch).map_err(|error| {
@@ -2957,7 +3002,10 @@ impl Inner {
             self.allow(request_id, &tool_use_id, input);
             return;
         }
-        if tool_name.starts_with("mcp__cua__") {
+        // GOAT 1's computer-use MCP server is `cua-driver` (provider-core mcpSession.ts:86), so its
+        // tools are `mcp__cua-driver__*` (ClaudeAdapterV2.ts:747); no driver is attached to a GOAT 2
+        // Claude session, so v1 denies (ClaudeAdapterV2.ts:8261-8272).
+        if tool_name.starts_with(CUA_MCP_TOOL_PREFIX) {
             drop(guard);
             self.deny(
                 request_id,
@@ -3110,6 +3158,10 @@ impl Inner {
             .map(|input| input.text.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
+        let prompt_effort = self.state.lock().ok().and_then(|s| s.prompt_effort.clone());
+        if prompt_effort.is_some() {
+            text = crate::catalog::apply_prompt_effort(&text, prompt_effort.as_deref());
+        }
         let attachments: Vec<&ChatAttachment> =
             inputs.iter().flat_map(|i| i.attachments.iter()).collect();
         if attachments.is_empty() {
@@ -3466,6 +3518,9 @@ impl EngineSession for ClaudeSession {
         }
         if let Err(reason) = inner.apply_settings(settings).await {
             return TurnStartResult::Declined { reason };
+        }
+        if let Ok(mut state) = inner.state.lock() {
+            state.prompt_effort = CompiledModel::compile(&settings.model_selection).prompt_effort;
         }
         let content = match inner.content(&inputs) {
             Ok(content) => content,
@@ -4248,6 +4303,7 @@ for line in sys.stdin:
                     },
                 },
             ],
+            native_subagent_limit: None,
         };
 
         let handle = factory.start(spec).await.expect("start fake claude");
@@ -4387,6 +4443,7 @@ for line in sys.stdin:
             instructions: None,
             instance: Some(target),
             external_mcp_servers: Vec::new(),
+            native_subagent_limit: None,
         };
 
         let mut handle = factory.start(spec).await.expect("start fake claude");
@@ -4515,6 +4572,7 @@ for line in sys.stdin:
             instructions: None,
             instance: Some(target.clone()),
             external_mcp_servers: Vec::new(),
+            native_subagent_limit: None,
         };
 
         // Start session BEFORE probe_instance_full runs.
@@ -4688,6 +4746,7 @@ for line in sys.stdin:
             instructions: None,
             instance: Some(target),
             external_mcp_servers: Vec::new(),
+            native_subagent_limit: None,
         };
 
         let handle = factory.start(spec).await.expect("start bedrock claude");
@@ -4699,7 +4758,10 @@ for line in sys.stdin:
             .iter()
             .position(|a| a == "--model")
             .expect("--model flag passed");
-        assert_eq!(recorded[pos + 1], "us.anthropic.claude-opus-4-6-v1");
+        // The catalog's default context window for claude-opus-4-6 is 1M, so v1's
+        // resolveClaudeCatalogApiModelId adds `[1m]` (ClaudeModelCatalog.ts:517-534) and the route
+        // keeps it (models::resolve_routed_model).
+        assert_eq!(recorded[pos + 1], "us.anthropic.claude-opus-4-6-v1[1m]");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4977,6 +5039,7 @@ for line in sys.stdin:
             instructions: None,
             instance: Some(target.clone()),
             external_mcp_servers: Vec::new(),
+            native_subagent_limit: None,
         };
 
         let mut handle = factory.start(spec).await.expect("start fake claude");

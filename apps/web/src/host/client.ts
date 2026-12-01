@@ -9,7 +9,7 @@ import type { ConnectionState, Transport } from "./transport.ts";
 import { TERMINAL_INPUT_OVERFLOW } from "./wire.ts";
 import type { ClientFrame, CommandBody, CommandResult, DiffList, DiffPatch, FrameOf, HostFrame, HostSettings, InputModeKnown, LogLine, McpServerInput, TerminalCursor, TerminalFrame, ThreadCard } from "./wire.ts";
 import type { ProviderCommandBody, ServerProviderEntry } from "../providers/wire.ts";
-import type { AttachmentUploadRequest, AttachmentUploadUrl, CommandError, FleetSnapshot, Project, VcsListRefsResult, WorkspaceRestoreMode } from "@goat2/contracts-rs";
+import type { AttachmentUploadRequest, AttachmentUploadUrl, CommandError, FleetSnapshot, Project, ThreadSearchResults, VcsListRefsResult, WorkspaceRestoreMode } from "@goat2/contracts-rs";
 import { PhonesFeedController, type PhonesFeed } from "./phones.ts";
 import { hostHttpBase } from "./hostHttpBase.ts";
 
@@ -36,6 +36,8 @@ export type StorageCleanupFeed = { readonly ready: boolean; readonly report: Sto
 const NO_STORAGE_CLEANUP: StorageCleanupFeed = { ready: false, report: null };
 /** list_refs's answer: v1 VcsListRefsResult, or the host's command error. */
 export type ListRefsAnswer = { readonly ok: true; readonly value: VcsListRefsResult } | { readonly ok: false; readonly error: CommandError };
+/** search_threads's answer (P5-S): the host's ThreadSearchResults, or its command error. */
+export type SearchThreadsAnswer = { readonly ok: true; readonly value: ThreadSearchResults } | { readonly ok: false; readonly error: CommandError };
 export type AttachmentUploadUrlAnswer = { readonly ok: true; readonly value: AttachmentUploadUrl } | { readonly ok: false; readonly kind: "unavailable" | "failed"; readonly error?: CommandError };
 
 type VcsAnswer = FrameOf<HostFrame, "vcs_diff" | "vcs_patch" | "error">;
@@ -968,6 +970,15 @@ export class HostClient {
     return { ok: false, error: result.error ?? { code: "internal", reason: "internal", message: "The host answered list_refs without refs.", retryable: false } };
   }
 
+  /** search_threads (P5-S, v1 orchestration.searchThreads): titles and finished messages from the host's search index,
+   * newest first, one hit per thread. Every call reads the index again. The palette's resolveHostThreadSearcher calls it
+   * with an AbortSignal: an aborted search resolves with its result ignored (the host answers every search). */
+  async searchThreads(input: Omit<CommandBody<"search_threads">, "type">, _signal?: AbortSignal): Promise<SearchThreadsAnswer> {
+    const result = await this.command({ type: "search_threads", ...input });
+    if (result.ok && result.value?.searchThreads) return { ok: true, value: result.value.searchThreads };
+    return { ok: false, error: result.error ?? { code: "internal", reason: "internal", message: "The host answered search_threads without results.", retryable: false } };
+  }
+
   async terminalClose(terminalId: string) {
     const result = await this.command({ type: "terminal_close", terminalId });
     if (result.ok) this.terminalInput.delete(terminalId);
@@ -1116,6 +1127,14 @@ export class HostClient {
 
   getThreadWorkspaceStatus(threadId: string): Promise<CommandResult> {
     return this.command({ type: "get_thread_workspace_status", threadId });
+  }
+
+  listWorktrees(input: { repo?: string } = {}): Promise<CommandResult> {
+    return this.command({ type: "list_worktrees", ...input });
+  }
+
+  removeWorktree(target: { path: string; threadId?: never } | { threadId: string; path?: never }, opts: Pick<CommandBody<"remove_worktree">, "force" | "deleteBranch" | "deleteUnsavedBranch"> = {}): Promise<CommandResult> {
+    return this.command({ type: "remove_worktree", ...target, ...opts });
   }
 
   restoreThreadWorkspace(threadId: string, mode: WorkspaceRestoreMode): Promise<CommandResult> {

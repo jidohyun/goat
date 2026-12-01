@@ -63,11 +63,11 @@ test("FF-1 sidebar folds and unfolds", async ({ page }) => {
   await open(page, "2R-1");
   const chatLeft = async () => (await page.getByLabel("Message Reviewer").boundingBox())!.x;
   const before = await chatLeft();
-  await page.getByLabel("Toggle main sidebar (⌘B)").first().click();
-  await expect(page.locator("[data-sidebar]")).toHaveCount(0);
+  await page.getByLabel("Toggle main sidebar").first().click();
+  await expect(page.locator('[data-sidebar=""]')).toHaveCount(0);
   expect(await chatLeft()).toBeLessThan(before);
-  await page.getByLabel("Toggle main sidebar (⌘B)").first().click();
-  await expect(page.locator("[data-sidebar]")).toHaveCount(1);
+  await page.getByLabel("Toggle main sidebar").first().click();
+  await expect(page.locator('[data-sidebar=""]')).toHaveCount(1);
   await open(page, "FF-1");
   await sideBySide(page, "FF-1");
 });
@@ -260,8 +260,9 @@ test("bot chat answers render v1 markdown in the bot timeline (gap G8): bold, li
   await answer.screenshot({ path: "e2e/out/G8-bot-markdown.png" });
 });
 
-// structure/72: a launched child folds under its launcher's row (v1 foldLaunchedThreads), listed once; a child that
-// needs you lifts its launcher into Priority; the Threads fold keeps its open state.
+// Every GOAT 2 child is a v1 task.create subagent (lane G decision 2026-12-01, docs/design/subagents-ux.md item 2): it has
+// no row of its own; its owner row carries a delegated child's request into Priority (v1 Sidebar.tsx:1070-1079,
+// 2983-2985, buildSidebarSubagentIndex). v1 launch groups wait for a GOAT 2 launched-thread kind.
 const addChildCard = (page: Page, patch: Record<string, unknown>) => page.evaluate((p) => {
   const fake = (window as unknown as { __goat2Fake: { cardSubs: Set<string>; world: { threads: Record<string, { card: Record<string, unknown> }> }; emit: (f: unknown) => void } }).__goat2Fake;
   const base = fake.world.threads["t-billing"]!.card;
@@ -269,47 +270,27 @@ const addChildCard = (page: Page, patch: Record<string, unknown>) => page.evalua
   for (const subId of fake.cardSubs) fake.emit({ type: "card_changed", subId, card });
 }, patch);
 
-test("a launched thread folds under its launcher, listed once", async ({ page }) => {
+test("a child thread gets no row of its own and no launch group (v1 task.create subagent)", async ({ page }) => {
   await open(page, "1NEM-1");
   await addChildCard(page, {});
-  const group = page.locator('[data-launch-group="goat2-local:t-billing"]');
-  await expect(group.getByRole("button", { name: /Launched threads: 1 thread/ })).toBeVisible();
+  await expect(page.locator('[data-sidebar-row="goat2-local:t-billing"]').first()).toBeVisible();
   await expect(page.locator('[data-sidebar-row="goat2-local:t-child"]')).toHaveCount(0);
-  await group.getByRole("button", { name: /Launched threads/ }).click();
-  await expect(page.locator('[data-sidebar-row="goat2-local:t-child"]')).toHaveCount(1);
-  await expect(group.locator('[data-sidebar-row="goat2-local:t-child"]')).toBeVisible();
+  await expect(page.locator('[data-launch-group]')).toHaveCount(0);
 });
 
-test("a child that needs you lifts its launcher into Priority with the blue summary dot", async ({ page }) => {
+test("a child that needs you puts its owner row into Priority with the child's request (v1 delegated child attention)", async ({ page }) => {
   await open(page, "1NEM-1");
-  await addChildCard(page, { status: "needs_you", needsYou: { kind: "approval", summary: "Run the tests?" } });
-  const group = page.locator('[data-launch-group="goat2-local:t-billing"]');
-  await expect(group.getByRole("button", { name: /1 needs you/ })).toBeVisible();
-  const dot = group.locator("button > span[aria-hidden] > span").first();
-  await expect(dot).toHaveCSS("background-color", "rgb(1, 105, 204)");
-  // The launcher's own row carries the blue lift dot too.
-  const liftDot = await page.locator('[data-sidebar-row="goat2-local:t-billing"] span.inline-flex.font-medium').first().evaluate((el) => getComputedStyle(el, "::before").backgroundColor);
-  expect(liftDot).toBe("rgb(1, 105, 204)");
-  // The launcher's row is in Priority (above the Threads fold header); the child is not listed on its own.
-  const order = await page.locator('[data-testid=sidebar-priority-header], [data-sidebar-row="goat2-local:t-billing"], [data-testid=sidebar-settled-header]').evaluateAll((els) => els.map((e) => e.getAttribute("data-sidebar-row") ?? e.getAttribute("data-testid")));
-  expect(order.indexOf("goat2-local:t-billing")).toBeGreaterThan(order.indexOf("sidebar-priority-header"));
-  expect(order.indexOf("goat2-local:t-billing")).toBeLessThan(order.indexOf("sidebar-settled-header"));
-  await expect(page.locator('[data-sidebar-row="goat2-local:t-child"]')).toHaveCount(0);
-});
-
-test("an open child of a finished thread stays listed with its launcher when the Threads fold is closed", async ({ page }) => {
-  await open(page, "1NEM-1");
-  await addChildCard(page, { parent: { threadId: "t-copy", byItemId: "it-launch" } });
-  const toggle = page.getByTestId("sidebar-settled-shelf-toggle");
-  await toggle.click();
-  const group = page.locator('[data-launch-group="goat2-local:t-copy"]');
-  await group.getByRole("button", { name: /Launched threads/ }).click();
-  await page.locator('[data-sidebar-row="goat2-local:t-child"]').click();
-  await toggle.click();
-  await expect(toggle).toHaveAttribute("aria-expanded", "false");
-  // The fold is closed, yet the open child's launcher stays listed with its group open (v1 routeKey rule, launch path).
-  await expect(page.locator('[data-sidebar-row="goat2-local:t-copy"]')).toBeVisible();
-  await expect(page.locator('[data-sidebar-row="goat2-local:t-child"]')).toBeVisible();
+  const owner = page.locator('[data-sidebar-row="goat2-local:t-copy"]').and(page.getByTestId("sidebar-row-card"));
+  // t-copy is finished and seen: no Priority row (the Threads fold is closed).
+  await expect(owner).toHaveCount(0);
+  await addChildCard(page, { id: "t-kid", parent: { threadId: "t-copy", byItemId: "it-launch" }, status: "needs_you", needsYou: { kind: "approval", summary: "Run the tests?" } });
+  await expect(owner).toBeVisible();
+  await expect(owner).toContainText("Approval");
+  await owner.screenshot({ path: "e2e/out/child-attention-owner-row.png" });
+  const order = await page.locator('[data-testid=sidebar-priority-header], [data-sidebar-row="goat2-local:t-copy"], [data-testid=sidebar-settled-header]').evaluateAll((els) => els.map((e) => e.getAttribute("data-sidebar-row") ?? e.getAttribute("data-testid")));
+  expect(order.indexOf("goat2-local:t-copy")).toBeGreaterThan(order.indexOf("sidebar-priority-header"));
+  expect(order.indexOf("goat2-local:t-copy")).toBeLessThan(order.indexOf("sidebar-settled-header"));
+  await expect(page.locator('[data-sidebar-row="goat2-local:t-kid"]')).toHaveCount(0);
 });
 
 test("Clear read takes an unread finished thread out of Priority and marks it read", async ({ page }) => {
@@ -472,29 +453,6 @@ test("a refused read brings its row back to Priority", async ({ page }) => {
   // The row returns (v1 list motion may briefly keep an exiting copy of it, without the row's test id).
   await expect(row.and(page.getByTestId("sidebar-row-card"))).toBeVisible();
 });
-
-for (const action of ["Mark all as read", "Clear read threads"] as const) {
-  test("with a slow host, " + action + " takes a launcher lifted by two unread children out of Priority", async ({ page }) => {
-    await page.setViewportSize({ width: 1440, height: 900 });
-    await page.clock.setFixedTime(new Date(2026, 10, 28, 15, 41, 0));
-    await page.goto("/?fake=1NEM-1&latency=400");
-    await expect(page.getByTestId("sidebar-priority-header")).toBeVisible({ timeout: 10000 });
-    for (const id of ["t-kid1", "t-kid2"]) {
-      await addChildCard(page, { id, title: id, parent: { threadId: "t-copy", byItemId: "it-launch" }, status: "idle", latestAnswerExcerpt: "Done.", unread: true });
-    }
-    const parent = page.locator('[data-sidebar-row="goat2-local:t-copy"]').and(page.getByTestId("sidebar-row-card"));
-    await expect(parent).toBeVisible(); // lifted into Priority (the Threads fold is closed)
-    if (action === "Mark all as read") {
-      await page.getByLabel("Priority actions").click();
-      await page.getByRole("menuitem", { name: action }).click();
-    } else {
-      await page.getByRole("button", { name: action }).click();
-    }
-    await expect.poll(() => received(page, "mark_read").then((f) => [...new Set(f.map((x) => String(x.threadId)).filter((id) => id.startsWith("t-kid")))].sort())).toEqual(["t-kid1", "t-kid2"]);
-    await page.waitForTimeout(1200); // both slow reads settle
-    await expect(parent).toHaveCount(0);
-  });
-}
 
 test("the Threads fold is collapsed by default and keeps its open state", async ({ page }) => {
   await open(page, "1NEM-1");
@@ -685,20 +643,24 @@ test("narrow bot home (700px): keeps Submit answer inside the viewport and overl
   await expect(page.locator('[data-right-panel-overlay="true"]')).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(page.locator('[data-right-panel-overlay="true"]')).toHaveCount(0);
-  // Inbox topbar keeps toggle, back, forward spaced cleanly and bell visible at both 700px and 1440px.
+  // Inbox topbar keeps toggle, back, forward, GOAT mark, and bell spaced cleanly at both 700px and 1440px, with zero overlap on "Inbox".
   await page.locator("[data-rail-inbox]").getByRole("button").click();
   await expect(page.locator("[data-goat2-inbox]")).toBeVisible();
   for (const size of [{ width: 700, height: 640 }, { width: 1440, height: 900 }]) {
     await page.setViewportSize(size);
     const topLeft = page.locator("[data-topleft]");
-    const toggleBox = (await topLeft.getByRole("button", { name: "Toggle main sidebar (⌘B)" }).boundingBox())!;
-    const backBox = (await topLeft.getByRole("button", { name: "Back" }).boundingBox())!;
-    const forwardBox = (await topLeft.getByRole("button", { name: "Forward" }).boundingBox())!;
+    const toggleBox = (await topLeft.getByRole("button", { name: "Toggle main sidebar" }).boundingBox())!;
+    const backBox = (await topLeft.getByRole("button", { name: "Go back" }).boundingBox())!;
+    const forwardBox = (await topLeft.getByRole("button", { name: "Go forward" }).boundingBox())!;
+    const brandBox = (await topLeft.getByRole("link", { name: "Open GOAT Bot" }).boundingBox())!;
     const bellBox = (await topLeft.locator('[data-planned="notifications"]').boundingBox())!;
+    const titleBox = (await page.locator("[data-top-title]").boundingBox())!;
     expect(toggleBox.width).toBeGreaterThanOrEqual(24);
     expect(backBox.x).toBeGreaterThanOrEqual(toggleBox.x + toggleBox.width);
     expect(forwardBox.x).toBeGreaterThanOrEqual(backBox.x + backBox.width);
-    expect(bellBox.x).toBeGreaterThan(forwardBox.x + forwardBox.width);
+    expect(brandBox.x).toBeGreaterThanOrEqual(forwardBox.x + forwardBox.width);
+    expect(bellBox.x).toBeGreaterThanOrEqual(brandBox.x + brandBox.width);
+    expect(titleBox.x).toBeGreaterThanOrEqual(bellBox.x + bellBox.width);
     expect(bellBox.x + bellBox.width).toBeLessThanOrEqual(size.width);
   }
 });
@@ -958,27 +920,6 @@ test("a slow host still gets one start_thread and one resolve_request per action
   await approve.click({ force: true });
   await expect(drawer(page)).toHaveCount(0, { timeout: 10000 });
   expect(await count("resolve_request")).toBe(1);
-});
-
-test("launch groups follow v1 useLaunchGroups: a group on the open thread's path collapses; expansion is remembered", async ({ page }) => {
-  await open(page, "1NEM-1");
-  await addChildCard(page, { parent: { threadId: "t-copy", byItemId: "it-launch" } });
-  await page.getByTestId("sidebar-settled-shelf-toggle").click();
-  const groupToggle = page.locator('[data-launch-group="goat2-local:t-copy"]').getByRole("button", { name: /Launched threads/ });
-  const child = page.locator('[data-sidebar-row="goat2-local:t-child"]');
-  await groupToggle.click();
-  await child.click();
-  // On the open child's path the chevron still collapses the group (held until the route changes).
-  await groupToggle.click();
-  await expect(groupToggle).toHaveAttribute("aria-expanded", "false");
-  await expect(child).toHaveCount(0);
-  await groupToggle.click();
-  await expect(groupToggle).toHaveAttribute("aria-expanded", "true");
-  // Leaving thread mode and coming back keeps the group open (v1 stores expansion across sessions).
-  await page.getByRole("button", { name: "GOAT", exact: true }).first().click();
-  await page.getByRole("button", { name: "Threads", exact: true }).click();
-  await expect(groupToggle).toHaveAttribute("aria-expanded", "true");
-  await expect(child).toBeVisible();
 });
 
 test("a new pin goes on top of Pinned with a v1 order key (v1 topOfPinnedRunOrderKey)", async ({ page }) => {
@@ -1271,7 +1212,9 @@ test("rail Inbox lists what waits on the person, counted per request; an item op
   await expect(railInbox.getByRole("button", { name: "Inbox, 3 waiting on you" })).toBeVisible();
   await railInbox.getByRole("button").click();
   const inbox = page.locator("[data-goat2-inbox]");
-  await expect(inbox.getByRole("heading", { name: "Decisions" })).toBeVisible();
+  await expect(page.locator("[data-topbar]")).toContainText("Inbox");
+  await expect(inbox.locator("[data-workspace-page-header]")).toHaveCount(0);
+  await expect(inbox.getByText("Pending questions, approvals and decisions from threads.")).toBeVisible();
   const items = inbox.getByRole("list", { name: "Waiting on you" }).getByRole("button");
   await expect(items).toHaveCount(3);
   // v1 order: oldest first (the Reviewer's decision, then t-csv, then t-auth).
@@ -1392,7 +1335,7 @@ test("while the host refuses projects, the project filter shows v1's disabled st
   await page.getByRole("option", { name: "Add project" }).click();
   const refusedPalette = page.getByTestId("command-palette");
   await refusedPalette.getByRole("option", { name: /Local folder/ }).click();
-  await refusedPalette.locator("input").fill("/Users/you/project");
+  await refusedPalette.getByRole("combobox").fill("/Users/you/project");
   await refusedPalette.getByRole("button", { name: /^(Create & )?Add/ }).click();
   await expect(page.getByText("Projects are not available yet: the projects module is not on this host yet").first()).toBeVisible();
   await page.keyboard.press("Escape");

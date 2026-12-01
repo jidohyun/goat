@@ -187,6 +187,20 @@ pub(crate) fn register_snapshot_repository(data_dir: &Path, root: &Path) -> std:
     result
 }
 
+// Background cleanup holds no command lock during Git; only a fork with the same key waits on
+// its claim. A skipped orphan is left for a later startup. Loaded shutdown-test runs took
+// 7–12 s without identifying the wait, so allow more time for these calls.
+const ORPHAN_GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn orphan_git_deadline(data_dir: &Path) -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(deadline) = test_hooks::GIT_DEADLINES.lock().unwrap().get(data_dir) {
+        return *deadline;
+    }
+    let _ = data_dir;
+    ORPHAN_GIT_DEADLINE
+}
+
 /// Keep interrupted admissions available for retry for a day. Startup removes only expired,
 /// cardless fork admissions whose snapshot still has the object the admission published.
 pub(crate) async fn cleanup_orphan_forks(host: &crate::core::Host) {
@@ -330,13 +344,21 @@ pub(crate) async fn cleanup_orphan_forks(host: &crate::core::Host) {
                         &admission.source_root,
                         &inspect_args,
                         super::git::GitOptions {
-                            timeout: Some(std::time::Duration::from_secs(10)),
+                            timeout: Some(orphan_git_deadline(&host.inner.opts.data_dir)),
                             ..Default::default()
                         },
                     )
                     .await;
-                if !matches!(actual, Ok(ref output) if output.stdout.trim() == oid) {
-                    continue;
+                match actual {
+                    Err(e) => {
+                        tracing::warn!(reason = ?e.reason, exit_code = ?e.exit_code, "skipping orphan fork cleanup: snapshot inspection failed");
+                        continue;
+                    }
+                    Ok(output) if output.stdout.trim() != oid => {
+                        tracing::warn!("skipping orphan fork cleanup: snapshot oid mismatch");
+                        continue;
+                    }
+                    Ok(_) => {}
                 }
                 if let Err(e) = std::fs::remove_file(entry.path()) {
                     tracing::warn!("cannot remove orphan fork launch: {e}");
@@ -352,13 +374,13 @@ pub(crate) async fn cleanup_orphan_forks(host: &crate::core::Host) {
                         &admission.source_root,
                         &delete_args,
                         super::git::GitOptions {
-                            timeout: Some(std::time::Duration::from_secs(10)),
+                            timeout: Some(orphan_git_deadline(&host.inner.opts.data_dir)),
                             ..Default::default()
                         },
                     )
                     .await
                 {
-                    tracing::warn!("cannot clean orphan fork snapshot: {}", e.detail);
+                    tracing::warn!(reason = ?e.reason, exit_code = ?e.exit_code, "cannot clean orphan fork snapshot");
                     continue;
                 }
                 cleaned += 1;
@@ -495,16 +517,21 @@ async fn cleanup_unreferenced_refs(host: &crate::core::Host) -> (usize, usize) {
                 &root,
                 &scan_args,
                 super::git::GitOptions {
-                    timeout: Some(std::time::Duration::from_secs(10)),
+                    timeout: Some(orphan_git_deadline(&host.inner.opts.data_dir)),
                     ..Default::default()
                 },
             )
             .await;
-        let Ok(listing) = listing else {
-            skipped += 1;
-            continue;
+        let listing = match listing {
+            Ok(listing) => listing,
+            Err(e) => {
+                tracing::warn!(reason = ?e.reason, exit_code = ?e.exit_code, "skipping fork snapshot scan");
+                skipped += 1;
+                continue;
+            }
         };
-        if super::git::complete("fork snapshot scan", &root, &listing).is_err() {
+        if let Err(e) = super::git::complete("fork snapshot scan", &root, &listing) {
+            tracing::warn!(reason = ?e.reason, exit_code = ?e.exit_code, "skipping incomplete fork snapshot scan");
             skipped += 1;
             continue;
         }
@@ -558,7 +585,7 @@ async fn cleanup_unreferenced_refs(host: &crate::core::Host) -> (usize, usize) {
                     &root,
                     &delete_args,
                     super::git::GitOptions {
-                        timeout: Some(std::time::Duration::from_secs(10)),
+                        timeout: Some(orphan_git_deadline(&host.inner.opts.data_dir)),
                         ..Default::default()
                     },
                 )
@@ -566,7 +593,7 @@ async fn cleanup_unreferenced_refs(host: &crate::core::Host) -> (usize, usize) {
             {
                 Ok(_) => cleaned += 1,
                 Err(e) => {
-                    tracing::warn!("cannot clean unreferenced fork snapshot: {}", e.detail);
+                    tracing::warn!(reason = ?e.reason, exit_code = ?e.exit_code, "cannot clean unreferenced fork snapshot");
                     skipped += 1;
                 }
             }
@@ -831,6 +858,8 @@ pub(crate) mod test_hooks {
     pub(crate) static PAUSES: LazyLock<Mutex<HashMap<PathBuf, Arc<Pause>>>> =
         LazyLock::new(Default::default);
     pub(crate) static CLAIM_PAUSES: LazyLock<Mutex<HashMap<PathBuf, Arc<Pause>>>> =
+        LazyLock::new(Default::default);
+    pub(crate) static GIT_DEADLINES: LazyLock<Mutex<HashMap<PathBuf, std::time::Duration>>> =
         LazyLock::new(Default::default);
     pub(crate) static CLAIM_WAIT_READY: LazyLock<
         Mutex<HashMap<PathBuf, Arc<tokio::sync::Notify>>>,

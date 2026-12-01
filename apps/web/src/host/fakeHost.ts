@@ -3,6 +3,8 @@
 // (crates/goat2-contracts subscribe.rs) and implements the commands per structure/30_wire.md. It never
 // pretends an engine ran: a demo run answers that no engine is connected.
 import type { StorageCleanupReport } from "./wire.ts";
+import { fakeWorktreeInventory, fakeRemoveWorktree } from "./fakeWorktreeInventory.ts";
+import type { WorktreeInventory } from "@goat2/contracts-rs";
 import type { ConnectionState, Transport } from "./transport.ts";
 import { ATTACHMENT_UPLOAD_URL_TTL_MS, ATTACHMENT_IMAGE_MAX_BYTES, ATTACHMENT_FILE_MAX_BYTES, isKnownTurnItem } from "@goat2/contracts-rs";
 import type { AttachmentUploadRequest, ChatAttachment, FleetSnapshot, PhoneInvite, PhoneRow, Project, ThreadWorkspace, WorkspaceStrategy } from "@goat2/contracts-rs";
@@ -10,6 +12,7 @@ import { installFakeUploadXhr } from "./fakeUploadXhr.ts";
 import type { FakeProviders } from "./fakeProviders.ts";
 import { FakeTerminals } from "./fakeTerminals.ts";
 import { listFakeRefs, type FakeRepo } from "./fakeRefs.ts";
+import { searchFakeThreads } from "./fakeSearch.ts";
 import { createProject, deleteProject, openProjectFolder, updateProject, type ProjectOutcome } from "./fakeProjects.ts";
 import { demoFolderExists, demoListing } from "./fakeWorkspace.ts";
 import type { ServerProviderEntry } from "../providers/wire.ts";
@@ -132,6 +135,9 @@ function cascadeStamp(at: string): string {
 
 export class FakeHost implements Transport {
   private restoredWorktrees = new Set<string>();
+  private worktreeInventory: WorktreeInventory | null = null;
+  private worktreeRemovalAvailable = true;
+  enableWorktreeInventoryScene(removalAvailable = true) { this.worktreeInventory = fakeWorktreeInventory(); this.worktreeRemovalAvailable = removalAvailable; }
   /** The worktree-cleanup scenes serve C5-37 storage cleanup with a preview; every other scene refuses it (not_available). */
   private cleanupServed = false;
   private cleanupSubs = new Set<string>();
@@ -264,11 +270,17 @@ export class FakeHost implements Transport {
     this.phonePairings.delete(pairingId);
     for (const subId of this.phoneSubs) this.emit({ type: "phone_pairing_ended", subId, pairingId, outcome });
   }
+  private diskUsageSceneLevel: "ok" | "elevated" | "critical" | null = null;
+  enableDiskUsageScene() { this.setDiskUsageSceneLevel("elevated"); }
+  setDiskUsageSceneLevel(level: "ok" | "elevated" | "critical") {
+    this.diskUsageSceneLevel = level;
+    for (const subId of this.hostStatusSubs) this.emitHostStatus(subId);
+  }
   private emitHostStatus(subId: string) {
     const since = this.opts.now();
     this.emit({ type: "host_status", subId,
       pressure: { level: "ok", since, reasons: [], loadPerCore: null, eventLoopDelayMs: null },
-      disk: { level: "ok", since, availableBytes: 0, totalBytes: 0 },
+      disk: this.diskUsageSceneLevel !== null ? { level: this.diskUsageSceneLevel, since, availableBytes: 20_000_000_000, totalBytes: 100_000_000_000 } : { level: "ok", since, availableBytes: 0, totalBytes: 0 },
       admission: { running: 0, waiting: 0, waitingThreadIds: [], maxRuns: null },
       ...(this.phonesServed ? { phones: { max: 8 } } : {}),
       ...(this.keepAwakeSupported ? { keepAwakeWhileAgentsWork: true } : {}) });
@@ -617,8 +629,8 @@ export class FakeHost implements Transport {
     // A take over is state-free and repeatable, like the real host: its key is reserved with its
     // arguments (another command reusing it conflicts) but every call is answered afresh. stop_agents
     // likewise (ClientFrame StopAgents): a retry runs again and reports the current state.
-    // get_thread_workspace_status is a read reserved the same way (C5-37 review P1).
-    if (frame.type === "handoff_take_over" || frame.type === "stop_agents" || frame.type === "get_thread_workspace_status") {
+    // get_thread_workspace_status is a read reserved the same way (C5-37 review P1), and search_threads (P5-S).
+    if (frame.type === "handoff_take_over" || frame.type === "stop_agents" || frame.type === "get_thread_workspace_status" || frame.type === "list_worktrees" || frame.type === "search_threads") {
       const result = this.run(frame);
       if (!seen) this.results.set(clientRequestId, { args: key, result, rerun: true });
       this.emit({ ...result, reqId } as CommandResult);
@@ -628,7 +640,7 @@ export class FakeHost implements Transport {
     // Like goat2-host (core/commands.rs dedupe, e2a1add82a9): a refusal for a passing condition that applied
     // nothing (the session's terminal UI holding the thread) keeps the request id reserved for these arguments
     // but reruns on a retry with the same id, so Resend works once the terminal UI closes.
-    const passing = !result.ok && (result.error?.message === TUI_HOLDS || (result.error?.reason === "not_available" && (frame.type === "run_storage_cleanup" || frame.type === "respond_worktree_cleanup_preview" || frame.type === "restore_thread_workspace")));
+    const passing = !result.ok && (result.error?.message === TUI_HOLDS || (result.error?.reason === "not_available" && (frame.type === "run_storage_cleanup" || frame.type === "respond_worktree_cleanup_preview" || frame.type === "restore_thread_workspace" || frame.type === "remove_worktree")));
     this.results.set(clientRequestId, { args: key, result, ...(passing ? { rerun: true } : {}) });
     this.emit({ ...result, reqId } as CommandResult);
   }
@@ -682,9 +694,29 @@ export class FakeHost implements Transport {
     const newId = () => { let id: string; do id = `prj-demo-${++projectCounter}`; while (projects.some((p) => p.id === id)); return id; };
     let outcome: ProjectOutcome;
     switch (frame.type) {
-      case "create_project": outcome = createProject(projects, frame, now, newId); break;
+      case "create_project": {
+        const home = this.browseDirectories["~/"]?.parentPath;
+        const workspaceRoot = frame.workspaceRoot?.startsWith("~/") && home ? `${home}/${frame.workspaceRoot.slice(2)}` : frame.workspaceRoot;
+        const missingPaths = Object.entries(this.browseErrors).filter(([path, error]) => {
+          const resolved = path.startsWith("~/") && home ? `${home}/${path.slice(2)}` : path;
+          return error.code === "not_found" && resolved.replace(/\/+$/, "") === workspaceRoot?.replace(/\/+$/, "");
+        });
+        if (missingPaths.length && !frame.createWorkspaceRootIfMissing) return { type: "command_result", ok: false, error: { code: "not_found", reason: "workspace_root_not_found", message: "Workspace folder not found.", retryable: false } };
+        outcome = createProject(projects, workspaceRoot === undefined ? frame : { ...frame, workspaceRoot }, now, newId);
+        if ("value" in outcome) for (const [path] of missingPaths) delete this.browseErrors[path];
+        break;
+      }
       case "update_project": outcome = updateProject(projects, frame, now); break;
-      case "open_project_folder": outcome = openProjectFolder(projects, frame, now, newId); break;
+      case "open_project_folder": {
+        const home = this.browseDirectories["~/"]?.parentPath;
+        const missing = Object.entries(this.browseErrors).some(([path, error]) => {
+          const resolved = path.startsWith("~/") && home ? `${home}/${path.slice(2)}` : path;
+          const requested = frame.workspaceRoot.startsWith("~/") && home ? `${home}/${frame.workspaceRoot.slice(2)}` : frame.workspaceRoot;
+          return error.code === "not_found" && resolved.replace(/\/+$/, "") === requested.replace(/\/+$/, "");
+        });
+        if (missing) return { type: "command_result", ok: false, error: { code: "not_found", reason: "workspace_root_not_found", message: "Workspace folder not found.", retryable: false } };
+        outcome = openProjectFolder(projects, frame, now, newId); break;
+      }
       case "delete_project": {
         const threadIds = Object.values(this.world.threads).filter((t) => t.card.projectId === frame.projectId).map((t) => t.card.id);
         outcome = deleteProject(projects, frame, threadIds, now);
@@ -759,6 +791,19 @@ export class FakeHost implements Transport {
         }
         return this.ok({});
       }
+      case "list_worktrees": {
+        const inventory = this.worktreeInventory;
+        if (!inventory) return this.fail("not_available", "Worktree inventory is not available on this host yet.");
+        if (frame.repo !== undefined && frame.repo !== "/demo/project") return this.fail("invalid_request", "Unknown repository.");
+        const worktrees = inventory.worktrees.filter(row => frame.repo === undefined || row.repository === frame.repo);
+        const paths = new Set(worktrees.map(row => row.path));
+        return this.ok({ worktreeInventory: { ...inventory, worktrees, snapshots: inventory.snapshots.filter(snapshot => frame.repo === undefined || paths.has(snapshot.worktreePath)) } });
+      }
+      case "remove_worktree": {
+        if (!this.worktreeInventory || !this.worktreeRemovalAvailable) return this.fail("not_available", "Worktree removal is not available on this host yet.");
+        const result = fakeRemoveWorktree(this.worktreeInventory, frame);
+        return "error" in result ? { type: "command_result", ok: false, error: result.error } : this.ok({ worktreeRemoval: result.value });
+      }
       case "get_thread_workspace_status": {
         const card = this.world.threads[frame.threadId]?.card;
         const path = card?.workspace?.worktreePath;
@@ -768,6 +813,13 @@ export class FakeHost implements Transport {
         return this.ok({ threadWorkspaceStatus: { threadId: frame.threadId, state: this.restoredWorktrees.has(frame.threadId) ? "present" : "cleaned", worktreePath: path, branch, snapshot } });
       }
       case "restore_thread_workspace": {
+        const inventoryRow = this.worktreeInventory?.worktrees.find(row => row.missing && row.threads.some(thread => thread.threadId === frame.threadId));
+        if (inventoryRow && inventoryRow.branch !== null) {
+          inventoryRow.missing = false;
+          const snapshot = this.worktreeInventory?.snapshots.find(item => item.threadId === frame.threadId);
+          if (snapshot) snapshot.restoredAt = now;
+          return this.ok({ threadWorkspaceRestore: { threadId: frame.threadId, worktreePath: inventoryRow.path, branch: inventoryRow.branch, headSha: "abc123", restoredFrom: snapshot ? "snapshot" : "branch", setupScript: "none" } });
+        }
         const card = this.world.threads[frame.threadId]?.card;
         const path = card?.workspace?.worktreePath;
         if (!this.world.workspaceRestoreScene || !path) return this.fail("not_available", "Worktree restore is not available.");
@@ -852,6 +904,13 @@ export class FakeHost implements Transport {
         const { reqId: _reqId, clientRequestId: _clientRequestId, type: _type, ...input } = frame;
         if (!frame.cwd.startsWith("/")) return this.fail("invalid_request", "cwd must be an absolute path");
         return this.ok({ listRefs: listFakeRefs(this.world.refs?.[frame.cwd], input) });
+      }
+      case "search_threads": {
+        // As goat2-host (search/ws.rs): v1's query bounds (2..=200 once trimmed) and limit 1..=50.
+        const chars = [...frame.query.trim()].length;
+        if (chars < 2 || chars > 200) return this.fail("invalid_request", "query must be 2 to 200 characters");
+        if (frame.limit !== undefined && (frame.limit < 1 || frame.limit > 50)) return this.fail("invalid_request", "limit must be 1 to 50");
+        return this.ok({ searchThreads: searchFakeThreads(Object.values(this.world.threads), frame) });
       }
       case "send_input": {
         const t = this.world.threads[frame.threadId];

@@ -22,6 +22,7 @@ import {
 import { readDomShortcutContext, resolveDailyShortcut } from "./shortcuts.ts";
 import { NARROW_VIEWPORT_QUERY, useResponsiveSidebar } from "./useNarrowViewport.ts";
 import { ThreadFrame } from "../threads/ThreadFrame.tsx";
+import { popupRoot } from "../popup/popupRoot.ts";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -407,7 +408,7 @@ describe("G23 Item D: railPrefs + unified RailMorePopover", () => {
     expect(store.get().railBots).toEqual([]);
   });
 
-  it("portals RailMorePopover to document.body, cleanly toggles closed via trigger click, restores focus on Escape, and wires all 3 sections", () => {
+  it("portals RailMorePopover to the shared popup root, cleanly toggles closed via trigger click, restores focus on Escape, and wires all 3 sections", () => {
     const onPinBot = vi.fn();
     const onUnpinBot = vi.fn();
     const onToggleDestination = vi.fn();
@@ -459,10 +460,11 @@ describe("G23 Item D: railPrefs + unified RailMorePopover", () => {
 
     const host = render(createElement(PopoverHarness));
 
-    // Portaled directly under document.body (outside host), position fixed, zIndex 60!
+    // Portaled into the shared popup root under document.body (gap G33: one popup layer), outside host, position fixed.
     const popover = document.body.querySelector<HTMLDivElement>("[data-rail-more-popover]");
     expect(popover).not.toBeNull();
-    expect(popover?.parentElement).toBe(document.body);
+    expect(popover?.parentElement).toBe(popupRoot());
+    expect(popupRoot().parentElement).toBe(document.body);
     expect(host.contains(popover)).toBe(false);
     expect(popover?.style.position).toBe("fixed");
     expect(popover?.style.zIndex).toBe("60");
@@ -619,5 +621,37 @@ describe("G23 Items A & C + R1 guards: ThreadFrame, FleetSidebar, SideChat gutte
     const appCss = fs.readFileSync(path.join(srcRoot, "app.css"), "utf8");
     expect(appCss).toContain('[data-frame] > div > div:has(> [data-card=""]) > div:first-child');
     expect(appCss).toContain('[data-thread-frame] [data-rail-col]');
+    // Shared TopBar Electron 44 drag-region parity.
+    expect(appCss).toContain("[data-desktop] [data-topbar] a");
+    expect(appCss).toContain('[data-desktop] [data-topbar] [role="tab"]');
+    expect(appCss).toContain("@layer base");
+    expect(appCss).toContain("[data-desktop] [data-topbar] > *");
+    expect(appCss).toContain("[data-desktop] [data-right-panel-tabbar] > *");
+    expect(appCss).toContain("[data-desktop] [data-topbar-left-drag]");
+  });
+
+  it("publishes data-sidebar-state and collapsed titlebar left-edge CSS vars on ThreadFrame", () => {
+    const host = render(
+      createElement(ThreadFrame, {
+        rail: createElement("div"),
+        main: createElement("div"),
+        header: createElement("div"),
+        lights: null,
+        sidebar: null,
+        toggle: createElement("div"),
+        bottom: {},
+        panel: {},
+        stamp: null,
+        sidebarWidth: 0,
+        headerInset: 191,
+        collapsedInset: 191,
+      }),
+    );
+
+    const frame = host.querySelector<HTMLDivElement>("[data-thread-frame]");
+    expect(frame?.getAttribute("data-sidebar-state")).toBe("collapsed");
+    expect(frame?.style.getPropertyValue("--workspace-titlebar-content-left")).toBe("191px");
+    expect(frame?.style.getPropertyValue("--workspace-collapsed-brand-inline-size")).toBe("0px");
+    expect(host.querySelector("[data-topbar-left-drag]")).not.toBeNull();
   });
 });

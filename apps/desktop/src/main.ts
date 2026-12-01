@@ -1,4 +1,5 @@
-import { openSystemSettings } from "./permissions/systemSettings.ts";
+import { showPermissionGuide } from "./permissions/showPermissionGuide.ts";
+import { openPermissionGuide, openSystemSettings } from "./permissions/systemSettings.ts";
 import { IPC_CHANNELS } from "./ipcChannels.ts";
 // GOAT 2 Electron shell (structure/10_processes.md): main owns windows only. It attaches to this
 // machine's running goat2-host (host.json, one server per machine: PRD /lifecycle) or starts one as
@@ -89,6 +90,7 @@ import {
 } from "./window/mainWindowPlacement.ts";
 import { isSameOriginRendererNavigation } from "./window/rendererNavigation.ts";
 import { denyUntilDockAsks, installBrowserPermissions } from "./preview/BrowserPermissions.ts";
+import { installBrowserClientHints } from "./preview/BrowserClientHints.ts";
 import { installPreviewEventForwarding, installPreviewIpc } from "./preview/ipc.ts";
 import { createPreviewManager } from "./preview/Manager.ts";
 import { createScreenRelay, type RelaySocket, type ScreenRelayTarget } from "./screen/ScreenRelay.ts";
@@ -1166,6 +1168,8 @@ if (!app.requestSingleInstanceLock()) {
         await (owner ? dialog.showMessageBox(owner, options) : dialog.showMessageBox(options));
       },
     });
+    // v1 BrowserSession.ts:845-870: client hints on page loads (Electron sends them on subresources only).
+    installBrowserClientHints(session.fromPartition(GOAT2_BROWSER_PARTITION));
     // The last login-shell answer starts the host at once; the probe refreshes it for later starts.
     // Without one (first launch, new shell), every host start waits for the probe, the menu's Start
     // Host included: started from Finder the host would otherwise not find codex & co, and a running
@@ -1359,4 +1363,12 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
     app.quit();
   });
 
-ipcMain.handle(IPC_CHANNELS.OPEN_SYSTEM_SETTINGS, (event, pane: unknown) => openSystemSettings(event, pane, { trustedInvoke, platform: process.platform, openExternal: (url) => shell.openExternal(url) }));
+const settingsDeps = (event: Electron.IpcMainInvokeEvent) => ({
+  trustedInvoke, platform: process.platform, openExternal: (url: string) => shell.openExternal(url),
+  showGuide: async (permission: "accessibility" | "screen-recording") => {
+    try { await showPermissionGuide(randomUUID(), permission, "local", { owner: BrowserWindow.fromWebContents(event.sender) }); }
+    catch (error) { log(`Could not show permission helper: ${String(error)}`); }
+  },
+});
+ipcMain.handle(IPC_CHANNELS.OPEN_SYSTEM_SETTINGS, (event, pane: unknown) => openSystemSettings(event, pane, settingsDeps(event)));
+ipcMain.handle(IPC_CHANNELS.OPEN_PERMISSION_GUIDE, (event, pane: unknown) => openPermissionGuide(event, pane, settingsDeps(event)));

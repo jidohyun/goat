@@ -254,6 +254,7 @@ export const setV1Navigator: typeof Api.setV1Navigator = (navigate) =>
 
 // v1 WorktreeCleanupNotice and WorktreeCleanupPreviewPanel @ 916b5ccc1b2.
 export { installCleanupPort, installStorageCleanupSettingsWrite } from "./worktreeCleanup";
+export { connectSnoozeSettings } from "./generalSnoozePrefs";
 export { installWorkspaceRestorePort } from "./workspaceRestore";
 export { WorkspaceRestoreBanner } from "./WorkspaceRestoreBanner";
 export { ThreadWorkspaceBanner } from "../../components/chat/ThreadWorkspaceBanner";
@@ -261,3 +262,8 @@ export { useThreadWorkspaceStatus, workspaceUnavailable } from "../../components
 export { Goat2WorktreeCleanupPreviewPanel as V1WorktreeCleanupPreviewPanel } from "./worktreeCleanup";
 export { WorktreeCleanupNotice as V1WorktreeCleanupNotice } from "../../components/WorktreeCleanupNotice";
 export { V1WorktreeSettingsSection } from "./WorktreeSettingsSection";
+
+export { installDiskUsagePort } from "./diskUsage";
+export { V1DiskUsageSection } from "./DiskUsageSection";
+export { DiskPressureNotificationCoordinator as V1DiskPressureNotificationCoordinator } from "../../components/DiskPressureNotificationCoordinator";
+export { V1WorktreeTableSection } from "./WorktreeTableSection";

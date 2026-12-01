@@ -23,7 +23,17 @@ struct T {
     data: PathBuf,
 }
 
+/// The open-file check answers "nothing open, complete" in these tests, so they never depend on
+/// the machine's lsof (v1 OpenHandleRunnerRef; lidge's lsof warns about other users' mounts).
+fn quiet_lsof() -> goat2_host::worktree::handles::OpenHandles {
+    goat2_host::worktree::handles::OpenHandles {
+        complete: true,
+        holders: Vec::new(),
+    }
+}
+
 async fn open(data: &Path) -> T {
+    let _ = goat2_host::worktree::handles::TEST_RUNNER.set(quiet_lsof);
     open_with(data, FakeScript::default()).await
 }
 
@@ -1426,4 +1436,401 @@ fn initial_workspaces_by_strategy() {
     );
     assert_eq!(root_ws.preparation, None);
     assert_eq!(root_ws.root, dir.path().to_string_lossy());
+}
+
+// C5-39 list_worktrees: a project's worktrees with their threads, a reserved read that scans
+// again on each identical request.
+#[tokio::test]
+async fn list_worktrees_answers_the_project_worktrees_with_their_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let root = project(dir.path()).canonicalize().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("projects.json"),
+        serde_json::json!({"version": 1, "projects": [{
+            "id": "p-list", "title": "p-list", "workspaceRoot": root.to_string_lossy(),
+            "defaultModelSelection": null, "scripts": [],
+            "createdAt": "2026-11-30T00:00:00.000Z", "updatedAt": "2026-11-30T00:00:00.000Z",
+            "archivedAt": null, "deletedAt": null
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let t = open(&data).await;
+    let id = start(
+        &t,
+        "list-wt",
+        &root,
+        strategy(serde_json::json!({"type":"worktree","baseRef":"HEAD"})),
+    )
+    .await;
+    eventually("worktree ready", 30, || {
+        preparation(&t, &id) == Some(WorktreePreparation::Ready)
+    })
+    .await;
+    // The inventory answers real paths (realpath, as v1 WorktreeHolderGuard).
+    let wt = std::fs::canonicalize(workspace(&t, &id).worktree_path.unwrap())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let list = |req: &str| ClientFrame::ListWorktrees {
+        req_id: req.into(),
+        client_request_id: "list-key".into(),
+        repo: None,
+    };
+    let first = t.host.command(list("l1")).await.unwrap();
+    let inventory = first.worktree_inventory.expect("an inventory");
+    assert!(!inventory.truncated);
+    let row = inventory
+        .worktrees
+        .iter()
+        .find(|r| r.path.as_str() == wt)
+        .unwrap_or_else(|| panic!("{wt} listed: {inventory:?}"));
+    assert!(row.managed && !row.main);
+    assert_eq!(row.project_id.as_ref().map(|p| p.as_str()), Some("p-list"));
+    assert_eq!(row.threads.len(), 1);
+    assert_eq!(row.threads[0].thread_id, id);
+    let main = inventory.worktrees.iter().find(|r| r.main).unwrap();
+    assert_eq!(main.path.as_str(), root.to_string_lossy());
+    // The same key scans again (no replay): a file made since shows up as a change.
+    std::fs::write(std::path::Path::new(&wt).join("new.txt"), "x").unwrap();
+    let again = t
+        .host
+        .command(list("l2"))
+        .await
+        .unwrap()
+        .worktree_inventory
+        .unwrap();
+    let row = again
+        .worktrees
+        .iter()
+        .find(|r| r.path.as_str() == wt)
+        .unwrap();
+    assert_eq!(row.dirty_count.as_ref().map(|n| n.0), Some(1));
+}
+
+// C5-39 remove_worktree: v1 removeChecked refusals on fresh facts, the owner's snapshot +
+// rename-to-trash removal, passing refusals that rerun on the same key, and branch deletion.
+#[tokio::test]
+async fn remove_worktree_refuses_what_v1_refuses_and_removes_with_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let root = project(dir.path()).canonicalize().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("projects.json"),
+        serde_json::json!({"version": 1, "projects": [{
+            "id": "p-rm", "title": "p-rm", "workspaceRoot": root.to_string_lossy(),
+            "defaultModelSelection": null, "scripts": [],
+            "createdAt": "2026-11-30T00:00:00.000Z", "updatedAt": "2026-11-30T00:00:00.000Z",
+            "archivedAt": null, "deletedAt": null
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let t = open(&data).await;
+    let wt_dir = data.join("worktrees").join("project");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    let add = |name: &str| {
+        let path = wt_dir.join(name);
+        git(
+            &root,
+            &["worktree", "add", "-q", "-b", name, &path.to_string_lossy()],
+        );
+        path.canonicalize().unwrap()
+    };
+    let clean = add("rm-clean");
+    let dirty = add("rm-dirty");
+    std::fs::write(dirty.join("notes.txt"), "draft").unwrap();
+    let remove =
+        |key: &str, path: &Path, force: bool, delete_branch: bool| ClientFrame::RemoveWorktree {
+            req_id: format!("r-{key}"),
+            client_request_id: key.into(),
+            path: Some(goat2_contracts::ProjectText::parse(&path.to_string_lossy()).unwrap()),
+            thread_id: None,
+            force: force.then_some(true),
+            delete_branch: delete_branch.then_some(true),
+            delete_unsaved_branch: None,
+        };
+
+    // The main checkout and a folder that is no worktree are refused.
+    let e = t
+        .host
+        .command(remove("rm-main", &root, true, false))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason, "main_checkout", "{e:?}");
+    let e = t
+        .host
+        .command(remove(
+            "rm-none",
+            &dir.path().join("elsewhere"),
+            false,
+            false,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason, "not_a_worktree", "{e:?}");
+
+    // Unsaved work is refused without force; the refusal passes, so the same key runs again once
+    // the work is saved.
+    let e = t
+        .host
+        .command(remove("rm-dirty", &dirty, false, false))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason, "unsaved_work", "{e:?}");
+    assert!(dirty.join("notes.txt").exists());
+    git(&dirty, &["add", "notes.txt"]);
+    git(
+        &dirty,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "keep",
+        ],
+    );
+    git(&root, &["branch", "-q", "keep-copy", "rm-dirty"]);
+    let done = t
+        .host
+        .command(remove("rm-dirty", &dirty, false, false))
+        .await
+        .unwrap();
+    let removal = done.worktree_removal.expect("a removal");
+    assert!(removal.removed && !removal.branch_deleted);
+    assert!(!dirty.exists());
+    assert_eq!(
+        git(&root, &["branch", "--list", "rm-dirty"]).trim(),
+        "rm-dirty"
+    );
+
+    // A clean worktree with its branch deleted (its commits are on main).
+    let done = t
+        .host
+        .command(remove("rm-clean", &clean, false, true))
+        .await
+        .unwrap();
+    let removal = done.worktree_removal.unwrap();
+    assert!(removal.removed && removal.branch_deleted, "{removal:?}");
+    assert!(
+        removal.notes.iter().any(|n| n.0.contains("snapshot")),
+        "{removal:?}"
+    );
+    assert!(!clean.exists());
+    assert_eq!(git(&root, &["branch", "--list", "rm-clean"]).trim(), "");
+    assert!(!git(&root, &["worktree", "list"]).contains("rm-clean"));
+
+    // A forced removal of unsaved work keeps it in a snapshot.
+    let forced = add("rm-forced");
+    std::fs::write(forced.join("draft.txt"), "unsaved").unwrap();
+    let done = t
+        .host
+        .command(remove("rm-forced", &forced, true, false))
+        .await
+        .unwrap();
+    let removal = done.worktree_removal.unwrap();
+    assert!(
+        removal.notes.iter().any(|n| n.0.starts_with("Forced past")),
+        "{removal:?}"
+    );
+    let snapshot = removal
+        .notes
+        .iter()
+        .find_map(|n| {
+            n.0.strip_prefix("A snapshot was saved as ")
+                .map(|r| r.trim_end_matches('.').to_string())
+        })
+        .expect("snapshot note");
+    assert_eq!(
+        git(&root, &["show", &format!("{snapshot}:draft.txt")]).trim(),
+        "unsaved"
+    );
+}
+
+// cc-03 P2s and lane E P2 on 251d33ddf0d: v1 branchBlocker's default-branch refusal, deleteBranch
+// decided on saved commits (v1 saved), and a removal answered from its durable receipt after a
+// restart.
+#[tokio::test]
+async fn remove_worktree_keeps_the_default_branch_and_answers_a_retry_from_its_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let root = project(dir.path()).canonicalize().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("projects.json"),
+        serde_json::json!({"version": 1, "projects": [{
+            "id": "p-rf", "title": "p-rf", "workspaceRoot": root.to_string_lossy(),
+            "defaultModelSelection": null, "scripts": [],
+            "createdAt": "2026-11-30T00:00:00.000Z", "updatedAt": "2026-11-30T00:00:00.000Z",
+            "archivedAt": null, "deletedAt": null
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let wt_dir = data.join("worktrees").join("project");
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    let remove =
+        |key: &str, path: &Path, force: bool, delete_branch: bool| ClientFrame::RemoveWorktree {
+            req_id: format!("r-{key}"),
+            client_request_id: key.into(),
+            path: Some(goat2_contracts::ProjectText::parse(&path.to_string_lossy()).unwrap()),
+            thread_id: None,
+            force: force.then_some(true),
+            delete_branch: delete_branch.then_some(true),
+            delete_unsaved_branch: delete_branch.then_some(true),
+        };
+    {
+        let t = open(&data).await;
+        // A linked worktree on main (the main checkout moved to another branch): deleting main is
+        // refused whatever the flags (no remote: main/master count as the default, v1).
+        git(&root, &["checkout", "-q", "-b", "side"]);
+        let on_main = wt_dir.join("on-main");
+        git(
+            &root,
+            &["worktree", "add", "-q", &on_main.to_string_lossy(), "main"],
+        );
+        let e = t
+            .host
+            .command(remove(
+                "rf-main",
+                &on_main.canonicalize().unwrap(),
+                true,
+                true,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(e.reason, "default_branch", "{e:?}");
+        assert!(on_main.exists());
+        assert!(git(&root, &["branch", "--list", "main"]).contains("main"));
+
+        // Dirty, forced, deleteBranch: its commits are on main (saved), so the branch goes even
+        // though the folder had unsaved changes (v1 decides on saved, not on dirtiness).
+        let feature = wt_dir.join("feature");
+        git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                &feature.to_string_lossy(),
+                "main",
+            ],
+        );
+        let feature = feature.canonicalize().unwrap();
+        std::fs::write(
+            data.join("feature-path"),
+            feature.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(feature.join("scratch.txt"), "dirty").unwrap();
+        let done = t
+            .host
+            .command(remove("rf-feature", &feature, true, true))
+            .await
+            .unwrap()
+            .worktree_removal
+            .unwrap();
+        assert!(done.removed && done.branch_deleted, "{done:?}");
+        assert!(!feature.exists());
+        t.host.shutdown().await;
+    }
+    // After a restart the same key answers the same removal, not not_a_worktree; another removal
+    // under that key is a conflict.
+    let t = open(&data).await;
+    // The client resends the same frame (the same path text).
+    let feature =
+        std::path::PathBuf::from(std::fs::read_to_string(data.join("feature-path")).unwrap());
+    let again = t
+        .host
+        .command(remove("rf-feature", &feature, true, true))
+        .await;
+    let again = match again {
+        Ok(v) => v.worktree_removal.unwrap(),
+        Err(e) => panic!("replayed from the receipt: {e:?}"),
+    };
+    assert!(again.removed && again.branch_deleted);
+    let e = t
+        .host
+        .command(remove("rf-feature", &wt_dir.join("other"), false, false))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason, "idempotency_conflict", "{e:?}");
+}
+
+// lane E / cc-03 P2 on fe123ccde44: a pending receipt written before the folder moves replays
+// unknown_outcome for its key (a host that stopped mid-removal), and a refusal before the move
+// leaves no receipt, so its retry runs again.
+#[tokio::test]
+async fn a_removal_cut_off_after_its_pending_receipt_replays_unknown() {
+    use goat2_host::worktree::remove_host::{Receipt, find_receipt, record_receipt};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let root = project(dir.path()).canonicalize().unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("projects.json"),
+        serde_json::json!({"version": 1, "projects": [{
+            "id": "p-pe", "title": "p-pe", "workspaceRoot": root.to_string_lossy(),
+            "defaultModelSelection": null, "scripts": [],
+            "createdAt": "2026-11-30T00:00:00.000Z", "updatedAt": "2026-11-30T00:00:00.000Z",
+            "archivedAt": null, "deletedAt": null
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let t = open(&data).await;
+    let wt = data.join("worktrees").join("project").join("pe-dirty");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "pe-dirty",
+            &wt.to_string_lossy(),
+        ],
+    );
+    let wt = wt.canonicalize().unwrap();
+    std::fs::write(wt.join("draft.txt"), "unsaved").unwrap();
+    let frame = |key: &str| ClientFrame::RemoveWorktree {
+        req_id: format!("r-{key}"),
+        client_request_id: key.into(),
+        path: Some(goat2_contracts::ProjectText::parse(&wt.to_string_lossy()).unwrap()),
+        thread_id: None,
+        force: None,
+        delete_branch: None,
+        delete_unsaved_branch: None,
+    };
+    // Refused before the move: no receipt is kept.
+    let e = t.host.command(frame("pe-refused")).await.unwrap_err();
+    assert_eq!(e.reason, "unsaved_work");
+    assert!(find_receipt(&data, "pe-refused").unwrap().is_none());
+
+    // A host that stopped after the pending receipt and before the outcome: the same frame (the
+    // arguments the pending receipt holds) replays unknown and does not run again.
+    let args = serde_json::json!([wt.to_string_lossy(), null, null, null, null]).to_string();
+    record_receipt(
+        &data,
+        Receipt {
+            key: "pe-cut".into(),
+            args,
+            at_ms: goat2_host::worktree::snapshot::now_ms(),
+            removal: None,
+            unknown: Some("pending".into()),
+        },
+    )
+    .unwrap();
+    let e = t.host.command(frame("pe-cut")).await.unwrap_err();
+    assert_eq!(e.reason, "unknown_outcome", "{e:?}");
+    assert!(wt.join("draft.txt").exists(), "nothing ran again");
 }
