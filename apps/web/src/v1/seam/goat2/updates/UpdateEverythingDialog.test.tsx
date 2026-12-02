@@ -656,11 +656,11 @@ describe("UpdateEverythingDialog", () => {
     const { transport } = await mountOpenDialog(makeCheck({
       appAndServers: [makeApp()],
       timedOutHosts: ["slow-box"],
-      errors: [{ host: "slow-box", error: "did not answer in 30 s" }],
+      errors: [{ host: "slow-box", error: "Slow Box did not answer in 30 s" }],
     }), { checkingMorePollMs: 50 });
     const dialog = getDialog();
     const timeout = dialog.querySelector('[data-fleet-timeout="slow-box"]');
-    expect(timeout?.textContent).toContain("slow-box: did not answer in 30 s");
+    expect(timeout?.textContent).toContain("Slow Box did not answer in 30 s");
     await act(async () => { await vi.advanceTimersByTimeAsync(100); });
     expect(transport.framesOf("fleet_update_check")).toHaveLength(1);
     act(() => { timeout?.querySelector<HTMLButtonElement>("button")?.click(); });
