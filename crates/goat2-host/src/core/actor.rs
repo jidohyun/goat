@@ -478,6 +478,7 @@ pub enum Msg {
     /// A host-internal wake (a lost child result found at restart): queued like a child's
     /// report, also while the session's terminal UI holds the thread, so it is never lost.
     Wake(NewInput, Reply<InputAck>),
+    CancelWatchWakes(Vec<String>, Reply<()>),
     OpenTui((u16, u16), Reply<TerminalInfo>),
     /// A terminal of this host may have finished, or the hold's fallback re-check is due: queued
     /// work waiting for the session's terminal UI tries again.
@@ -606,6 +607,7 @@ impl std::fmt::Debug for Msg {
             Msg::ReleaseForkHead { .. } => "release_fork_head",
             Msg::Input(..) => "input",
             Msg::Wake(..) => "wake",
+            Msg::CancelWatchWakes(..) => "cancel_watch_wakes",
             Msg::OpenTui(..) => "open_tui",
             Msg::TuiReleased => "tui_released",
             Msg::SwitchProvider { .. } => "switch_provider",
@@ -1077,14 +1079,17 @@ pub(crate) fn spawn(host: Host, card: ThreadCard) -> mpsc::UnboundedSender<Msg> 
     let task = tokio::spawn(async move {
         actor.settle_interrupted_preparation();
         actor.close_stale_session_signins();
-        actor.close_stale_session_work().await;
+        Box::pin(actor.close_stale_session_work()).await;
         if actor.deferred_bot_switch.is_some() && matches!(actor.phase, Phase::Idle) {
-            actor.apply_deferred_bot_switch().await;
+            Box::pin(actor.apply_deferred_bot_switch()).await;
         }
         while let Some(msg) = rx.recv().await {
             let started = Instant::now();
             let label = format!("{msg:?}");
-            actor.handle(msg).await;
+            // Boxed: handle's state machine is large in debug builds; inline it would sit in this
+            // task future, which tokio::spawn copies on the spawning stack (the deep command path
+            // that first spawns a thread's actor overflowed the 2 MiB test stack).
+            Box::pin(actor.handle(msg)).await;
             // A start that did not become a run (an engine start error, an unstarted run) lets its
             // workspace hold go here, whatever path set the phase back (lane E P3).
             if matches!(actor.phase, Phase::Idle | Phase::WaitingPermit) {
@@ -1103,12 +1108,12 @@ pub(crate) fn spawn(host: Host, card: ThreadCard) -> mpsc::UnboundedSender<Msg> 
             actor.withdraw_stale_starts();
             if actor.deferred_bot_switch.is_some()
                 && matches!(actor.phase, Phase::Idle)
-                && actor.apply_deferred_bot_switch().await
+                && Box::pin(actor.apply_deferred_bot_switch()).await
             {
                 actor.maybe_start();
             }
             if actor.is_fenced() {
-                actor.settle_fenced().await;
+                Box::pin(actor.settle_fenced()).await;
             }
             actor.answer_queued_start();
             actor.sync_runtime();
@@ -1711,8 +1716,47 @@ impl Actor {
                 let _ = reply.send(result);
             }
             Msg::Wake(input, reply) => {
-                let result = self.accept(input).await;
+                let automatic = input.client_request_id.starts_with("pr-watch:");
+                // Concurrent sweeps can both find the same persisted pending wake. The actor
+                // serializes this check with admission, so replay never appends it twice.
+                let prior = if automatic {
+                    let store = self.host.store().clone();
+                    let thread = self.id.clone();
+                    let request = input.client_request_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        store.read_after(&thread, 0).map(|lines| {
+                            lines.into_iter().find_map(|line| match line.event {
+                                LogEvent::InputAccepted(accepted)
+                                    if accepted.client_request_id == request =>
+                                {
+                                    Some(InputAck {
+                                        input_id: accepted.input_id,
+                                        run_id: None,
+                                    })
+                                }
+                                _ => None,
+                            })
+                        })
+                    })
+                    .await
+                    .map_err(|_| Refusal::new(Reason::Internal, "failed to check watch wake"))
+                    .and_then(|result| {
+                        result.map_err(|_| {
+                            Refusal::new(Reason::Internal, "failed to read watch wake")
+                        })
+                    })
+                } else {
+                    Ok(None)
+                };
+                let result = match prior {
+                    Ok(Some(ack)) => Ok(ack),
+                    Ok(None) => self.accept_with(input, Vec::new(), automatic).await,
+                    Err(error) => Err(error),
+                };
                 let _ = reply.send(result);
+            }
+            Msg::CancelWatchWakes(ids, reply) => {
+                let _ = reply.send(self.cancel_watch_wakes(Some(&ids)));
             }
             Msg::TuiReleased => {
                 self.tui_wait_armed = false;
@@ -1750,6 +1794,12 @@ impl Actor {
             }
             Msg::Stop { hold, reply } => {
                 let stopped = self.stop(hold).await;
+                if let Err(error) = super::pr_watch::end_thread(&self.host, &self.id).await {
+                    tracing::warn!(thread = %self.id, %error, "could not stop pull request watches");
+                }
+                if let Err(error) = self.cancel_watch_wakes(None) {
+                    tracing::warn!(thread = %self.id, error = %error.message, "could not cancel pull request wakes");
+                }
                 if let Some(reply) = reply {
                     let _ = reply.send(Ok(stopped));
                 }
@@ -1782,6 +1832,21 @@ impl Actor {
             }
             Msg::Organize(op, reply) => {
                 let result = self.organize(op).await;
+                if result
+                    .as_ref()
+                    .is_ok_and(|card| !super::pr_watch::eligible(Some(card)))
+                {
+                    match super::pr_watch::end_thread(&self.host, &self.id).await {
+                        Ok(ids) => {
+                            if let Err(error) = self.cancel_watch_wakes(Some(&ids)) {
+                                tracing::warn!(thread = %self.id, error = %error.message, "could not cancel pull request wakes");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(thread = %self.id, %error, "could not stop pull request watches")
+                        }
+                    }
+                }
                 let _ = reply.send(result);
                 self.apply_deferred_bot_switch().await;
                 self.maybe_start();
@@ -1880,6 +1945,18 @@ impl Actor {
                 let settled = self.host.inner.store.card(&self.id).is_some_and(|c| {
                     c.settled_override == Some(goat2_contracts::SettledOverride::Settled)
                 });
+                if settled {
+                    match super::pr_watch::end_thread(&self.host, &self.id).await {
+                        Ok(ids) => {
+                            if let Err(error) = self.cancel_watch_wakes(Some(&ids)) {
+                                tracing::warn!(thread = %self.id, error = %error.message, "could not cancel pull request wakes");
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(thread = %self.id, %error, "could not stop pull request watches")
+                        }
+                    }
+                }
                 if settled && matches!(self.phase, Phase::Idle) && self.session.is_some() {
                     self.stop_session("settled").await;
                 }
@@ -2132,6 +2209,27 @@ impl Actor {
         automatic: bool,
         title_candidate: bool,
     ) -> Result<(), Refusal> {
+        // No await while holding this lock. Contention leaves the persisted wake pending for a
+        // later sweep; successful admission and unwatch are serialized around the log append.
+        let _watch_guard = if automatic && accepted.client_request_id.starts_with("pr-watch:") {
+            let guard =
+                self.host.inner.pr_watch_lock.try_lock().map_err(|_| {
+                    Refusal::new(Reason::NotAvailable, "pull request watch is busy")
+                })?;
+            if !super::pr_watch::pending_wake(&self.host, &self.id, &accepted.client_request_id)
+                .map_err(|_| {
+                    Refusal::new(Reason::Internal, "could not read pull request watches")
+                })?
+            {
+                return Err(Refusal::new(
+                    Reason::NotAllowed,
+                    "pull request watch has ended",
+                ));
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let title_request = title_candidate.then(|| {
             (
                 RequestId::new(format!("title_{}", uuid::Uuid::new_v4().simple())),
@@ -2143,30 +2241,51 @@ impl Actor {
             .map(|_| self.host.inner.title_running.lock().expect("title jobs"))
             .filter(|running| !running.contains(&self.id));
         let title_started: std::cell::RefCell<Option<String>> = Default::default();
-        let appended = self.write_on_card(|card| {
-            let mut events = pre.to_vec();
-            if let Some(change) = crate::thread_actions::on_input_accepted(
-                card,
-                automatic,
-                crate::thread_actions::now_ms(),
-            ) {
-                events.push(LogEvent::ThreadChanged(Box::new(change)));
-            }
-            events.push(LogEvent::InputAccepted(accepted.clone()));
-            *title_started.borrow_mut() = None;
-            if let (Some(_), Some((request_id, now))) = (&title_jobs, &title_request)
-                && let Some(change) = crate::thread_actions::title::initial_title_request(
+        let refused_watch = std::cell::Cell::new(false);
+        let appended = self
+            .write_on_card(|card| {
+                // This check and the input append share the card's write lock. A sweep's earlier
+                // snapshot cannot protect against an archive or settle racing with this wake.
+                if automatic
+                    && accepted.client_request_id.starts_with("pr-watch:")
+                    && !super::pr_watch::eligible(Some(card))
+                {
+                    refused_watch.set(true);
+                    return Vec::new();
+                }
+                let mut events = pre.to_vec();
+                if let Some(change) = crate::thread_actions::on_input_accepted(
                     card,
-                    &accepted.text,
-                    request_id,
-                    now,
-                )
-            {
-                *title_started.borrow_mut() = Some(card.title.clone());
-                events.push(LogEvent::ThreadChanged(Box::new(change)));
-            }
-            events
-        })?;
+                    automatic,
+                    crate::thread_actions::now_ms(),
+                ) {
+                    events.push(LogEvent::ThreadChanged(Box::new(change)));
+                }
+                events.push(LogEvent::InputAccepted(accepted.clone()));
+                *title_started.borrow_mut() = None;
+                if let (Some(_), Some((request_id, now))) = (&title_jobs, &title_request)
+                    && let Some(change) = crate::thread_actions::title::initial_title_request(
+                        card,
+                        &accepted.text,
+                        request_id,
+                        now,
+                    )
+                {
+                    *title_started.borrow_mut() = Some(card.title.clone());
+                    events.push(LogEvent::ThreadChanged(Box::new(change)));
+                }
+                events
+            })
+            .map_err(|error| {
+                if refused_watch.get() {
+                    Refusal::new(
+                        Reason::NotAllowed,
+                        "pull request watch target is archived or done",
+                    )
+                } else {
+                    error
+                }
+            })?;
         if let (Some(mut running), Some((request_id, _)), Some(start_title)) =
             (title_jobs.take(), title_request, title_started.into_inner())
         {
@@ -2229,7 +2348,8 @@ impl Actor {
         }
         // A person's input or a parent's `thread.send` releases a Stop hold (v1: the next send
         // releases it); child results and answers do not.
-        let releases_hold = (input.from.is_human() || matches!(input.from, InputSource::System))
+        let releases_hold = !automatic
+            && (input.from.is_human() || matches!(input.from, InputSource::System))
             && !input.client_request_id.starts_with(CONTINUATION_PREFIX)
             && input.kind != Some(InputKind::MergeBack);
         let input_id = InputId::new(new_id("in"));
@@ -2264,6 +2384,57 @@ impl Actor {
                 Reason::UnknownOutcome,
                 "invalid checked merge input",
             ));
+        }
+        // A human can resume a completed child directly from its thread. Register the new
+        // round before admitting the input so restart settlement can find the child.
+        if accepted.from.is_human()
+            && matches!(self.phase, Phase::Idle)
+            && let Some(parent) = &card.parent
+        {
+            let _registration = self
+                .host
+                .inner
+                .child_registrations
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(parent_fold) = self.host.inner.store.fold(&parent.thread_id)
+                && !parent_fold.running_child_ids.contains(&self.id)
+            {
+                let child_fold = self.host.inner.store.fold(&self.id);
+                let accepted_inputs_before = child_fold.as_ref().map(|fold| fold.counters.inputs);
+                if child_fold.is_some_and(|fold| fold.report.is_some()) {
+                    self.write(vec![LogEvent::ThreadChanged(Box::new(
+                        goat2_contracts::ThreadChanged {
+                            report: Some(None),
+                            ..Default::default()
+                        },
+                    ))])?;
+                }
+                self.host
+                    .append(
+                        &parent.thread_id,
+                        vec![
+                            LogEvent::ThreadChanged(Box::new(goat2_contracts::ThreadChanged {
+                                child_registration: Some(goat2_contracts::ChildRegistration {
+                                    child_thread_id: self.id.clone(),
+                                    accepted_inputs_before,
+                                }),
+                                ..Default::default()
+                            })),
+                            LogEvent::ChildStarted(goat2_contracts::ChildStarted {
+                                child_thread_id: self.id.clone(),
+                                task: accepted.text.clone(),
+                                by_item_id: ItemId::new(format!(
+                                    "human:{}:{}",
+                                    self.id, accepted.input_id
+                                )),
+                            }),
+                        ],
+                    )
+                    .map_err(|_| {
+                        Refusal::new(Reason::Internal, "cannot register child follow-up")
+                    })?;
+            }
         }
         // v1 dispatchMessage: an accepted message leaves Done, and a non-automatic one its
         // snooze, decided on the card the batch commits on (the auto-settle sweep or a pin may
@@ -2503,6 +2674,9 @@ impl Actor {
                 let mut events = vec![delivered(DeliveryOutcome::KnownUnknown)];
                 if !self.is_open(&request_id) {
                     events.push(LogEvent::RequestOpened(RequestOpened {
+                        response_mode: None,
+                        restart_questions: None,
+                        resumed_after_restart: None,
                         computer_use_app: None,
                         opened_at: None,
                         request_id,
@@ -2745,6 +2919,53 @@ impl Actor {
         }
     }
 
+    fn cancel_watch_wakes(&self, wake_ids: Option<&[String]>) -> Result<(), Refusal> {
+        if wake_ids.is_some_and(|ids| ids.is_empty()) {
+            return Ok(());
+        }
+        let lines = self
+            .host
+            .store()
+            .read_after(&self.id, 0)
+            .map_err(|_| Refusal::new(Reason::Internal, "could not read pull request wakes"))?;
+        let pending = self.pending();
+        let events: Vec<_> = lines
+            .into_iter()
+            .filter_map(|line| match line.event {
+                LogEvent::InputAccepted(input)
+                    if input.client_request_id.starts_with("pr-watch:")
+                        && wake_ids.is_none_or(|ids| ids.contains(&input.client_request_id))
+                        && pending.iter().any(|q| q.input_id == input.input_id) =>
+                {
+                    Some(LogEvent::InputChanged(InputChanged {
+                        input_id: input.input_id,
+                        text: None,
+                        mode: None,
+                        cancelled: Some(true),
+                        position: None,
+                        starts_run: None,
+                    }))
+                }
+                _ => None,
+            })
+            .collect();
+        if !events.is_empty() {
+            self.write_durable(events)?;
+        }
+        Ok(())
+    }
+
+    fn superseded_message_questions(&self) -> Vec<LogEvent> {
+        let open = self
+            .host
+            .inner
+            .store
+            .fold(&self.id)
+            .map(|fold| fold.open_requests)
+            .unwrap_or_default();
+        super::restart_recovery_helpers::supersede_message_questions(&open)
+    }
+
     /// `SessionRequestOpened`: a request the engine raised outside any GOAT turn, filed with no
     /// run. It counts in openAsks and the inbox like any open request, and is answered through
     /// the session. One request per key; each key is settled at most once per session.
@@ -2775,12 +2996,17 @@ impl Actor {
             }
             item
         });
+        let restart_questions =
+            super::restart_recovery_helpers::restart_questions(item.as_ref().map(Box::as_ref));
         let summary = if kind == RequestKind::Approval {
             self.host.inner.approval_values.redact(&summary)
         } else {
             summary
         };
         let mut opened = RequestOpened {
+            response_mode: None,
+            restart_questions,
+            resumed_after_restart: None,
             computer_use_app: None,
             opened_at: None,
             request_id: request_id.clone(),
@@ -2812,7 +3038,13 @@ impl Actor {
             tracing::warn!(thread = %self.id, "a runless request card is too large to store: filed with its summary only");
             opened.item = None;
         }
-        let recorded = self.append(vec![LogEvent::RequestOpened(opened)]);
+        let mut events = if opened.kind == RequestKind::Question {
+            self.superseded_message_questions()
+        } else {
+            Vec::new()
+        };
+        events.push(LogEvent::RequestOpened(opened));
+        let recorded = self.append(events);
         if recorded.is_none() {
             // Nobody can see or answer an unrecorded request: decline it now so the engine does
             // not wait forever. The engine's error text can name the key: not logged.
@@ -5253,9 +5485,16 @@ impl Actor {
                     .map(|i| i.id.clone())
                     .or(item_id)
                     .unwrap_or_else(|| goat2_contracts::ItemId::new(new_id("engine-request")));
+                let restart_questions = super::restart_recovery_helpers::restart_questions(
+                    item.as_ref().map(Box::as_ref),
+                );
                 // The waiting item (approval_request / user_input_request) goes into the timeline
                 // first, so the UI renders the choices; the request points at it.
-                let mut events = Vec::new();
+                let mut events = if kind == RequestKind::Question {
+                    self.superseded_message_questions()
+                } else {
+                    Vec::new()
+                };
                 if let Some(item) = item {
                     let mut item = *item;
                     item.run_id = Some(run_id.clone());
@@ -5268,6 +5507,9 @@ impl Actor {
                     })));
                 }
                 let opened = RequestOpened {
+                    response_mode: None,
+                    restart_questions,
+                    resumed_after_restart: None,
                     computer_use_app: None,
                     opened_at: None,
                     request_id,
@@ -5705,6 +5947,9 @@ impl Actor {
                     self.close_signins(&replaced, "a newer sign-in request replaced it");
                 let request_id = RequestId::new(new_id("req"));
                 open_events.push(LogEvent::RequestOpened(RequestOpened {
+                    response_mode: None,
+                    restart_questions: None,
+                    resumed_after_restart: None,
                     computer_use_app: None,
                     opened_at: None,
                     request_id: request_id.clone(),
@@ -6026,6 +6271,9 @@ impl Actor {
         }));
         if outcome == RunOutcome::KnownUnknown {
             events.push(LogEvent::RequestOpened(RequestOpened {
+                response_mode: None,
+                restart_questions: None,
+                resumed_after_restart: None,
                 computer_use_app: None,
                 opened_at: None,
                 request_id: crate::store::resend_request_id(&run.run_id),
@@ -6248,6 +6496,25 @@ impl Actor {
             last_answer = std::mem::take(&mut rt.last_answer);
             rt.notified.clear();
         });
+        if let Some(saved) = self.host.inner.store.fold(&self.id).and_then(|f| f.report)
+            && run_id.as_ref() == Some(&saved.run_id)
+        {
+            report = match saved.outcome {
+                goat2_contracts::ThreadReportOutcome::Succeeded => {
+                    Some((ReportOutcome::Succeeded, saved.summary))
+                }
+                goat2_contracts::ThreadReportOutcome::Failed => {
+                    Some((ReportOutcome::Failed, saved.summary))
+                }
+                goat2_contracts::ThreadReportOutcome::Blocked => {
+                    Some((ReportOutcome::Blocked, saved.summary))
+                }
+                goat2_contracts::ThreadReportOutcome::Cancelled => {
+                    Some((ReportOutcome::Cancelled, saved.summary))
+                }
+                goat2_contracts::ThreadReportOutcome::Unknown(_) => None,
+            };
+        }
         let parent = self.parent.clone();
         if parent.is_none() && !self.host.has_live_waiter(&self.id) {
             if let Some(run_id) = run_id.as_ref() {
@@ -6633,6 +6900,9 @@ impl Actor {
             .find(|q| q.request_id == r.request_id)
             .cloned()
             .ok_or_else(|| Refusal::new(Reason::RequestNotFound, "request is not open"))?;
+        let message_mode = request.kind == RequestKind::Question
+            && request.response_mode == Some(goat2_contracts::RequestResponseMode::Message)
+            && request.resumed_after_restart == Some(true);
         // An agent's own ask past its expiresAt takes no answer (v1 DecisionInbox answers only
         // "expires_at > now"): it closes as expired now, then the answer is refused.
         if r.outcome != RequestOutcome::Expired
@@ -6807,7 +7077,8 @@ impl Actor {
                 self.session_requests.retain(|(k, _)| k != key);
                 self.settled_session_keys.insert(key.clone());
             }
-        } else if request.item_id.is_some()
+        } else if !message_mode
+            && request.item_id.is_some()
             && !matches!(request.kind, RequestKind::Resend | RequestKind::Signin)
             && !crate::bot::asks::is_agent_ask(&request)
             && r.outcome != RequestOutcome::Cancel
@@ -6828,7 +7099,47 @@ impl Actor {
         // withdrawn or expired, comes back as an input in v1's delivery format, written in the
         // same append as the resolution (one write; lane A's tail repair can still keep a
         // complete prefix of a torn append, so all-or-nothing is lane A's store contract).
-        let answer_input = if crate::bot::asks::is_agent_ask(&request)
+        let answer_input = if message_mode && r.outcome == RequestOutcome::Answered {
+            let questions = request.restart_questions.clone().unwrap_or_else(|| {
+                request
+                    .item
+                    .as_ref()
+                    .and_then(|item| match &item.body {
+                        TurnItemBody::UserInputRequest { questions, .. } => Some(questions.clone()),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        request
+                            .item_id
+                            .as_ref()
+                            .map(|id| crate::bot::asks::questions_of(&self.host, &self.id, id))
+                    })
+                    .unwrap_or_default()
+            });
+            let text = super::restart_recovery_helpers::message_answer(
+                &questions,
+                r.answers.as_ref(),
+                r.text.as_deref(),
+            )
+            .ok_or_else(|| {
+                Refusal::new(Reason::InvalidRequest, "the question or answer is missing")
+            })?;
+            Some(NewInput {
+                caller_run: None,
+                from: InputSource::User,
+                created_by: None,
+                sender_thread_id: None,
+                creation_source: None,
+                text,
+                attachments: Vec::new(),
+                mode: Some(InputMode::Followup),
+                client_request_id: format!("answer:{}", r.request_id),
+                kind: None,
+                source: None,
+                request_hash: None,
+                target_boundary: None,
+            })
+        } else if crate::bot::asks::is_agent_ask(&request)
             && !matches!(request.kind, RequestKind::Resend | RequestKind::Signin)
         {
             let questions = match &request.item_id {
@@ -7540,6 +7851,9 @@ fn start_failure(error: &crate::engine::EngineError) -> String {
 /// chooses resend (safe, nothing was sent) or drop.
 fn start_failed_hold(run_id: &RunId) -> LogEvent {
     LogEvent::RequestOpened(RequestOpened {
+        response_mode: None,
+        restart_questions: None,
+        resumed_after_restart: None,
         computer_use_app: None,
         opened_at: None,
         request_id: crate::store::resend_request_id(run_id),
@@ -8321,6 +8635,9 @@ mod switch_blocker_tests {
 
     fn request(kind: RequestKind, run: Option<&str>, agent: bool) -> RequestOpened {
         RequestOpened {
+            response_mode: None,
+            restart_questions: None,
+            resumed_after_restart: None,
             computer_use_app: None,
             opened_at: None,
             request_id: RequestId::new("req"),

@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { isKnownTurnItem } from "@goat2/contracts-rs";
 import { openThreadFindForId } from "@v1/surfaces";
+import { addComposerFolders, notifyFileAttachmentsUnavailable } from "@v1/surfaces";
 import { ProviderGlyph } from "@goat2/provider-icons";
 import * as P from "../paper/parts.tsx";
 import { ThreadFrame } from "./ThreadFrame.tsx";
@@ -547,7 +548,7 @@ export function ThreadMode({ ui, setUi, rail, lights, stamp, toggleSidebar, side
         {/* v1's top row (SidebarThreadHeader): search, the project filter (when there are projects) and new thread. */}
         <ThreadSidebarHeader projects={hostProjects.projects} projectsUnavailable={hostProjects.unavailable} onNewThread={() => { setUi({ threadId: null }); if (sidebarOverlay) onDismissOverlay?.(); }} onOpenThread={open} />
       </V1Boundary>}
-      list={<V1Boundary data-thread-sidebar-list="" style={{ display: "flex", flex: 1, flexDirection: "column", minHeight: 0, overflowY: "auto" }}>
+      list={<V1Boundary data-thread-sidebar-list="" style={{ display: "flex", flex: 1, flexDirection: "column", minHeight: 0, minWidth: 0, overflowX: "hidden", overflowY: "auto" }}>
         {/* Decisions are listed only in the rail Inbox (owner 2026-11-29), so v1's decision row is not drawn here. */}
         <ThreadSidebarList cards={listCards} activeThreadId={ui.threadId} providers={providers} projects={hostProjects.projects}
           sidebarView={effectiveActivityActive ? "activity" : "projects"}
@@ -1450,7 +1451,7 @@ export function ThreadColumn({ card, cards, onStarted, onOpenComputerUseSettings
             onTriggerEvent={triggers.onTriggerEvent} onEditorKeyDown={triggers.onEditorKeyDown}
             onHistoryNavigate={(dir) => (editing !== null || dock.active === "question" ? false : composer.navigateHistory(dir))}
             onStash={() => (editing !== null || dock.active === "question" ? false : composer.stashCurrentDraft())}
-            {...(editing === null && dock.active !== "question" ? { onPasteFiles: (files) => uploads.add([...files]) } : {})}
+            {...(editing === null && dock.active !== "question" ? { onPasteFiles: (files) => { if (uploads.available) uploads.add([...files]); else notifyFileAttachmentsUnavailable(); }, onPasteFolders: (folders) => addComposerFolders({ folders, editor: inputRef.current, remote: card?.machine !== undefined }) } : {})}
             {...(editing === null ? { onLargePaste: composer.handleLargePaste, onRemoveLargePaste: composer.removeLargePaste, onExpandLargePaste: composer.expandLargePaste } : {})} /></>}
           picker={<>{card ? <ContextUsageRing usage={contextUsage} modelName={displayedSelection.model} /> : null}<ModelChip selection={displayedSelection} onChange={card ? modelChange.change : setNewSelection} label={card?.title ?? "New thread"} error={modelChange.error} applying={card ? modelChange.applying : false} handoffReady={Boolean(card?.handoffPending && !running)} switchingStopsTurn={running} locked={providerLock} openRequestNonce={modelPickerNonce} /></>}
           runtimeMode={runtimeMode} onRuntimeModeChange={changeRuntimeMode}

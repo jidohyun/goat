@@ -2006,8 +2006,11 @@ async fn host_status(
                     pressure: value.pressure.clone(),
                     disk: value.disk.clone(),
                     admission: value.admission.clone(),
-                    // R-D phones: set once this host serves phones (slices 3-4); until then R-E's controls stay Planned
-                    phones: None,
+                    // R-D phones: present when this host keeps a phone list, the same test subscribe_phones uses;
+                    // without it the desktop's Settings > Devices pairing section stays Planned (apps/web DevicesSection).
+                    phones: host.phones().map(|_| goat2_contracts::PhoneCapacity {
+                        max: goat2_contracts::MAX_PHONES as u8,
+                    }),
                     // v1 KeepAwake.ts:27: capability depends on the host platform.
                     keep_awake_while_agents_work: crate::keep_awake::supports_keep_awake(
                         std::env::consts::OS,
@@ -6396,6 +6399,9 @@ mod tests {
             make_input("ri1", "long running turn".into()),
             make_started("run-live", "ri1"),
             LogEvent::RequestOpened(goat2_contracts::RequestOpened {
+                response_mode: None,
+                restart_questions: None,
+                resumed_after_restart: None,
                 code_cell_approval: None,
                 request_id: "req-early".into(),
                 run_id: Some("run-live".into()),

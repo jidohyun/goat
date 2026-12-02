@@ -22,6 +22,7 @@ import { resolveV1Navigation } from "./ui-state/v1Navigation.ts";
 import { useReadBaselines } from "./threads/useReadBaselines.ts";
 import { clock, duration, shortTime } from "./lib/format.ts";
 import { botChatRows } from "./bot-home/botChatRows.ts";
+import { addComposerFolders, notifyFileAttachmentsUnavailable, useThreadRightPanel, V1ThreadRightPanel } from "@v1/surfaces";
 import { Face } from "./bot-home/Face.tsx";
 import { BotOverviewTasks } from "./bot-home/BotOverviewTasks.tsx";
 import { NowStrip } from "./bot-home/NowStrip.tsx";
@@ -29,6 +30,8 @@ import { nowItems } from "./bot-home/nowItems.ts";
 import { cardNeedsYouCount, needsYouCount } from "./requests/needsYouCount.ts";
 import { RAIL_WIDTH, TITLEBAR_INSET_LEFT, TopBar, TopBarTitle } from "./shell/TopBar.tsx";
 import { RailThreadsButton } from "./shell/RailThreadsButton.tsx";
+import { RailDestinationTooltip } from "./shell/RailDestinationTooltip.tsx";
+import { mergeProps } from "@base-ui/react/merge-props";
 import { FaceGallery, type RenderFace } from "@goat2/bot-face";
 import { NewBotDialog } from "./bot-home/NewBot.tsx";
 import { ThreadMode } from "./threads/ThreadMode.tsx";
@@ -80,6 +83,11 @@ import { t as webTForLocale, useWebLocale, useWebT } from "./i18n/index.ts";
 const btn = (label: string, onClick: () => void, extra: P.El = {}): P.El => ({
   role: "button", tabIndex: 0, "aria-label": label, onClick, onKeyDown: (e) => { if (isImeComposingEvent(e)) return; if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick(); } }, ...extra,
 });
+
+function railTrigger(original: P.El, trigger: P.El): P.El {
+  const { title: _title, ...rest } = original;
+  return mergeProps<"div">(trigger, { role: "button", tabIndex: 0, ...rest }) as P.El;
+}
 
 function sortBots(rows: BotRowData[]) {
   const rank = (r: BotRowData) => (r.role === "main" ? 0 : r.state === "working" ? 1 : 2);
@@ -204,13 +212,15 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
   const [railSearch, setRailSearch] = useState(false);
   const railMoreRef = useRef<HTMLDivElement>(null);
   const [newBot, setNewBot] = useState(scene === "2PU-1");
+  const [botDiffThreadId, setBotDiffThreadId] = useState<string | null>(null);
+  const botDiffPanel = useThreadRightPanel(botDiffThreadId);
   const openPalette = useCallback(() => openCommandPalette(), []);
 
   const toggleDesktopSidebar = useCallback(() => setUi((s) => ({ sidebarOpen: !s.sidebarOpen })), [setUi]);
   const responsiveSidebar = useResponsiveSidebar(ui.sidebarOpen, toggleDesktopSidebar);
   const toggleSidebar = responsiveSidebar.toggle;
   const closeSidebarOverlay = responsiveSidebar.closeOverlay;
-  const toggleDesktopRightPanel = useCallback(() => setUi((s) => ({ panelOpen: !s.panelOpen })), [setUi]);
+  const toggleDesktopRightPanel = useCallback(() => { setBotDiffThreadId(null); setUi((s) => ({ panelOpen: !s.panelOpen })); }, [setUi]);
   const responsiveRightPanel = useResponsiveSidebar(ui.panelOpen, toggleDesktopRightPanel);
   const toggleBotRightPanel = responsiveRightPanel.toggle;
   const closeRightPanelOverlay = responsiveRightPanel.closeOverlay;
@@ -329,7 +339,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
     badgeCount?: number;
     icon: ReactNode;
     onOpen: () => void;
-    renderRailItem: () => ReactNode;
+    renderRailItem: (trigger: P.El) => ReactNode;
   }>>(() => ({
     activity: {
       label: webTForLocale("nav.activity", undefined, locale),
@@ -340,7 +350,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
         </svg>
       ),
       onOpen: () => {},
-      renderRailItem: () => <P.RailActivity key="activity" button={plannedProps("activity")} />,
+      renderRailItem: (trigger) => <P.RailActivity key="activity" button={railTrigger(plannedProps("activity"), trigger)} />,
     },
     decisions: {
       label: webTForLocale("nav.inbox", undefined, locale),
@@ -353,9 +363,9 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
         </svg>
       ),
       onOpen: () => setUi({ mode: "inbox" }),
-      renderRailItem: () => (
+      renderRailItem: (trigger) => (
         <div key="decisions" style={{ position: "relative" }} data-rail-inbox="">
-          <P.RailInbox button={btn(
+          <P.RailInbox button={railTrigger(btn(
             inbox.count > 0
               ? webTForLocale("nav.inboxWaitingAria", { count: inbox.count }, locale)
               : webTForLocale("nav.inbox", undefined, locale),
@@ -367,7 +377,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
                 : webTForLocale("nav.inbox", undefined, locale),
               ...(ui.mode === "inbox" ? { "aria-current": "page" as const } : {}),
             },
-          )} />
+          ), trigger)} />
           {inbox.count > 0 ? <P.RailBadge count={inbox.count} /> : null}
         </div>
       ),
@@ -383,10 +393,10 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
         </svg>
       ),
       onOpen: () => setUi({ mode: "usage" }),
-      renderRailItem: () => (
+      renderRailItem: (trigger) => (
         <P.RailUsage
           key="usage"
-          button={btn(
+          button={railTrigger(btn(
             webTForLocale("nav.usage", undefined, locale),
             () => setUi({ mode: "usage" }),
             {
@@ -394,7 +404,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
               title: webTForLocale("nav.usageShortcut", undefined, locale),
               ...(ui.mode === "usage" ? { "aria-current": "page" as const } : {}),
             },
-          )}
+          ), trigger)}
         />
       ),
     },
@@ -413,15 +423,15 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
         setUi({ mode: "threads" });
         openThreadPullRequestsList(ui.threadId);
       } : () => {},
-      renderRailItem: () => forgeEnabled ? (
+      renderRailItem: (trigger) => forgeEnabled ? (
         <P.RailPulls
           key="pullRequests"
-          button={btn(webTForLocale("nav.pullRequests", undefined, locale), () => {
+          button={railTrigger(btn(webTForLocale("nav.pullRequests", undefined, locale), () => {
             setUi({ mode: "threads" });
             openThreadPullRequestsList(ui.threadId);
-          })}
+          }), trigger)}
         />
-      ) : <P.RailPulls key="pullRequests" button={plannedProps("pull-requests")} />,
+      ) : <P.RailPulls key="pullRequests" button={railTrigger(plannedProps("pull-requests"), trigger)} />,
     },
     memory: {
       label: webTForLocale("nav.memory", undefined, locale),
@@ -436,7 +446,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
         </svg>
       ),
       onOpen: () => setUi({ mode: "settings", settingsPath: SETTINGS_MEMORY_PATH, settingsSearch: {} }),
-      renderRailItem: () => <P.RailMemory key="memory" button={btn(webTForLocale("nav.memory", undefined, locale), () => setUi({ mode: "settings", settingsPath: SETTINGS_MEMORY_PATH, settingsSearch: {} }))} />,
+      renderRailItem: (trigger) => <P.RailMemory key="memory" button={railTrigger(btn(webTForLocale("nav.memory", undefined, locale), () => setUi({ mode: "settings", settingsPath: SETTINGS_MEMORY_PATH, settingsSearch: {} })), trigger)} />,
     },
     scheduled: {
       label: webTForLocale("nav.routines", undefined, locale),
@@ -450,10 +460,10 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
         </svg>
       ),
       onOpen: () => setUi({ mode: "routines" }),
-      renderRailItem: () => (
+      renderRailItem: (trigger) => (
         <P.RailRoutines
           key="scheduled"
-          button={btn(
+          button={railTrigger(btn(
             webTForLocale("nav.routines", undefined, locale),
             () => setUi({ mode: "routines" }),
             {
@@ -461,7 +471,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
               title: webTForLocale("nav.routines", undefined, locale),
               ...(ui.mode === "routines" ? { "aria-current": "page" as const } : {}),
             },
-          )}
+          ), trigger)}
         />
       ),
     },
@@ -475,10 +485,10 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
         </svg>
       ),
       onOpen: () => setUi({ mode: "fleet" }),
-      renderRailItem: () => (
+      renderRailItem: (trigger) => (
         <P.RailMachines
           key="fleet"
-          button={btn(
+          button={railTrigger(btn(
             webTForLocale("nav.fleet", undefined, locale),
             () => setUi({ mode: "fleet" }),
             {
@@ -486,7 +496,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
               title: webTForLocale("nav.fleet", undefined, locale),
               ...(ui.mode === "fleet" ? { "aria-current": "page" as const } : {}),
             },
-          )}
+          ), trigger)}
         />
       ),
     },
@@ -510,17 +520,17 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
   );
 
   const railExtra = ui.railBots.map((id) => rows.find((r) => r.botId === id)).filter((r): r is BotRowData => !!r && r.role !== "main").map((r) => (
-    <P.RailMainBot key={r.botId} face={<Face bot={r} size={17} place="rail" />} badge={railCount(r) > 0 ? <P.RailBadge count={railCount(r)} /> : null}
-      button={btn(r.name, () => setUi({ mode: "bots", botId: r.botId, panelThreadId: null }), { "data-active": ui.mode === "bots" && ui.botId === r.botId, title: r.name })} />
+    <RailDestinationTooltip key={r.botId} label={r.name}>{(trigger) => <P.RailMainBot face={<Face bot={r} size={17} place="rail" />} badge={railCount(r) > 0 ? <P.RailBadge count={railCount(r)} /> : null}
+      button={railTrigger(btn(r.name, () => setUi({ mode: "bots", botId: r.botId, panelThreadId: null }), { "data-active": ui.mode === "bots" && ui.botId === r.botId }), trigger)} />}</RailDestinationTooltip>
   ));
   const rail = (
     <P.Rail
-      main={main ? <P.RailMainBot face={<Face bot={main} size={17} place="rail" />} badge={needsCount > 0 ? <P.RailBadge count={needsCount} /> : null}
-        button={btn(main.name, () => setUi({ mode: "bots", botId: main.botId, panelThreadId: null }), { "data-active": ui.mode === "bots" && ui.botId === main.botId, title: main.name })} /> : null}
+      main={main ? <RailDestinationTooltip label={main.name}>{(trigger) => <P.RailMainBot face={<Face bot={main} size={17} place="rail" />} badge={needsCount > 0 ? <P.RailBadge count={needsCount} /> : null}
+        button={railTrigger(btn(main.name, () => setUi({ mode: "bots", botId: main.botId, panelThreadId: null }), { "data-active": ui.mode === "bots" && ui.botId === main.botId }), trigger)} />}</RailDestinationTooltip> : null}
       extra={railExtra}
-      home={<RailThreadsButton active={ui.mode === "threads"} button={{ "aria-label": webT("nav.threads"), onClick: () => setUi({ mode: "threads" }) }} />}
+      home={<RailDestinationTooltip label={webT("nav.threads")}>{(trigger) => <RailThreadsButton active={ui.mode === "threads"} button={{ ...trigger, "aria-label": webT("nav.threads"), onClick: () => setUi({ mode: "threads" }) }} />}</RailDestinationTooltip>}
       more={<div ref={railMoreRef} style={{ position: "relative" }}>
-        <P.RailMore button={btn(webT("nav.moreCustomizeRail"), () => setRailSearch((v) => !v), { "data-active": railSearch, title: webT("nav.moreCustomizeRail") })} />
+        <RailDestinationTooltip label={webT("nav.moreCustomizeRail")}>{(trigger) => <P.RailMore button={railTrigger(btn(webT("nav.moreCustomizeRail"), () => setRailSearch((v) => !v), { "data-active": railSearch }), trigger)} />}</RailDestinationTooltip>
         {railSearch && (
           <RailMorePopover
             bots={rows.map((r) => ({
@@ -563,7 +573,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
         >
           {resolvedRailDestinations.filter((item) => item.shown).map((item) => (
             <div key={item.id} data-rail-dest={item.id} style={{ display: "contents" }}>
-              {railDestinationMeta[item.id].renderRailItem()}
+              <RailDestinationTooltip label={item.id === "usage" ? webTForLocale("nav.usageShortcut", undefined, locale) : railDestinationMeta[item.id].label}>{(trigger) => railDestinationMeta[item.id].renderRailItem(trigger)}</RailDestinationTooltip>
             </div>
           ))}
         </div>
@@ -650,7 +660,9 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
   const botRightPanelContent = bot && responsiveRightPanel.effectiveOpen
     ? (ui.panelThreadId
         ? <WorkerPanel threadId={ui.panelThreadId} onBack={() => setUi({ panelThreadId: null })} onOpen={() => { responsiveRightPanel.closeOverlay(); setUi((s) => ({ mode: "threads", threadId: s.panelThreadId, panelThreadId: null })); }} />
-        : <Overview bot={bot} scene={scene} onOpenTask={(id) => setUi({ panelThreadId: id })} onOpenMemory={() => setUi({ mode: "settings", settingsPath: SETTINGS_MEMORY_PATH, settingsSearch: {} })} onEdit={() => { responsiveRightPanel.closeOverlay(); setUi({ mode: "settings", settingsPath: SETTINGS_GOAT_BOT_PATH, settingsSearch: { botId: bot.botId } }); }} />)
+        : bot.threadId && botDiffThreadId === bot.threadId && botDiffPanel.open
+          ? <V1Boundary style={{ display: "flex", flexDirection: "column", height: "100%" }}><button type="button" onClick={() => setBotDiffThreadId(null)}>Back to overview</button><V1ThreadRightPanel threadId={bot.threadId} cwd={bot.card?.engine.cwd ?? null} container={null} /></V1Boundary>
+          : <Overview bot={bot} scene={scene} onOpenTask={(id) => setUi({ panelThreadId: id })} onOpenMemory={() => setUi({ mode: "settings", settingsPath: SETTINGS_MEMORY_PATH, settingsSearch: {} })} onEdit={() => { responsiveRightPanel.closeOverlay(); setUi({ mode: "settings", settingsPath: SETTINGS_GOAT_BOT_PATH, settingsSearch: { botId: bot.botId } }); }} />)
     : null;
   const botRightPanel = !botRightPanelContent ? null : responsiveRightPanel.overlayOpen ? (
     <>
@@ -685,7 +697,7 @@ function Workspace({ ui: store, scene }: { ui: UiStore; scene: string | null }) 
     </>
   ) : botRightPanelContent;
   const mainArea = bot
-    ? <P.Main chat={<BotChat key={bot.botId} bot={bot} onOpenTask={(id) => { setUi({ panelThreadId: id, panelOpen: true }); responsiveRightPanel.openOverlay(); }} onOpenComputerUseSettings={() => setUi({ mode: "settings", settingsPath: SETTINGS_COMPUTER_USE_PATH, settingsSearch: {} })} />} panel={botRightPanel} />
+    ? <P.Main chat={<BotChat key={bot.botId} bot={bot} onOpenTask={(id) => { setUi({ panelThreadId: id, panelOpen: true }); responsiveRightPanel.openOverlay(); }} onShowTurnDiff={() => { setBotDiffThreadId(bot.threadId); setUi({ panelThreadId: null, panelOpen: true }); responsiveRightPanel.openOverlay(); }} onOpenComputerUseSettings={() => setUi({ mode: "settings", settingsPath: SETTINGS_COMPUTER_USE_PATH, settingsSearch: {} })} />} panel={botRightPanel} />
     : <P.Main chat={<Disconnected />} panel={null} />;
 
   const projectsUnavailableRef = useRef(projectsUnavailable);
@@ -1065,7 +1077,7 @@ function BotModelPicker({ bot, running, openRequestNonce }: { bot: BotRowData; r
 const BOT_NO_STREAMING: Readonly<Record<string, string>> = {};
 const BOT_NO_RUNNING: Readonly<Record<string, TurnItem>> = {};
 
-export function BotChat({ bot, onOpenTask, onOpenComputerUseSettings }: { bot: BotRowData; onOpenTask: (id: string) => void; onOpenComputerUseSettings?: () => void }) {
+export function BotChat({ bot, onOpenTask, onOpenComputerUseSettings, onShowTurnDiff }: { bot: BotRowData; onOpenTask: (id: string) => void; onOpenComputerUseSettings?: () => void; onShowTurnDiff?: () => void }) {
   const client = useClient();
   const providerEntries = useProviderEntries();
   const snap = useHostSelector((s) => ({
@@ -1274,6 +1286,7 @@ export function BotChat({ bot, onOpenTask, onOpenComputerUseSettings }: { bot: B
         <V1ThreadTimeline
           threadId={botThreadId}
           variant="bot"
+          onShowTurnDiff={onShowTurnDiff}
           lines={view.lines}
           streaming={fenced ? BOT_NO_STREAMING : view.streaming}
           streamKinds={view.streamKinds}
@@ -1404,7 +1417,7 @@ export function BotChat({ bot, onOpenTask, onOpenComputerUseSettings }: { bot: B
               onEditorKeyDown={triggers.onEditorKeyDown}
               onHistoryNavigate={(dir) => (editing !== null || dock.active === "question" ? false : composer.navigateHistory(dir))}
               onStash={() => (editing !== null || dock.active === "question" ? false : composer.stashCurrentDraft())}
-              {...(editing === null && dock.active !== "question" ? { onPasteFiles: (files) => uploads.add([...files]) } : {})}
+              {...(editing === null && dock.active !== "question" ? { onPasteFiles: (files) => { if (uploads.available) uploads.add([...files]); else notifyFileAttachmentsUnavailable(); }, onPasteFolders: (folders) => addComposerFolders({ folders, editor: inputRef.current, remote: bot.card?.machine !== undefined }) } : {})}
               {...(editing === null ? { onLargePaste: composer.handleLargePaste, onRemoveLargePaste: composer.removeLargePaste, onExpandLargePaste: composer.expandLargePaste } : {})}
             />
           }

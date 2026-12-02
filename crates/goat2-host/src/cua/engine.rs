@@ -43,11 +43,12 @@ use super::desktop::bound::BoundWindow;
 use super::desktop::driver_replies::{DispatchCategory, driver_error, driver_result, driver_value};
 use super::desktop::host::{ListKey, with_holders};
 use super::desktop::input_plan::{
-    DriverVersions, pointer_state_for, prepare_desktop_input, validate_menu_input,
-    without_window_watch,
+    DriverVersions, apply_foreground_delivery, pointer_state_for, prepare_desktop_input,
+    requests_foreground_delivery, validate_menu_input, without_window_watch,
 };
 use super::desktop::observations::ScreenObservations;
 use super::desktop::observe::{ObserveCall, ObserveDeps, ObserveDriver, run_observe};
+use super::desktop::settle::{SettleProbe, WindowSettleOptions, wait_for_window_settle};
 use super::desktop::target_points::apply_desktop_pointer_args;
 use super::desktop::windows::{listing_proves_absent, match_bind_window};
 use super::driver::{
@@ -59,6 +60,10 @@ use super::leases::{
     ScreenPause, admit, need_for,
 };
 use super::manifest::{AdmittedApp, admitted_app_from_id, app_key, capability_manifest};
+use super::private_mode::{
+    CapturePrivacyVerdict, DisplayMaskPolicy, evaluate_capture_privacy,
+    extract_secure_redact_rects, is_private_mode_enabled_from_env, scrub_secure_elements_in_tree,
+};
 use super::screen_error::{ScreenRunError, fail};
 use crate::screen::app_port::{
     AppAvailabilityDiagnostic, AppAvailabilityReason, AppCallCtx, AppEngine, AppError, AppImage,
@@ -84,6 +89,10 @@ pub trait ApprovalDesk: Send + Sync {
     async fn ask(&self, thread: &ThreadId, run: &RunId, app: &str) -> Result<(), ()>;
     /// The person's answer to that request, once they gave one.
     async fn answer(&self, thread: &ThreadId, run: &RunId, app: &str) -> Option<AppAnswer>;
+    /// Whether whole-desktop foreground control was explicitly approved for `thread`'s `run`.
+    async fn foreground_allowed(&self, _thread: &ThreadId, _run: &RunId) -> bool {
+        false
+    }
     /// Whether the person chose Always allow for `app` in an earlier run of `thread` (GOAT 2's
     /// Always allow lasts across runs and host restarts: docs/parity/computer-use-approvals.md).
     async fn always_allowed(&self, _thread: &ThreadId, _app: &str) -> bool {
@@ -197,6 +206,16 @@ impl Drop for ShownGuide {
 
 /// How long a readiness answer is reused (the probe starts a driver).
 const READY_FOR: Duration = Duration::from_secs(10);
+/// Whether a person's ordinary keyboard or pointer use pauses computer use. GOAT 1 judges such
+/// input but never pauses admitted background work on it (v1 apps/server/src/cua/
+/// ComputerUseLeases.ts humanInput @ aff016ec4486: answers agents/refused only; its pauses are
+/// takeover and screen lock), and the owner chose that for GOAT 2 on 2026-12-03: moving the mouse
+/// elsewhere must not stop a background Calculator. Off, no input monitor runs and the helper never
+/// gets a hide with reason human_input, which interrupts its in-flight native work
+/// (McpNativeSession.swift interruptNativeMcp) and left calls waiting for their deadline. Stop, Esc,
+/// screen lock and secure input still stop computer use; a pause that does hold still refuses
+/// every app call at once (see [CuaAppEngine::hold_while_paused]).
+const ORDINARY_INPUT_PAUSES: bool = false;
 
 /// Outcome returned when host-wide emergency stop halts active computer-use sessions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +253,8 @@ struct Inner {
     bindings: HashMap<(ThreadId, u64, u64), (String, Option<String>)>,
     /// Bound windows by (thread, targetRef id).
     bound: HashMap<(ThreadId, String), BoundWindow>,
+    /// Runs that explicitly called `end_foreground` to relinquish foreground delivery.
+    foreground_ended: HashSet<(ThreadId, RunId)>,
     observations: HashMap<ThreadId, ScreenObservations>,
     epoch: u64,
 }
@@ -736,6 +757,9 @@ fn instant_of(deadline_ms: i64) -> tokio::time::Instant {
 /// The static text the port allows for each ScreenRunError code (dynamic detail stays in the
 /// host's own log).
 fn static_text(code: &str) -> (&'static str, &'static str) {
+    if let Some(pair) = super::refusal_routing::static_app_error_text(code) {
+        return pair;
+    }
     match code {
         "invalid_argument" => (
             "The call's arguments are not valid.",
@@ -1117,11 +1141,53 @@ impl super::desktop::launch::LaunchDriver for LaunchVia<'_> {
     }
 }
 
+/// The driver as bounded window-settle observation reads it.
+struct SettleVia<'a> {
+    driver: &'a CuaDriver,
+}
+
+#[async_trait]
+impl SettleProbe for SettleVia<'_> {
+    async fn try_native_settle(
+        &self,
+        _pid: u64,
+        _window_id: u64,
+        _quiet_ms: u64,
+        _timeout_ms: u64,
+        _deadline_ms: i64,
+    ) -> Option<Result<Value, Box<ScreenRunError>>> {
+        None
+    }
+
+    async fn list_windows(&self, pid: u64, deadline_ms: i64) -> Result<Value, Box<ScreenRunError>> {
+        let args = json!({"pid": pid});
+        let reply = self
+            .driver
+            .call_envelope("list_windows", args.clone(), instant_of(deadline_ms))
+            .await;
+        if let Some(error) = driver_error(&reply.envelope, Some("list_windows"), Some(&args)) {
+            return Err(Box::new(error));
+        }
+        Ok(driver_value(&reply.envelope)
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
+    fn now_ms(&self) -> i64 {
+        now_ms()
+    }
+
+    async fn sleep_ms(&self, ms: i64) {
+        tokio::time::sleep(Duration::from_millis(ms.max(0) as u64)).await;
+    }
+}
+
 /// The input tools this engine dispatches (right_click stays right_click).
 fn input_tool(method: AppMethod) -> Option<&'static str> {
     Some(match method {
         AppMethod::Click => "click",
         AppMethod::RightClick => "right_click",
+        AppMethod::Hover => "move_cursor",
         AppMethod::Scroll => "scroll",
         AppMethod::Drag => "drag",
         AppMethod::TypeText => "type_text",
@@ -1192,6 +1258,7 @@ impl CuaAppEngine {
                 resume_cards: Vec::new(),
                 bindings: HashMap::new(),
                 bound: HashMap::new(),
+                foreground_ended: HashSet::new(),
                 observations: HashMap::new(),
                 epoch: 0,
             })),
@@ -2141,6 +2208,8 @@ impl CuaAppEngine {
         };
         let apps: Vec<AdmittedApp> = wanted.iter().cloned().map(admitted_app_from_id).collect();
         let manifest = capability_manifest(&apps, None);
+        let mask_policy = DisplayMaskPolicy::default_security(is_private_mode_enabled_from_env());
+        let mask_env = mask_policy.to_driver_env();
         let stop_handle = self.stop_handle();
         let in_flight_calls = self.in_flight_calls.clone();
         let activity_estop = self.activity_handle();
@@ -2182,6 +2251,9 @@ impl CuaAppEngine {
         let active_cursor_targets_hi = self.active_cursor_targets.clone();
         let active_kill_hi = self.active_kill.clone();
         let on_human_input: super::driver::HumanInputCallback = Arc::new(move |at, kind| {
+            if !ORDINARY_INPUT_PAUSES {
+                return;
+            }
             let now = now_ms();
             let in_flight = in_flight_hi.load(std::sync::atomic::Ordering::Acquire) > 0;
             let (_, within_lease) = activity_hi.has_live_session_or_lease();
@@ -2204,13 +2276,14 @@ impl CuaAppEngine {
         });
         let started = tokio::time::timeout_at(
             deadline,
-            CuaDriver::start_with_driver_callbacks(
+            CuaDriver::start_with_driver_callbacks_and_options(
                 &launch,
                 &manifest,
                 DriverCallbacks {
                     on_emergency_stop: Some(on_emergency_stop),
                     on_human_input: Some(on_human_input),
                 },
+                &mask_env,
             ),
         )
         .await
@@ -2842,11 +2915,35 @@ impl CuaAppEngine {
         let key = Self::bound_key(ctx).expect("bound above");
         let bound = bound.get_mut(&key).expect("bound above");
         let (overlay_pid, overlay_window_id) = (bound.pid, bound.window_id);
+        let bound_bundle_id = bound.bundle_id.clone();
         if bound.connection_generation != generation {
             bound.connection_generation = generation;
         }
-        if capture && secure_input_active() {
-            return Err(secure_refusal());
+        let mask_policy = DisplayMaskPolicy::default_security(is_private_mode_enabled_from_env())
+            .with_allowed_pids(u32::try_from(overlay_pid).ok());
+        if capture {
+            match evaluate_capture_privacy(
+                &mask_policy,
+                overlay_pid,
+                bound_bundle_id.as_deref(),
+                None,
+                secure_input_active(),
+            ) {
+                CapturePrivacyVerdict::Allowed => {}
+                CapturePrivacyVerdict::Refused {
+                    code: "appNotApproved",
+                    ..
+                } => {
+                    return Err(not_sent(
+                        "app_excluded",
+                        "This window is excluded from screen capture by privacy mask policy.",
+                        "Capture only approved, non-excluded application windows.",
+                    ));
+                }
+                CapturePrivacyVerdict::Refused { .. } => {
+                    return Err(secure_refusal());
+                }
+            }
         }
         let restore_cursor = capture && self.cursor_config().effective_enabled();
         let watch = capture.then(|| SecureWatch::start(secure_input_active));
@@ -2991,17 +3088,56 @@ impl CuaAppEngine {
         };
         match observe_result {
             Ok(outcome) => {
+                let mut value = outcome.value;
+                let observed_title = value
+                    .get("window")
+                    .and_then(|w| w.get("title"))
+                    .or_else(|| value.get("title"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let redact_rects = if let Some(map) = value.as_object_mut() {
+                    let _ = scrub_secure_elements_in_tree(map);
+                    let rects = extract_secure_redact_rects(map);
+                    if !rects.is_empty() {
+                        map.insert("redactRects".into(), json!(rects));
+                    }
+                    rects
+                } else {
+                    Vec::new()
+                };
                 if !capture {
                     return Ok(AppReply {
-                        value: outcome.value,
+                        value,
                         effect: Effect::NotSent,
                         image: None,
                     });
                 }
-                // No picture while secure input is on, sampled every 5 ms for the whole capture.
-                if watch.is_none_or(|w| w.finish(secure_input_active)) {
-                    return Err(secure_refusal());
+                // No picture while secure input is on, sampled every 5 ms for the whole capture,
+                // or when the observed window is private/incognito or excluded by DisplayMaskPolicy.
+                let saw_secure = watch.is_none_or(|w| w.finish(secure_input_active));
+                match evaluate_capture_privacy(
+                    &mask_policy,
+                    overlay_pid,
+                    bound_bundle_id.as_deref(),
+                    observed_title.as_deref(),
+                    saw_secure,
+                ) {
+                    CapturePrivacyVerdict::Allowed => {}
+                    CapturePrivacyVerdict::Refused {
+                        code: "appNotApproved",
+                        ..
+                    } => {
+                        return Err(not_sent(
+                            "app_excluded",
+                            "This window is excluded from screen capture by privacy mask policy.",
+                            "Capture only approved, non-excluded application windows.",
+                        ));
+                    }
+                    CapturePrivacyVerdict::Refused { .. } => {
+                        return Err(secure_refusal());
+                    }
                 }
+                let _ = &redact_rects;
                 let image = outcome.image.as_ref().and_then(|(picture, _)| {
                     let mime_type = crate::screen::app_port::APP_IMAGE_MIME_TYPES
                         .into_iter()
@@ -3010,14 +3146,13 @@ impl CuaAppEngine {
                     let bytes = base64::engine::general_purpose::STANDARD
                         .decode(&picture.data_base64)
                         .ok()?;
-                    let image_ref = outcome.value.get("imageRef")?.as_str()?.to_owned();
+                    let image_ref = value.get("imageRef")?.as_str()?.to_owned();
                     Some(AppImage {
                         image_ref,
                         mime_type,
                         bytes,
                     })
                 });
-                let mut value = outcome.value;
                 if image.is_none()
                     && let Some(map) = value.as_object_mut()
                 {
@@ -3062,6 +3197,32 @@ impl CuaAppEngine {
         let key = Self::bound_key(ctx).expect("bound above");
         let empty = Map::new();
         let args_map = args.as_object().unwrap_or(&empty);
+        let wants_foreground = requests_foreground_delivery(args_map);
+        let foreground_granted = if wants_foreground {
+            let run_key = (ctx.thread.clone(), ctx.run_id.clone());
+            !inner.foreground_ended.contains(&run_key)
+                && (self.desk.foreground_allowed(&ctx.thread, &ctx.run_id).await
+                    || (self.desk.person_started(&ctx.thread, &ctx.run_id).await
+                        && self.desk.full_access(&ctx.thread).await))
+        } else {
+            false
+        };
+        if wants_foreground && !foreground_granted {
+            return Err(not_sent(
+                "foreground_not_approved",
+                "Foreground control is not approved for this run.",
+                "Request foreground approval with computer_use.request({ foreground: true }) first.",
+            ));
+        }
+        let settle_opts = WindowSettleOptions::from_args(args_map).or_else(|| {
+            (tool == "bring_to_front"
+                && args_map.get("settle") != Some(&Value::Bool(false))
+                && args_map.get("fast") != Some(&Value::Bool(true)))
+            .then_some(WindowSettleOptions {
+                quiet_ms: super::desktop::settle::DEFAULT_SETTLE_QUIET_MS,
+                timeout_ms: super::desktop::settle::DEFAULT_SETTLE_TIMEOUT_MS,
+            })
+        });
         let observations = inner.observations.entry(ctx.thread.clone()).or_default();
         // Resolves the driver token behind an element ref of the bound window's latest
         // observation; a ref of another target or surface generation resolves to nothing.
@@ -3082,6 +3243,7 @@ impl CuaAppEngine {
                 .map(str::to_owned)
         };
         let bound = inner.bound.get_mut(&key).expect("bound above");
+        let (bound_pid, bound_window_id) = (bound.pid, bound.window_id);
         let prepared = prepare_desktop_input(
             tool,
             args_map,
@@ -3091,14 +3253,12 @@ impl CuaAppEngine {
             DriverVersions::default(),
         )
         .map_err(|e| app_error(&e))?;
-        // On macOS an input does not wait for the window to settle unless the call asked to
-        // verify; then its pointer (element center, window point or screenshot pixel) is
-        // resolved and bounds-checked against the bound window.
         let mut forwarded = if cfg!(target_os = "macos") {
             without_window_watch(tool, &prepared.forwarded, args_map)
         } else {
             prepared.forwarded.clone()
         };
+        apply_foreground_delivery(tool, &mut forwarded, args_map, foreground_granted);
         let window_point = {
             let bound_ref: &BoundWindow = bound;
             let token_of = |el: &Map<String, Value>| resolve(el, bound_ref);
@@ -3141,7 +3301,36 @@ impl CuaAppEngine {
         {
             bound.last_clicked_table_cell = None;
         }
-        Ok(input_reply(tool, &reply, window_point))
+        let mut out = input_reply(tool, &reply, window_point);
+        if let Some(opts) = settle_opts
+            && !self.is_emergency_stopped()
+            && !self.pause().is_paused()
+            && let Some(driver) = inner.driver.as_ref()
+            && !driver.is_connection_lost()
+        {
+            let settle_json = match wait_for_window_settle(
+                &SettleVia { driver },
+                bound_pid,
+                bound_window_id,
+                opts,
+                deadline_ms(ctx.deadline),
+            )
+            .await
+            {
+                Ok(settled) => settled.to_json(),
+                Err(err) => json!({
+                    "settled": false,
+                    "outcome": "pending",
+                    "reason": err.code,
+                    "observed_quiet_ms": 0,
+                    "samples": 0,
+                }),
+            };
+            if let Some(map) = out.value.as_object_mut() {
+                map.insert("settle".into(), settle_json);
+            }
+        }
+        Ok(out)
     }
 
     /// Launches an approved app through the pause and lease gates; with `bind: true` the window
@@ -3497,9 +3686,55 @@ impl CuaAppEngine {
         self.pause.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The gate before any app input: while a person's input holds the pause, the call is
-    /// refused screen_paused, nothing sent, and the thread's run gets one person-only "Paused,
-    /// you used the screen" request; the person's Resume lifts the pause for every thread. Then
+    /// While the host-wide pause holds, every app call (reads such as list_windows included) is
+    /// refused screen_paused at once, nothing sent, and the thread's run gets one person-only
+    /// "Paused, you used the screen" request; the person's Resume lifts the pause for every
+    /// thread, and then this call goes on. v1 ComputerUseLeaseProxy.ts denies every method with
+    /// waiting_for_human while paused, never letting it reach the driver.
+    async fn hold_while_paused(&self, inner: &mut Inner, ctx: &AppCallCtx) -> Result<(), AppError> {
+        let Some(at) = self.pause().paused_at() else {
+            return Ok(());
+        };
+        inner.resume_cards.retain(|(card_at, _, _)| *card_at == at);
+        let mut cards = inner.resume_cards.clone();
+        if !cards
+            .iter()
+            .any(|(_, t, r)| t == &ctx.thread && r == &ctx.run_id)
+        {
+            cards.push((at, ctx.thread.clone(), ctx.run_id.clone()));
+        }
+        for (_, thread, run) in &cards {
+            if self.desk.resumed(thread, run, at).await {
+                self.pause().resume(now_ms());
+                inner.resume_cards.clear();
+                self.refresh_cursor_badge_locked(inner, ctx.deadline).await;
+                return Ok(());
+            }
+        }
+        if self
+            .desk
+            .ask_resume(&ctx.thread, &ctx.run_id, at)
+            .await
+            .is_ok()
+            && !inner
+                .resume_cards
+                .iter()
+                .any(|(_, t, r)| t == &ctx.thread && r == &ctx.run_id)
+        {
+            inner
+                .resume_cards
+                .push((at, ctx.thread.clone(), ctx.run_id.clone()));
+        }
+        self.refresh_cursor_badge_locked(inner, ctx.deadline).await;
+        self.pause_all_cursors(CursorHideReason::HumanInput);
+        if let Some(driver) = inner.driver.as_ref() {
+            driver.send_overlay(json!({"op": "hide", "reason": "human_input"}));
+        }
+        Err(Self::screen_paused_error())
+    }
+
+    /// The gate before any app input: while the pause holds, the call is refused (see
+    /// [CuaAppEngine::hold_while_paused]). Then
     /// another thread's lease refuses app_busy. An admitted input opens the judging window and
     /// starts the human-input monitor.
     async fn gate(
@@ -3515,57 +3750,8 @@ impl CuaAppEngine {
         if inner.unconfirmed_stop_fence && *need != AppNeed::None {
             return Err(Self::driver_stop_unconfirmed_error());
         }
-        let paused = || {
-            not_sent(
-                "screen_paused",
-                "Paused, you used the screen.",
-                "Wait until the person resumes computer use, then observe and call again.",
-            )
-        };
-        let paused_at = self.pause().paused_at();
-        if let Some(at) = paused_at {
-            inner.resume_cards.retain(|(card_at, _, _)| *card_at == at);
-            let mut cards = inner.resume_cards.clone();
-            if !cards
-                .iter()
-                .any(|(_, t, r)| t == &ctx.thread && r == &ctx.run_id)
-            {
-                cards.push((at, ctx.thread.clone(), ctx.run_id.clone()));
-            }
-            let mut resumed = false;
-            for (_, thread, run) in &cards {
-                if self.desk.resumed(thread, run, at).await {
-                    resumed = true;
-                    break;
-                }
-            }
-            if resumed {
-                self.pause().resume(now_ms());
-                inner.resume_cards.clear();
-                self.refresh_cursor_badge_locked(inner, ctx.deadline).await;
-            } else {
-                if self
-                    .desk
-                    .ask_resume(&ctx.thread, &ctx.run_id, at)
-                    .await
-                    .is_ok()
-                    && !inner
-                        .resume_cards
-                        .iter()
-                        .any(|(_, t, r)| t == &ctx.thread && r == &ctx.run_id)
-                {
-                    inner
-                        .resume_cards
-                        .push((at, ctx.thread.clone(), ctx.run_id.clone()));
-                }
-                self.refresh_cursor_badge_locked(inner, ctx.deadline).await;
-                self.pause_all_cursors(CursorHideReason::HumanInput);
-                if let Some(driver) = inner.driver.as_ref() {
-                    driver.send_overlay(json!({"op": "hide", "reason": "human_input"}));
-                }
-                return Err(paused());
-            }
-        }
+        let paused = Self::screen_paused_error;
+        self.hold_while_paused(inner, ctx).await?;
         let mut verdict = {
             let pause = self.pause();
             admit(&pause, &inner.leases, &ctx.thread, need, now)
@@ -3648,7 +3834,7 @@ impl CuaAppEngine {
         }
         self.activity_handle()
             .touch_lease(&ctx.thread, now.saturating_add(APP_LEASE_IDLE_MS));
-        if inner.monitor.is_none() {
+        if ORDINARY_INPUT_PAUSES && inner.monitor.is_none() {
             let (pause, active) = (self.pause.clone(), self.active_until.clone());
             let cursor_phases = self.cursor_phases.clone();
             let active_cursor_targets = self.active_cursor_targets.clone();
@@ -3822,6 +4008,240 @@ impl CuaAppEngine {
             return Err(app_error(&error));
         }
         Ok(envelope)
+    }
+
+    /// Host-controlled read-only listing of macOS menu bar extras (`menu_bar_extras` with
+    /// `operation: "system"` / `"list"` only; mutating keys/operations are refused before dispatch
+    /// and excluded security/vault or GOAT items are filtered out).
+    async fn list_menu_bar_extras(
+        &self,
+        inner: &mut Inner,
+        ctx: &AppCallCtx,
+        args: &Value,
+    ) -> Result<AppReply, AppError> {
+        let empty = Map::new();
+        let args_map = args.as_object().unwrap_or(&empty);
+        for forbidden in ["operation", "item", "menu_item", "open_handle"] {
+            if args_map.contains_key(forbidden) {
+                return Err(not_sent(
+                    "invalid_argument",
+                    "list_menu_bar_extras is read-only and does not accept mutating menu bar arguments.",
+                    "Pass only optional pid, owner_pid, or timeout_ms.",
+                ));
+            }
+        }
+        let requested_pid = match args_map.get("pid") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64().filter(|p| *p > 0) {
+                Some(p) => Some(p),
+                None => {
+                    return Err(not_sent(
+                        "invalid_argument",
+                        "pid must be a positive integer.",
+                        "Pass a valid process pid or omit pid to inspect SystemUIServer.",
+                    ));
+                }
+            },
+        };
+        let owner_pid = match args_map.get("owner_pid") {
+            None | Some(Value::Null) => None,
+            Some(v) => match v.as_u64().filter(|p| *p > 0) {
+                Some(p) => Some(p),
+                None => {
+                    return Err(not_sent(
+                        "invalid_argument",
+                        "owner_pid must be a positive integer.",
+                        "Pass a valid owner_pid or omit it.",
+                    ));
+                }
+            },
+        };
+        let timeout_ms = args_map
+            .get("timeout_ms")
+            .or_else(|| args_map.get("timeoutMs"))
+            .and_then(Value::as_u64)
+            .map(|ms| ms.clamp(100, 10_000));
+        let apps_reply = {
+            let driver = self.driver(inner, None, ctx.deadline).await?;
+            driver
+                .call_envelope("list_apps", json!({}), ctx.deadline)
+                .await
+        };
+        if is_driver_connection_lost(&apps_reply.envelope)
+            || inner
+                .driver
+                .as_ref()
+                .is_some_and(CuaDriver::is_connection_lost)
+        {
+            self.handle_driver_drop_locked(inner).await;
+        }
+        if let Some(err) = driver_error(&apps_reply.envelope, Some("list_apps"), None) {
+            return Err(app_error(&err));
+        }
+        let pid_apps: HashMap<u64, (Option<String>, Option<String>)> =
+            driver_value(&apps_reply.envelope)
+                .and_then(|v| v.get("apps").or_else(|| v.get("applications")))
+                .and_then(Value::as_array)
+                .map(|apps| {
+                    apps.iter()
+                        .filter_map(|app| {
+                            let obj = app.as_object()?;
+                            let pid = obj.get("pid").and_then(Value::as_u64)?;
+                            let bundle_id = obj
+                                .get("bundle_id")
+                                .or_else(|| obj.get("bundleId"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let name = obj
+                                .get("name")
+                                .or_else(|| obj.get("app"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            Some((pid, (bundle_id, name)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        let is_excluded_pid = |pid: u64| -> bool {
+            pid_apps.get(&pid).is_some_and(|(bundle_id, name)| {
+                bundle_id
+                    .as_deref()
+                    .is_some_and(super::manifest::is_excluded_application)
+                    || name
+                        .as_deref()
+                        .is_some_and(super::manifest::is_excluded_application)
+            })
+        };
+        let target_pid = if let Some(pid) = requested_pid {
+            if is_excluded_pid(pid) {
+                return Err(not_sent(
+                    "app_excluded",
+                    "This application's menu bar extras are excluded by safety policy.",
+                    "Inspect only SystemUIServer or approved, non-excluded applications.",
+                ));
+            }
+            let is_system_ui = pid_apps.get(&pid).is_some_and(|(bundle_id, _)| {
+                bundle_id
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case("com.apple.systemuiserver"))
+            });
+            let is_admitted_pid = is_system_ui
+                || inner
+                    .bound
+                    .values()
+                    .any(|b| b.pid == pid && inner.admitted.contains(&b.app_id))
+                || pid_apps.get(&pid).is_some_and(|(bundle_id, _)| {
+                    bundle_id
+                        .as_deref()
+                        .is_some_and(|b| inner.admitted.contains(&app_key(b)))
+                });
+            if !is_admitted_pid {
+                return Err(not_sent(
+                    "app_not_approved",
+                    "That pid is not SystemUIServer or an approved application.",
+                    "Omit pid to inspect SystemUIServer, or approve the application first.",
+                ));
+            }
+            pid
+        } else {
+            let sys_args = json!({"operation": "system"});
+            let sys_reply = {
+                let driver = self.driver(inner, None, ctx.deadline).await?;
+                driver
+                    .call_envelope("menu_bar_extras", sys_args.clone(), ctx.deadline)
+                    .await
+            };
+            if is_driver_connection_lost(&sys_reply.envelope)
+                || inner
+                    .driver
+                    .as_ref()
+                    .is_some_and(CuaDriver::is_connection_lost)
+            {
+                self.handle_driver_drop_locked(inner).await;
+            }
+            if let Some(err) = driver_error(
+                &sys_reply.envelope,
+                Some("menu_bar_extras"),
+                Some(&sys_args),
+            ) {
+                return Err(app_error(&err));
+            }
+            let Some(pid) = driver_value(&sys_reply.envelope)
+                .and_then(|v| v.get("pid").or_else(|| v.get("system_ui_server_pid")))
+                .and_then(Value::as_u64)
+                .filter(|p| *p > 0)
+            else {
+                return Err(not_sent(
+                    "unavailable",
+                    "Could not resolve SystemUIServer pid for menu bar extras.",
+                    "Pass an explicit pid or observe the app window instead.",
+                ));
+            };
+            pid
+        };
+        let mut list_args = Map::new();
+        list_args.insert("operation".into(), json!("list"));
+        list_args.insert("pid".into(), json!(target_pid));
+        if let Some(owner) = owner_pid {
+            list_args.insert("owner_pid".into(), json!(owner));
+        }
+        if let Some(ms) = timeout_ms {
+            list_args.insert("timeout_ms".into(), json!(ms));
+        }
+        let list_val = Value::Object(list_args);
+        let reply = {
+            let driver = self.driver(inner, None, ctx.deadline).await?;
+            driver
+                .call_envelope("menu_bar_extras", list_val.clone(), ctx.deadline)
+                .await
+        };
+        if is_driver_connection_lost(&reply.envelope)
+            || inner
+                .driver
+                .as_ref()
+                .is_some_and(CuaDriver::is_connection_lost)
+        {
+            self.handle_driver_drop_locked(inner).await;
+        }
+        if let Some(err) = driver_error(&reply.envelope, Some("menu_bar_extras"), Some(&list_val)) {
+            return Err(app_error(&err));
+        }
+        if inner.unconfirmed_stop_fence {
+            self.clear_stop_fence_locked(inner);
+        }
+        let mut value = driver_value(&reply.envelope)
+            .cloned()
+            .unwrap_or_else(|| json!({"pid": target_pid, "items": []}));
+        if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+            items.retain(|item| {
+                let Some(obj) = item.as_object() else {
+                    return true;
+                };
+                if ["owner_pid", "host_pid"]
+                    .iter()
+                    .filter_map(|k| obj.get(*k).and_then(Value::as_u64))
+                    .any(&is_excluded_pid)
+                {
+                    return false;
+                }
+                ![
+                    "bundle_id",
+                    "owner_bundle_id",
+                    "app",
+                    "owner_app",
+                    "identifier",
+                    "title",
+                ]
+                .iter()
+                .filter_map(|k| obj.get(*k).and_then(Value::as_str))
+                .any(super::manifest::is_excluded_application)
+            });
+        }
+        Ok(AppReply {
+            value,
+            effect: Effect::NotSent,
+            image: None,
+        })
     }
 
     /// Builds selection arguments from the bound window's references, runs the approval, pause,
@@ -4250,6 +4670,16 @@ impl AppEngine for CuaAppEngine {
         method: AppMethod,
         args: Value,
     ) -> Result<AppReply, AppError> {
+        // A grouped input's cell marker (batch: {index, size}) is for the cell's group admission
+        // only; v1 strips it before any desktop call (DesktopInputPlan.ts:56 desktopCallArgs) and
+        // the pinned driver refuses unknown arguments.
+        let args = match args {
+            Value::Object(mut map) => {
+                map.remove("batch");
+                Value::Object(map)
+            }
+            other => other,
+        };
         if self.desk.plan_mode(&ctx.thread).await {
             return Err(not_sent(
                 "plan_mode_read_only",
@@ -4328,6 +4758,11 @@ impl AppEngine for CuaAppEngine {
             return Err(Self::screen_locked_error());
         }
         self.drain_revocations(inner);
+        // A pause refuses every method at once, reads included, before any driver traffic
+        // (owner 2026-12-03: a paused list_windows waited 15 s for its deadline).
+        if method != AppMethod::EndForeground {
+            self.hold_while_paused(inner, &ctx).await?;
+        }
         if self
             .restart_driver
             .swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -4374,6 +4809,10 @@ impl AppEngine for CuaAppEngine {
             Self::app_cursor_target(&ctx, bound)
         };
         if method == AppMethod::EndForeground {
+            inner.leases.release_thread(&ctx.thread);
+            inner
+                .foreground_ended
+                .insert((ctx.thread.clone(), ctx.run_id.clone()));
             if let Some(target) = cursor_target.as_ref() {
                 self.hide_cursor_target(target, CursorHideReason::Ended);
             }
@@ -4409,16 +4848,8 @@ impl AppEngine for CuaAppEngine {
             | AppMethod::VerifyState => self.observe(inner, &ctx, &args, false).await,
             AppMethod::Screenshot => self.observe(inner, &ctx, &args, true).await,
             AppMethod::EndForeground => unreachable!("handled above"),
-            AppMethod::ListMenuBarExtras => Err(not_sent(
-                "unsupported",
-                "Menu bar extras are outside GOAT's computer use.",
-                "Use the app's own window or menu instead.",
-            )),
-            AppMethod::Hover => Err(not_sent(
-                "unsupported",
-                "The pinned driver cannot move the pointer without clicking.",
-                "Observe the window and click or read instead.",
-            )),
+            AppMethod::ListMenuBarExtras => self.list_menu_bar_extras(inner, &ctx, &args).await,
+            AppMethod::Hover => self.input(inner, &ctx, "move_cursor", &args).await,
             AppMethod::InvokeMenu => self.invoke_menu(inner, &ctx, &args).await,
             AppMethod::LaunchApp => self.launch(inner, &ctx, &args).await,
             AppMethod::SelectText => self.select_text(inner, &ctx, &args).await,
@@ -5151,8 +5582,9 @@ read line
         assert!(!engine.pause().is_paused());
     }
 
-    /// Events are judged only in the lease idle window after an admitted input: before any
-    /// input the monitor is not even started, and the window is set by the gate.
+    /// The gate opens the lease idle window after an admitted input, but no human-input monitor
+    /// starts: a person's ordinary pointer or keyboard use never pauses computer use (GOAT 1
+    /// parity, owner 2026-12-03), so moving the mouse elsewhere leaves a background app call alone.
     #[tokio::test]
     async fn the_judging_window_opens_with_an_admitted_input() {
         let engine = CuaAppEngine::new(None, None, Arc::new(Desk::default()));
@@ -5175,7 +5607,32 @@ read line
                 .load(std::sync::atomic::Ordering::SeqCst),
             now + APP_LEASE_IDLE_MS
         );
-        assert!(inner.monitor.is_some());
+        assert!(inner.monitor.is_none());
+    }
+
+    /// A pause that holds refuses every app call at once, reads included: list_windows and
+    /// list_apps answer screen_paused, nothing sent, without reaching a driver, and the run is
+    /// asked for Resume (owner 2026-12-03: a paused listWindows waited 15 s for its deadline).
+    #[tokio::test]
+    async fn a_paused_read_is_refused_at_once_without_the_driver() {
+        let desk = Arc::new(Desk::default());
+        let engine = CuaAppEngine::new(None, None, desk.clone());
+        engine.pause().human_input(now_ms(), &[(now_ms(), None)]);
+        let paused_at = engine.pause().paused_at().expect("paused");
+        let started = std::time::Instant::now();
+        for method in [AppMethod::ListWindows, AppMethod::ListApps] {
+            let err = engine
+                .call(ctx(None, None), method, json!({}))
+                .await
+                .expect_err("a paused read is refused");
+            assert_eq!(err.code(), "screen_paused");
+            assert!(err.nothing_sent());
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            *desk.resume_asked.lock().unwrap(),
+            vec![paused_at, paused_at]
+        );
     }
 
     fn ctx(binding: Option<AppBinding>, target: Option<Value>) -> AppCallCtx {
@@ -5202,6 +5659,34 @@ read line
                 json!({"id": "t1", "kind": "app", "environmentId": "e", "runId": "run-1", "turnId": "turn-1", "generation": 1}),
             ),
         )
+    }
+
+    #[cfg(unix)]
+    fn startup_ctx() -> AppCallCtx {
+        let mut context = ctx(None, None);
+        context.deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        context
+    }
+
+    #[cfg(unix)]
+    async fn wait_fake_driver_startup<T>(
+        log: &std::path::Path,
+        call: impl std::future::Future<Output = T>,
+    ) -> T {
+        let ready = log.with_extension("initialize-ready");
+        // Each wrapped call must prove the generation it starts, not reuse an earlier child's marker.
+        let _ = std::fs::remove_file(&ready);
+        let wait = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !ready.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("fake driver did not answer initialize");
+        };
+        let (result, ()) = tokio::join!(call, wait);
+        result
     }
 
     async fn engine_with_binding(desk: Arc<Desk>) -> CuaAppEngine {
@@ -5248,19 +5733,58 @@ read line
     #[tokio::test]
     async fn methods_this_build_does_not_send_are_refused_as_not_sent() {
         let engine = CuaAppEngine::new(None, None, Arc::new(Desk::default()));
-        for method in [AppMethod::ListMenuBarExtras, AppMethod::Hover] {
-            let error = engine
-                .call(bound_ctx(), method, json!({}))
-                .await
-                .unwrap_err();
-            assert_eq!(error.code(), "unsupported", "{method:?}");
-            assert!(error.nothing_sent(), "{method:?}");
-        }
+        // Hover is now routed through the bound-window input pipeline (stale_reference when unbound).
+        let hover_err = engine
+            .call(bound_ctx(), AppMethod::Hover, json!({"x": 10, "y": 20}))
+            .await
+            .unwrap_err();
+        assert_eq!(hover_err.code(), "stale_reference");
+        assert!(hover_err.nothing_sent());
+
+        // ListMenuBarExtras is now routed read-only: rejects mutating keys before driver lookup,
+        // and reports driver_missing when no driver is configured.
+        let mutating_err = engine
+            .call(
+                bound_ctx(),
+                AppMethod::ListMenuBarExtras,
+                json!({"operation": "click", "item": "Wi-Fi"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(mutating_err.code(), "invalid_argument");
+        assert!(mutating_err.nothing_sent());
+
+        let missing_driver = engine
+            .call(bound_ctx(), AppMethod::ListMenuBarExtras, json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(missing_driver.code(), "computer_use_driver_missing");
+        assert!(missing_driver.nothing_sent());
+
         let ended = engine
             .call(bound_ctx(), AppMethod::EndForeground, json!({}))
             .await
             .unwrap();
         assert_eq!(ended.effect, Effect::NotSent);
+    }
+
+    #[test]
+    fn structured_refusal_codes_map_to_actionable_static_app_errors() {
+        for (code, expected_substr) in [
+            ("save_panel_restricted", "Open/Save"),
+            ("security_prompt", "security or permission prompt"),
+            ("pointer_busy", "pointer is currently busy"),
+            ("private_mode", "private mode"),
+        ] {
+            let err = app_error(&fail(code, "raw detail"));
+            assert_eq!(err.code(), code);
+            assert!(err.nothing_sent());
+            assert!(
+                err.next_step().unwrap().contains(expected_substr),
+                "{code}: {:?}",
+                err.next_step()
+            );
+        }
     }
 
     #[tokio::test]
@@ -6123,6 +6647,7 @@ read line
 import json, os, sys, time
 
 LOG_PATH = {log_path:?}
+READY_PATH = {ready_path:?}
 {hello_stmt}
 
 def log_event(obj):
@@ -6165,6 +6690,8 @@ for raw in sys.stdin:
                 "serverInfo": {{"name": "cua-driver", "version": "{version}"}},
             }},
         }})
+        with open(READY_PATH, "w") as ready:
+            ready.write(str(os.getpid()))
     elif method == "notifications/initialized":
         continue
     elif method == "tools/call":
@@ -6196,6 +6723,10 @@ for raw in sys.stdin:
             send({{"jsonrpc": "2.0", "id": req_id, "result": ok_result({{}})}})
 "#,
             log_path = log_path.display().to_string(),
+            ready_path = log_path
+                .with_extension("initialize-ready")
+                .display()
+                .to_string(),
         )
     }
 
@@ -6305,6 +6836,53 @@ for raw in sys.stdin:
                     && s.reason.as_deref() == Some(EMERGENCY_STOP_ESC_REASON)),
             "control state observer must receive live emergency stop: {seen:?}"
         );
+    }
+
+    /// A grouped input's cell marker (batch: {index, size}) never reaches the driver: v1
+    /// DesktopInputPlan.ts:56 strips it and the pinned driver refuses unknown arguments, so every
+    /// Promise.all group of app inputs failed "The call's arguments are not valid" (owner
+    /// 2026-12-03, Calculator 2+3).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_grouped_inputs_batch_marker_never_reaches_the_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.jsonl");
+        let script = fake_mcp_driver_script(super::super::pin::DRIVER_VERSION, None, &log, "");
+        let exe = write_fake_mcp_executable(dir.path(), "fake-driver-batch", &script);
+        let launch = DriverLaunch {
+            executable: exe,
+            state_dir: dir.path().join("cua"),
+            helper: None,
+        };
+        let desk = Arc::new(Desk::default());
+        *desk.answer.lock().unwrap() = Some(AppAnswer::AlwaysAllow);
+        let engine = CuaAppEngine::new(Some(launch), None, desk);
+        engine
+            .call(
+                ctx(None, None),
+                AppMethod::BindApp,
+                json!({"bundle_id": "com.apple.TextEdit", "window_id": 7}),
+            )
+            .await
+            .expect("bind_app");
+        engine
+            .call(
+                bound_ctx(),
+                AppMethod::PressKey,
+                json!({"key": "a", "batch": {"index": 0, "size": 2}}),
+            )
+            .await
+            .expect("press_key in a group");
+        let logged: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let press = logged
+            .iter()
+            .find(|e| e["tool"] == "press_key")
+            .expect("press_key reached the driver");
+        assert!(press["args"].get("batch").is_none(), "{press}");
     }
 
     #[cfg(unix)]
@@ -6772,18 +7350,22 @@ for raw in sys.stdin:
         *desk.answer.lock().unwrap() = Some(AppAnswer::AlwaysAllow);
         let engine = CuaAppEngine::new(Some(launch), None, desk);
 
-        let _ = engine
-            .call(ctx(None, None), AppMethod::ListApps, json!({}))
-            .await
-            .expect("list_apps");
-        let _ = engine
-            .call(
-                ctx(None, None),
+        let _ = wait_fake_driver_startup(
+            &log,
+            engine.call(startup_ctx(), AppMethod::ListApps, json!({})),
+        )
+        .await
+        .expect("list_apps");
+        let _ = wait_fake_driver_startup(
+            &log,
+            engine.call(
+                startup_ctx(),
                 AppMethod::BindApp,
                 json!({"bundle_id": "com.apple.TextEdit", "window_id": 7}),
-            )
-            .await
-            .expect("bind_app");
+            ),
+        )
+        .await
+        .expect("bind_app");
         let _ = engine
             .call(bound_ctx(), AppMethod::GetWindowState, json!({}))
             .await
@@ -6960,10 +7542,12 @@ for raw in sys.stdin:
 
         // Start the cached driver via list_apps; after it finishes, computer use is idle
         // (no in-flight call and active_until == 0).
-        let _ = engine
-            .call(ctx(None, None), AppMethod::ListApps, json!({}))
-            .await
-            .expect("initial list_apps");
+        let _ = wait_fake_driver_startup(
+            &log,
+            engine.call(startup_ctx(), AppMethod::ListApps, json!({})),
+        )
+        .await
+        .expect("initial list_apps");
         let wait_start = std::time::Instant::now();
         while !helper_ready.exists() {
             assert!(
@@ -7009,14 +7593,16 @@ for raw in sys.stdin:
         std::fs::remove_file(&helper_ready).unwrap();
 
         // Now perform a real input so active_until covers the active lease window.
-        let _ = engine
-            .call(
-                ctx(None, None),
+        let _ = wait_fake_driver_startup(
+            &log,
+            engine.call(
+                startup_ctx(),
                 AppMethod::BindApp,
                 json!({"bundle_id": "com.apple.TextEdit", "window_id": 7}),
-            )
-            .await
-            .expect("bind_app");
+            ),
+        )
+        .await
+        .expect("bind_app");
         let _ = engine
             .call(bound_ctx(), AppMethod::PressKey, json!({"key": "a"}))
             .await
@@ -7861,15 +8447,17 @@ for raw in sys.stdin:
             .await
             .expect("click");
 
-        // 5. While CUA is paused, observe must NOT re-show the overlay (keeps it hidden).
+        // 5. While CUA is paused, observe is refused at once and keeps the overlay hidden.
         engine.pause().human_input(
             now_ms(),
             &[(now_ms(), Some(super::super::input_log::InputKind::Keyboard))],
         );
-        let _ = engine
+        let paused = engine
             .call(bound_ctx(), AppMethod::GetWindowState, json!({}))
             .await
-            .expect("get_window_state while paused");
+            .expect_err("get_window_state while paused is refused");
+        assert_eq!(paused.code(), "screen_paused");
+        assert!(paused.nothing_sent());
 
         // Wait boundedly for the active helper process's dedicated fd 3 log to flush all 6 commands
         // (isolated per helper PID so an earlier driver restart's shutdown `hide` cannot race).
@@ -7979,9 +8567,11 @@ for raw in sys.stdin:
             .filter(|e| e["tool"] == "set_agent_cursor_enabled")
             .filter_map(|e| e["args"]["enabled"].as_bool())
             .collect();
-        // Initial sync(true) -> restart on admit TextEdit(true) -> screenshot hide(false) -> restore(true).
+        // Initial sync(true) -> restart on admit TextEdit(true) -> screenshot hide(false) ->
+        // restore(true) -> the paused observe's refusal resyncs the cursor badge to "waiting for
+        // you" (true; the cursor itself stays hidden by the pause's cursor phases).
         assert!(
-            enabled_seq.ends_with(&[true, false, true]),
+            enabled_seq.ends_with(&[true, false, true, true]),
             "cursor must be enabled, hidden during screenshot, and restored to true: {enabled_seq:?}"
         );
     }
@@ -8303,13 +8893,14 @@ for raw in sys.stdin:
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn fd3_human_input_pauses_engine_and_hides_overlay_while_ignoring_goatcua1() {
+    async fn fd3_human_input_never_pauses_engine_or_interrupts_the_helper() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls.jsonl");
         let overlay_dir = dir.path().join("overlays");
         std::fs::create_dir_all(&overlay_dir).unwrap();
         let ready = dir.path().join("hi.ready");
         let trigger_real = dir.path().join("hi-real.trigger");
+        let sent_real = dir.path().join("hi-real.sent");
         let extra = format!(
             r#"
         if not hasattr(log_event, "_hi_started"):
@@ -8320,7 +8911,7 @@ for raw in sys.stdin:
                     per_pid_log = os.path.join({overlay_dir:?}, f"overlay-{{os.getpid()}}.jsonl")
                     with os.fdopen(os.dup(3), "r", buffering=1) as ov:
                         with open({ready:?}, "w") as rf:
-                            rf.write("ready\n")
+                            rf.write(str(os.getpid()))
                             rf.flush()
                         for ov_line in ov:
                             with open(per_pid_log, "a") as of:
@@ -8340,12 +8931,14 @@ for raw in sys.stdin:
                 while not os.path.exists({trigger_real:?}):
                     time.sleep(0.01)
                 os.write(3, (json.dumps({{"humanInput": {{"source": "pointer", "ageMs": 5}}}}) + "\n").encode())
+                open({sent_real:?}, "w").close()
             threading.Thread(target=watch_overlay, daemon=True).start()
             threading.Thread(target=watch_hi, daemon=True).start()
 "#,
             overlay_dir = overlay_dir.display().to_string(),
             ready = ready.display().to_string(),
             trigger_real = trigger_real.display().to_string(),
+            sent_real = sent_real.display().to_string(),
             tag = super::super::driver::DRIVER_EVENT_USER_DATA_TAG,
         );
         let bundle_id = "si.goat.goat2.dev.computer-use";
@@ -8368,23 +8961,28 @@ for raw in sys.stdin:
         let engine = CuaAppEngine::new(Some(launch), None, desk);
 
         // Bind + press_key so the input lease judging window is active.
-        let _ = engine
-            .call(
-                ctx(None, None),
+        let _ = wait_fake_driver_startup(
+            &log,
+            engine.call(
+                startup_ctx(),
                 AppMethod::BindApp,
                 json!({"bundle_id": "com.apple.TextEdit", "window_id": 7}),
-            )
-            .await
-            .expect("bind_app");
+            ),
+        )
+        .await
+        .expect("bind_app");
+        let wait_ready = std::time::Instant::now();
+        while !ready.exists()
+            || std::fs::read_to_string(&ready).ok()
+                != std::fs::read_to_string(log.with_extension("initialize-ready")).ok()
+        {
+            assert!(wait_ready.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let _ = engine
             .call(bound_ctx(), AppMethod::PressKey, json!({"key": "a"}))
             .await
             .expect("press_key opens judging window");
-        let wait_ready = std::time::Instant::now();
-        while !ready.exists() {
-            assert!(wait_ready.elapsed() < Duration::from_secs(10));
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
 
         // 1. GOATCUA1-tagged event must NOT pause the engine (synchronized via same-socket ack barrier).
         let outcome = {
@@ -8400,40 +8998,43 @@ for raw in sys.stdin:
             "GOATCUA1-tagged event must never pause CUA"
         );
 
-        // 2. Real humanInput must pause the engine AND send overlay hide with reason=human_input over fd 3.
+        // 2. A person's real humanInput never pauses the engine (GOAT 1 parity, owner 2026-12-03:
+        //    moving the mouse elsewhere must not stop background work) and sends no hide with
+        //    reason=human_input, which makes the helper interrupt its in-flight native work. The
+        //    barrier's ack comes after the humanInput line on the same fd 3 socket, so the reader
+        //    has handled it when the ack arrives.
         std::fs::write(&trigger_real, "go\n").unwrap();
-        let wait_pause = std::time::Instant::now();
-        while !engine.pause().is_paused() {
-            assert!(
-                wait_pause.elapsed() < Duration::from_secs(5),
-                "real humanInput over fd 3 must pause CUA"
-            );
+        let wait_sent = std::time::Instant::now();
+        while !sent_real.exists() {
+            assert!(wait_sent.elapsed() < Duration::from_secs(10));
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let saw_hide = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(entries) = std::fs::read_dir(&overlay_dir) {
-                    for entry in entries.flatten() {
-                        let Ok(raw) = std::fs::read_to_string(entry.path()) else {
-                            continue;
-                        };
-                        let parsed: Vec<Value> = raw
-                            .lines()
-                            .filter_map(|l| serde_json::from_str(l).ok())
-                            .collect();
-                        if parsed.iter().any(|e| {
-                            e["command"]["op"] == "hide" && e["command"]["reason"] == "human_input"
-                        }) {
-                            return true;
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        })
-        .await
-        .expect("humanInput pause must send overlay hide with reason=human_input over fd 3");
-        assert!(saw_hide);
+        let outcome = {
+            let inner = engine.inner.lock().await;
+            let driver = inner.driver.as_ref().expect("active driver");
+            driver
+                .send_overlay_and_wait(json!({"op": "barrier_goatcua1"}), Duration::from_secs(5))
+                .await
+        };
+        assert_eq!(outcome, OverlayHideOutcome::Confirmed);
+        assert!(
+            !engine.pause().is_paused(),
+            "a person's ordinary input must not pause computer use"
+        );
+        let interrupted = std::fs::read_dir(&overlay_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .flat_map(|raw| {
+                raw.lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                    .collect::<Vec<_>>()
+            })
+            .any(|e| e["command"]["op"] == "hide" && e["command"]["reason"] == "human_input");
+        assert!(
+            !interrupted,
+            "no hide with reason=human_input reaches the helper"
+        );
     }
 
     #[cfg(unix)]
@@ -8495,14 +9096,16 @@ for raw in sys.stdin:
         let engine = CuaAppEngine::new(Some(launch), None, desk);
 
         // Bind + observe only (NO input call, so active_until == 0 and no call is in flight).
-        let _ = engine
-            .call(
-                ctx(None, None),
+        let _ = wait_fake_driver_startup(
+            &log,
+            engine.call(
+                startup_ctx(),
                 AppMethod::BindApp,
                 json!({"bundle_id": "com.apple.TextEdit", "window_id": 7}),
-            )
-            .await
-            .expect("bind_app");
+            ),
+        )
+        .await
+        .expect("bind_app");
         let _ = engine
             .call(bound_ctx(), AppMethod::GetWindowState, json!({}))
             .await
@@ -8539,7 +9142,11 @@ for raw in sys.stdin:
 
         // Seed a cached Ready answer to verify lock/invalidate_readiness clears it.
         *engine.ready.lock().unwrap() = Some((std::time::Instant::now(), AppReadiness::Ready));
-        assert_eq!(engine.readiness(&thread).await, AppReadiness::Ready);
+        // Only a host that serves computer use reads the cache; elsewhere (Linux CI) readiness
+        // answers computer_use_unavailable before it, and the lock checks below come first anyway.
+        if super::super::status::serves() {
+            assert_eq!(engine.readiness(&thread).await, AppReadiness::Ready);
+        }
 
         // Explicit invalidate_readiness clears the cache.
         engine.invalidate_readiness();
@@ -8914,14 +9521,16 @@ for raw in sys.stdin:
         *desk.answer.lock().unwrap() = Some(AppAnswer::AlwaysAllow);
         let engine = CuaAppEngine::new(Some(launch), None, desk);
 
-        let reply = engine
-            .call(
-                ctx(None, None),
+        let reply = wait_fake_driver_startup(
+            &log,
+            engine.call(
+                startup_ctx(),
                 AppMethod::BindApp,
                 json!({"name": "MyApp", "window_id": 7}),
-            )
-            .await
-            .expect("bind executable app");
+            ),
+        )
+        .await
+        .expect("bind executable app");
         assert_eq!(reply.value["binding"]["windowId"], json!(7));
 
         let manifest_text = std::fs::read_to_string(state_dir.join("capability-manifest.yaml"))

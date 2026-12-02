@@ -1187,7 +1187,7 @@ async fn handle_read_command(host: &Host, key: String, frame: Command) -> Comman
         crate::api::WsHost::reserve_read(host, &key, dedupe_args(&frame)).await?;
         let status = crate::worktree::restore::get_thread_workspace_status(host, thread_id).await;
         return Ok(CommandValue {
-            thread_workspace_status: Some(status),
+            thread_workspace_status: Some(Box::new(status)),
             ..CommandValue::default()
         });
     }
@@ -1229,6 +1229,54 @@ fn reserve_remote_start(host: &Host, key: &str, args: &serde_json::Value) {
             rerun: true,
         },
     );
+}
+
+/// A person's send, stop or answer naming another mesh machine (kept out of
+/// [handle_merge_back_inner]'s frame: its tests run close to the debug stack limit).
+#[inline(never)]
+fn is_remote_control(host: &Host, frame: &Command) -> bool {
+    match frame {
+        Command::SendInput {
+            machine: Some(machine),
+            ..
+        }
+        | Command::StopThread {
+            machine: Some(machine),
+            ..
+        }
+        | Command::ResolveRequest {
+            machine: Some(machine),
+            ..
+        } => crate::mcp::remote_dispatch::resolve_target_machine(host, machine).is_some(),
+        _ => false,
+    }
+}
+
+/// Forwards a person's command to the machine it names (see [is_remote_control]).
+async fn remote_control_command(
+    host: &Host,
+    frame: Command,
+) -> Result<crate::api::CommandValue, Refused> {
+    let machine = match &frame {
+        Command::SendInput {
+            machine: Some(machine),
+            ..
+        }
+        | Command::StopThread {
+            machine: Some(machine),
+            ..
+        }
+        | Command::ResolveRequest {
+            machine: Some(machine),
+            ..
+        } => machine.clone(),
+        _ => {
+            return Err(command_error(Reason::InvalidRequest, "not a remote command").into());
+        }
+    };
+    crate::mcp::remote_dispatch::ui_thread_control(host, &machine, frame)
+        .await
+        .map_err(Refused::passing_error)
 }
 
 async fn handle_merge_back_inner(
@@ -1583,21 +1631,7 @@ async fn handle_merge_back_inner(
         return reply;
     }
     // External work runs outside the lock so other commands can proceed.
-    let remote_control = match &frame {
-        Command::SendInput {
-            machine: Some(machine),
-            ..
-        }
-        | Command::StopThread {
-            machine: Some(machine),
-            ..
-        }
-        | Command::ResolveRequest {
-            machine: Some(machine),
-            ..
-        } => crate::mcp::remote_dispatch::resolve_target_machine(host, machine).is_some(),
-        _ => false,
-    };
+    let remote_control = is_remote_control(host, &frame);
     let unlocked = remote_control
         || matches!(
             frame,
@@ -1692,24 +1726,7 @@ async fn handle_merge_back_inner(
     // MCP thread.send_attachments: the person's send_input arm, with the calling run checked by the
     // thread's actor when it admits the input (see [send_with_attachments]).
     let executed = if remote_control && caller_run.is_none() {
-        let machine = match &frame {
-            Command::SendInput {
-                machine: Some(machine),
-                ..
-            }
-            | Command::StopThread {
-                machine: Some(machine),
-                ..
-            }
-            | Command::ResolveRequest {
-                machine: Some(machine),
-                ..
-            } => machine.clone(),
-            _ => unreachable!(),
-        };
-        crate::mcp::remote_dispatch::ui_thread_control(host, &machine, frame)
-            .await
-            .map_err(Refused::passing_error)
+        Box::pin(remote_control_command(host, frame)).await
     } else {
         match caller_run {
             Some(caller) if matches!(frame, Command::SendInput { .. }) => {
@@ -3501,6 +3518,67 @@ async fn execute_0(host: &Host, frame: Command, arrived: tokio::time::Instant) -
     }
 }
 
+/// The remote branch of execute_1's StartThread (person-origin start on another machine).
+#[inline(never)]
+async fn execute_remote_start(host: &Host, frame: Command) -> Executed {
+    let Command::StartThread {
+        machine: Some(machine),
+        client_request_id,
+        kind,
+        title,
+        bot_id,
+        parent,
+        side_chat_of,
+        model_selection,
+        runtime_mode,
+        cwd,
+        text,
+        attachments,
+        mode,
+        workspace_strategy,
+        project_id,
+        ..
+    } = frame
+    else {
+        return Err(command_error(Reason::InvalidRequest, "not a remote thread start").into());
+    };
+    if kind != ThreadKind::User
+        || bot_id.is_some()
+        || parent.is_some()
+        || side_chat_of.is_some()
+        || attachments.as_ref().is_some_and(|a| !a.is_empty())
+        || mode.is_some()
+    {
+        return Err(
+            command_error(Reason::InvalidRequest, "unsupported remote start options").into(),
+        );
+    }
+    let model_selection = model_selection
+        .ok_or_else(|| command_error(Reason::InvalidRequest, "modelSelection is required"))?;
+    if runtime_mode
+        .as_ref()
+        .is_some_and(|m| crate::bot::routing::exceeds(&RuntimeMode::FullAccess, m))
+    {
+        return Err(command_error(Reason::NotAllowed, "unsupported runtime mode").into());
+    }
+    // Boxed: the peer dial and handshake would otherwise grow every command future (stack overflow in debug tests).
+    Box::pin(crate::mcp::remote_dispatch::ui_start_remote(
+        host,
+        &machine,
+        crate::mcp::remote_dispatch::UiStartRequest {
+            client_request_id,
+            title,
+            model_selection,
+            runtime_mode,
+            cwd,
+            text,
+            workspace_strategy,
+            project_id,
+        },
+    ))
+    .await
+}
+
 #[allow(unused_variables)]
 async fn execute_1(
     host: &Host,
@@ -3592,62 +3670,13 @@ async fn execute_1(
                 )),
             }
         }
-        Command::StartThread {
-            machine: Some(machine),
-            client_request_id,
-            kind,
-            title,
-            bot_id,
-            parent,
-            side_chat_of,
-            model_selection,
-            runtime_mode,
-            cwd,
-            text,
-            attachments,
-            mode,
-            workspace_strategy,
-            project_id,
-            ..
+        frame @ Command::StartThread {
+            machine: Some(_), ..
         } => {
-            if kind != ThreadKind::User
-                || bot_id.is_some()
-                || parent.is_some()
-                || side_chat_of.is_some()
-                || attachments.as_ref().is_some_and(|a| !a.is_empty())
-                || mode.is_some()
-            {
-                return Err(command_error(
-                    Reason::InvalidRequest,
-                    "unsupported remote start options",
-                )
-                .into());
-            }
-            let model_selection = model_selection.ok_or_else(|| {
-                command_error(Reason::InvalidRequest, "modelSelection is required")
-            })?;
-            if runtime_mode
-                .as_ref()
-                .is_some_and(|m| crate::bot::routing::exceeds(&RuntimeMode::FullAccess, m))
-            {
-                return Err(command_error(Reason::NotAllowed, "unsupported runtime mode").into());
-            }
-            // Boxed: the peer dial and handshake would otherwise grow every command future (stack overflow in debug tests).
-            Box::pin(crate::mcp::remote_dispatch::ui_start_remote(
-                host,
-                &machine,
-                crate::mcp::remote_dispatch::UiStartRequest {
-                    client_request_id,
-                    title,
-                    model_selection,
-                    runtime_mode,
-                    cwd,
-                    text,
-                    workspace_strategy,
-                    project_id,
-                },
-            ))
-            .await
+            // Own boxed frame: this arm's locals would otherwise sit in execute_1's debug poll frame on
+            // every StartThread, and core::commands dedupe_tests merge_back_* overflowed the 2 MiB
+            // test-thread stack after the remote start landed (28c6dc57b6).
+            Box::pin(execute_remote_start(host, frame)).await
         }
         Command::StartThread {
             client_request_id,
@@ -3925,7 +3954,7 @@ async fn execute_2(host: &Host, frame: Command, arrived: tokio::time::Instant) -
             let status =
                 crate::worktree::restore::get_thread_workspace_status(host, &thread_id).await;
             Ok(CommandValue {
-                thread_workspace_status: Some(status),
+                thread_workspace_status: Some(Box::new(status)),
                 ..CommandValue::default()
             })
         }
@@ -4155,6 +4184,7 @@ async fn execute_2(host: &Host, frame: Command, arrived: tokio::time::Instant) -
                 force: force.unwrap_or(false),
                 delete_branch: delete_branch.unwrap_or(false),
                 delete_unsaved_branch: delete_unsaved_branch.unwrap_or(false),
+                cleanup: false,
                 pending: None,
             };
             let refuse = |code: Code, reason: &str, message: String| Refused {
@@ -4262,12 +4292,21 @@ async fn execute_2(host: &Host, frame: Command, arrived: tokio::time::Instant) -
             Reason::NotAvailable,
             "computer use permissions are not available on this host",
         )),
-        Command::CreatePhoneInvite { .. } | Command::CancelPhoneInvite { .. } => {
-            Err(Refused::passing(
+        // create_phone_invite runs before this match (its QR is never kept for a replay)
+        Command::CreatePhoneInvite { .. } => Err(Refused::passing(
+            Reason::NotAvailable,
+            "phones are not available on this host",
+        )),
+        Command::CancelPhoneInvite { invite_id, .. } => match host.inner.phones.get() {
+            None => Err(Refused::passing(
                 Reason::NotAvailable,
                 "phones are not available on this host",
-            ))
-        }
+            )),
+            Some(phones) => match phones.cancel_invite(&invite_id).await {
+                Ok(()) => Ok(CommandValue::default()),
+                Err(e) => Err(invite_refusal(e)),
+            },
+        },
         Command::AnswerPhonePairing {
             pairing_id, accept, ..
         } => match host.inner.phones.get() {
@@ -5455,7 +5494,7 @@ async fn execute_10(host: &Host, frame: Command, arrived: tokio::time::Instant) 
             };
             match host.inner.forge.git_run_action(input, thread_id).await {
                 Ok(result) => Ok(CommandValue {
-                    git_action: Some(result),
+                    git_action: Some(Box::new(result)),
                     ..Default::default()
                 }),
                 Err(err) => {
@@ -5680,9 +5719,9 @@ async fn project_frame(host: &Host, frame: &Command) -> Executed {
     .map_err(|e: Box<crate::projects::frames::Fail>| Refused::from(*e))?;
     let mut value = CommandValue::default();
     match answer {
-        FrameAnswer::Created(created) => value.project_created = Some(created),
+        FrameAnswer::Created(created) => value.project_created = Some(Box::new(created)),
         FrameAnswer::Project(project) => value.project = Some(project),
-        FrameAnswer::Opened(opened) => value.project_opened = Some(opened),
+        FrameAnswer::Opened(opened) => value.project_opened = Some(Box::new(opened)),
     }
     Ok(value)
 }
@@ -7509,81 +7548,79 @@ mod dedupe_tests {
         assert!(!entry(vec![file("a")]).matches(&start(None), &args));
     }
 
+    /// Debug async frames on the command path hold CommandValue by value about 180 times
+    /// (handle_merge_back_inner alone ~48 slots), so its size sets how deep merge_test and the
+    /// merge_back_* tests can go on the default 2 MiB test-thread stack (18ff42c6090 at 11,744 B
+    /// and the remote start at 11,488 B both overflowed). Box new large struct payloads instead of
+    /// raising this bound or the test stack.
     #[test]
-    fn simultaneous_merge_requests_join_or_conflict() {
-        run_merge_test("join");
+    fn command_value_stays_small_enough_for_the_debug_command_stack() {
+        let size = std::mem::size_of::<CommandValue>();
+        println!("CommandValue: {size} bytes");
+        assert!(
+            size <= 8_192,
+            "CommandValue grew to {size} bytes; box the new large Option<struct> field"
+        );
     }
 
-    #[test]
-    fn merge_caller_cancellation_preserves_acceptance() {
-        run_merge_test("cancel");
+    #[tokio::test]
+    async fn simultaneous_merge_requests_join_or_conflict() {
+        Box::pin(merge_test("join")).await;
     }
 
-    #[test]
-    fn merge_settlement_failure_remains_unknown() {
-        run_merge_test("settlement");
+    #[tokio::test]
+    async fn merge_caller_cancellation_preserves_acceptance() {
+        Box::pin(merge_test("cancel")).await;
     }
 
-    #[test]
-    fn merge_shutdown_aborts_paused_preparation() {
-        run_merge_test("shutdown");
+    #[tokio::test]
+    async fn merge_settlement_failure_remains_unknown() {
+        Box::pin(merge_test("settlement")).await;
     }
 
-    #[test]
-    fn merge_back_shutdown_bounded_admitting_reconciles_after_restart() {
-        run_merge_test("bounded");
+    #[tokio::test]
+    async fn merge_shutdown_aborts_paused_preparation() {
+        Box::pin(merge_test("shutdown")).await;
     }
 
-    #[test]
-    fn merge_back_caller_ends_after_admission_releases_receipt() {
-        run_merge_test("fence-ended");
+    #[tokio::test]
+    async fn merge_back_shutdown_bounded_admitting_reconciles_after_restart() {
+        Box::pin(merge_test("bounded")).await;
     }
 
-    #[test]
-    fn merge_back_stopping_caller_releases_receipt() {
-        run_merge_test("fence-stopping");
+    #[tokio::test]
+    async fn merge_back_caller_ends_after_admission_releases_receipt() {
+        Box::pin(merge_test("fence-ended")).await;
     }
 
-    #[test]
-    fn merge_back_replaced_caller_releases_receipt() {
-        run_merge_test("fence-replaced");
+    #[tokio::test]
+    async fn merge_back_stopping_caller_releases_receipt() {
+        Box::pin(merge_test("fence-stopping")).await;
     }
 
-    #[test]
-    fn merge_back_concurrent_caller_ending_releases_receipt() {
-        run_merge_test("fence-concurrent");
+    #[tokio::test]
+    async fn merge_back_replaced_caller_releases_receipt() {
+        Box::pin(merge_test("fence-replaced")).await;
     }
 
-    #[test]
-    fn merge_back_ended_caller_receipt_absent_after_restart() {
-        run_merge_test("fence-restart");
+    #[tokio::test]
+    async fn merge_back_concurrent_caller_ending_releases_receipt() {
+        Box::pin(merge_test("fence-concurrent")).await;
     }
 
-    #[test]
-    fn merge_back_self_caller_ends_before_actor_step() {
-        run_merge_test("fence-self");
+    #[tokio::test]
+    async fn merge_back_ended_caller_receipt_absent_after_restart() {
+        Box::pin(merge_test("fence-restart")).await;
     }
 
-    #[test]
-    fn merge_back_late_turn_started_keeps_stop_fence() {
-        run_merge_test("fence-late-start");
+    #[tokio::test]
+    async fn merge_back_self_caller_ends_before_actor_step() {
+        Box::pin(merge_test("fence-self")).await;
     }
 
-    /// merge_test drives the whole merge-back pipeline on one current-thread runtime; its debug-build
-    /// call depth is close to the 2 MiB test-thread stack, so it runs on its own 8 MiB thread.
-    fn run_merge_test(case: &'static str) {
-        std::thread::Builder::new()
-            .stack_size(8 << 20)
-            .spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("runtime")
-                    .block_on(Box::pin(merge_test(case)));
-            })
-            .expect("spawn merge test thread")
-            .join()
-            .expect("merge test panicked");
+    #[tokio::test]
+    async fn merge_back_late_turn_started_keeps_stop_fence() {
+        Box::pin(merge_test("fence-late-start")).await;
     }
 
     async fn merge_test(case: &str) {

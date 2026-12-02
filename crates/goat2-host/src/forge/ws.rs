@@ -36,6 +36,9 @@ pub fn map_forge_error(err: ForgeHostError) -> CommandError {
             details: None,
         },
         ForgeHostError::Unavailable(msg) => command_error(Reason::NotAvailable, msg),
+        ForgeHostError::RateLimited { .. } => {
+            command_error(Reason::NotAvailable, "forge rate limit reached".to_owned())
+        }
         ForgeHostError::Busy(msg) => CommandError {
             code: AgentSurfaceErrorCode::ResourceExhausted,
             reason: "busy".to_owned(),
@@ -346,7 +349,7 @@ pub async fn execute_read(
                 .map_err(map_forge_error)?;
             Ok(CommandValue {
                 pull_request: Some(summary),
-                pull_request_detail: detail,
+                pull_request_detail: detail.map(Box::new),
                 ..Default::default()
             })
         }
@@ -378,7 +381,7 @@ pub async fn execute_read(
                 .await
                 .map_err(map_forge_error)?;
             Ok(CommandValue {
-                thread_pull_request: Some(status),
+                thread_pull_request: Some(Box::new(status)),
                 ..Default::default()
             })
         }
