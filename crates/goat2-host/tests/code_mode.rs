@@ -110,6 +110,7 @@ async fn code_mode_end_to_end_approval_ephemeral_script_purge_resume_and_cli() {
     let thread_id = running
         .host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: "r1".into(),
@@ -338,6 +339,7 @@ return {{ providers: p.providers.length, updated: u }};"
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "resolve-1".into(),
             client_request_id: "resolve-cm-1".into(),
             thread_id: thread_id.clone(),
@@ -455,6 +457,7 @@ async fn start_code_mode_thread(
     let thread_id = running
         .host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: "r1".into(),
@@ -569,6 +572,7 @@ return { a, b };
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-1".into(),
             client_request_id: "resolve-p1-1-step0".into(),
             thread_id: thread_id.clone(),
@@ -851,6 +855,7 @@ return { p, t };
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-term".into(),
             client_request_id: "resolve-p1-2-term".into(),
             thread_id: thread_id.clone(),
@@ -967,6 +972,7 @@ async fn p1_6_sandbox_probe_failure_gates_exposure_and_surfaces_note() {
     // 2. Start a `claudeAgent` thread and obtain its MCP token.
     let thread_id = host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: "r-p1-6".into(),
@@ -1200,6 +1206,7 @@ async fn s3_02_code_cell_appearance_theme_approval_never_unlocks_provider_drain_
         .host
         .command(ClientFrame::StartThread {
             attachments: None,
+            context_records: None,
             machine: None,
             req_id: "r-s302-1".into(),
             client_request_id: "start-s302-1".into(),
@@ -1263,6 +1270,7 @@ async fn s3_02_code_cell_appearance_theme_approval_never_unlocks_provider_drain_
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-outer-session".into(),
             client_request_id: "res-outer-session-1".into(),
             thread_id: thread_id.clone(),
@@ -1338,6 +1346,7 @@ return { a, p, m };
     let bad_resolve = running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-step0-bad".into(),
             client_request_id: "res-step0-bad-1".into(),
             thread_id: thread_id.clone(),
@@ -1359,6 +1368,7 @@ return { a, p, m };
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-step0-ok".into(),
             client_request_id: "res-step0-ok-1".into(),
             thread_id: thread_id.clone(),
@@ -1406,6 +1416,7 @@ return { a, p, m };
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-step1-ok".into(),
             client_request_id: "res-step1-ok-1".into(),
             thread_id: thread_id.clone(),
@@ -1455,6 +1466,7 @@ return { a, p, m };
         .host
         .command(ClientFrame::StartThread {
             attachments: None,
+            context_records: None,
             machine: None,
             req_id: "r-s302-2".into(),
             client_request_id: "start-s302-2".into(),
@@ -1512,6 +1524,7 @@ return { a, p, m };
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-t2-ok".into(),
             client_request_id: "res-t2-ok-1".into(),
             thread_id: thread2_id.clone(),
@@ -1580,6 +1593,7 @@ async fn s3_02_code_cell_schedule_write_is_strictly_single_call_scoped_and_ignor
         .host
         .command(ClientFrame::StartThread {
             attachments: None,
+            context_records: None,
             machine: None,
             req_id: "r-s302-sched".into(),
             client_request_id: "start-s302-sched".into(),
@@ -1643,6 +1657,7 @@ async fn s3_02_code_cell_schedule_write_is_strictly_single_call_scoped_and_ignor
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-outer-sched".into(),
             client_request_id: "res-outer-sched-1".into(),
             thread_id: thread_id.clone(),
@@ -1714,6 +1729,7 @@ return { first: first.scheduledTaskId, second: second.scheduledTaskId };
     let bad_sched_res = running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-sched-bad".into(),
             client_request_id: "res-sched-bad-1".into(),
             thread_id: thread_id.clone(),
@@ -1732,6 +1748,7 @@ return { first: first.scheduledTaskId, second: second.scheduledTaskId };
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-sched-step0".into(),
             client_request_id: "res-sched-step0-1".into(),
             thread_id: thread_id.clone(),
@@ -1774,6 +1791,7 @@ return { first: first.scheduledTaskId, second: second.scheduledTaskId };
     running
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "res-sched-step1".into(),
             client_request_id: "res-sched-step1-1".into(),
             thread_id: thread_id.clone(),
@@ -1837,6 +1855,7 @@ async fn s3_01_host_plan_mode_blocks_writes_via_goat_run_and_goat_call_end_to_en
         .host
         .command(ClientFrame::StartThread {
             attachments: None,
+            context_records: None,
             machine: None,
             req_id: "r-s301".into(),
             client_request_id: "start-s301".into(),

@@ -71,6 +71,7 @@ async fn start_person_run(
 ) -> (ThreadId, Caller) {
     let id = host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: "r".into(),
@@ -136,6 +137,7 @@ async fn resolve_request(
     outcome: RequestOutcome,
 ) {
     host.command(ClientFrame::ResolveRequest {
+        machine: None,
         req_id: "r".into(),
         client_request_id: format!("resolve-{request_id}"),
         thread_id: thread_id.clone(),

@@ -2,7 +2,8 @@
 // to this file, so its typecheck never walks v1 internals (v1 needs its own compiler options); vite resolves it to
 // surfaces.ts, and tsconfig.v1.json checks that surfaces.ts implements exactly these declarations. Declarations only,
 // valid under both compiler setups.
-import type { ComponentType, HTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode, SVGProps } from "react";
+import type { ComponentType, HTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode, Ref, SVGProps } from "react";
+import type { El } from "../../../paper/parts";
 export type ComposerUploadItem = { id: string; type: "image" | "file"; name: string; mimeType: string; sizeBytes: number; previewUrl?: string; status: "uploading" | "ready" | "failed"; progress?: number; reason?: string; retryable?: boolean; snapShotContext?: import("../../../env.d.ts").DesktopSnapShotContext };
 export type ComposerUploads = { available: boolean; add: (files: File[]) => void; addSnapShot?: (result: Extract<import("../../../env.d.ts").DesktopSnapShotCaptureResult, { readonly ok: true }>) => void; remove: (id: string) => void; retry: (id: string) => void; clearSent: (sentAttachmentIds?: ReadonlyArray<string>) => void; items: ComposerUploadItem[]; attachments: import("@goat2/contracts-rs").ChatAttachmentInput[]; pending: boolean; hasFailed: boolean };
 export declare function useComposerAttachmentUploads(input: { threadId: string | null }): ComposerUploads;
@@ -69,6 +70,10 @@ export declare const RailAccountMenu: ComponentType<{
   readonly identity?: RailAccountIdentity | null | undefined;
   readonly platform?: string | undefined;
   readonly onOpen: (path: string) => void;
+}>;
+export declare const RailDestinationTooltip: ComponentType<{
+  readonly label: ReactNode;
+  readonly children: (props: El & { ref?: Ref<any>; "data-rail-hover-target"?: string }) => ReactNode;
 }>;
 /** Gap G11: the open thread's header breadcrumb (v1 ChatHeader.tsx:330-372, :421): the project middle-truncates within
  * half the row, the title takes the rest and ellipsizes before the window controls. */
@@ -458,6 +463,7 @@ export declare const V1I18n: ComponentType<{ readonly children: ReactNode }>;
 
 /** Subset of live client-local settings read/written by Settings > General modular sections. */
 export interface GeneralClientSettings {
+  readonly projectsSidebarEnabled?: boolean;
   readonly mathRenderingEnabled: boolean;
   readonly screenReaderAnnouncements: "status" | "messages" | "everything";
   readonly panelAnimationDurationMs: number;
@@ -477,8 +483,8 @@ export interface GeneralClientSettings {
   readonly browserRecordingShowMousePresses: boolean;
 }
 
-export declare const DEFAULT_GENERAL_CLIENT_SETTINGS: GeneralClientSettings;
-export declare function useGeneralClientSettings(): GeneralClientSettings;
+export declare const DEFAULT_GENERAL_CLIENT_SETTINGS: GeneralClientSettings & { readonly projectsSidebarEnabled: boolean };
+export declare function useGeneralClientSettings(): GeneralClientSettings & { readonly projectsSidebarEnabled: boolean };
 export declare function updateGeneralClientSettings(patch: Partial<GeneralClientSettings>): Promise<boolean>;
 export declare function useV1DiffHideTestFiles(): readonly [boolean, (next: boolean) => void];
 export declare function isValidBrowserSearchUrlTemplate(template: string): boolean;
@@ -934,7 +940,7 @@ export type V1ComposerChipInsertion =
   | { readonly type: "composer-mention"; readonly attrs: { readonly path: string; readonly pathKind: "file" | "directory"; readonly label: string; readonly source: string } }
   | { readonly type: "composer-skill"; readonly attrs: { readonly name: string; readonly label: string; readonly source: string } }
   | { readonly type: "composer-model"; readonly attrs: { readonly instanceId: string; readonly model: string; readonly label: string; readonly source: string } }
-  | { readonly type: "composer-tab"; readonly attrs: { readonly tabId: string; readonly title: string; readonly url: string; readonly source: string } }
+  | { readonly type: "composer-tab"; readonly attrs: { readonly tabId: string; readonly title: string; readonly url: string; readonly source: string; readonly isPullRequest?: boolean; readonly mentionId?: string } }
   | { readonly type: "composer-thread"; readonly attrs: { readonly threadId: string; readonly title: string; readonly source: string } }
   | { readonly type: "composer-app"; readonly attrs: { readonly bundleId: string; readonly name: string; readonly bundlePath?: string | undefined; readonly iconUrl?: string | undefined; readonly windowId: string; readonly windowTitle: string; readonly label: string; readonly source: string } }
   | { readonly type: "composer-capability"; readonly attrs: { readonly capability: "browser" | "computer-use"; readonly contextId: "capability_browser" | "capability_computer-use"; readonly label: "Browser" | "Computer"; readonly source: string } };
@@ -1004,12 +1010,16 @@ export interface V1ComposerEditorHandle {
   readonly insertText: (text: string) => void;
   readonly insertChips: (chips: ReadonlyArray<V1ComposerChipInsertion>) => void;
   readonly getValue: () => string;
+  readonly getContextRecords: () => import("@goat2/contracts-rs").ComposerContextRecord[];
   readonly setValue: (markdown: string, options?: { readonly focus?: "start" | "end" | false }) => void;
   readonly isCaretAtVisualEdge: (edge: "start" | "end") => boolean;
   readonly replaceTriggerWithChip: (trigger: V1ComposerTriggerMatch, chip: V1ComposerChipInsertion) => void;
   readonly replaceTriggerWithText: (trigger: V1ComposerTriggerMatch, text: string, options?: { readonly appendSpace?: boolean; readonly keepTriggerOpen?: boolean }) => void;
   readonly clearTrigger: (trigger: V1ComposerTriggerMatch) => void;
 }
+
+export declare function addComposerFolders(input: { readonly folders: ReadonlyArray<File>; readonly editor: V1ComposerEditorHandle | null | undefined; readonly remote?: boolean | undefined }): void;
+export declare function notifyFileAttachmentsUnavailable(): void;
 
 /** TipTap rich composer editor component (W5-S1/W5-S2/W5-S3). */
 export declare const V1ComposerEditor: import("react").ForwardRefExoticComponent<
@@ -1021,8 +1031,10 @@ export declare const V1ComposerEditor: import("react").ForwardRefExoticComponent
     readonly isRunning?: boolean;
     readonly enableInlineChips?: boolean;
     readonly largePastes?: ReadonlyArray<V1LargePasteChip>;
+    readonly contextRecords?: ReadonlyArray<import("@goat2/contracts-rs").ComposerContextRecord>;
     readonly className?: string;
     readonly onChange: (nextValue: string) => void;
+    readonly onContextRecordsChange?: (records: ReadonlyArray<import("@goat2/contracts-rs").ComposerContextRecord>) => void;
     readonly onSubmit: (options?: { readonly alternateModifier?: boolean }) => void;
     readonly onHistoryNavigate?: (direction: "backward" | "forward") => boolean;
     readonly onStash?: () => boolean;
@@ -1030,6 +1042,7 @@ export declare const V1ComposerEditor: import("react").ForwardRefExoticComponent
     readonly onRemoveLargePaste?: (id: string) => void;
     readonly onExpandLargePaste?: (id: string) => void;
     readonly onPasteFiles?: (files: ReadonlyArray<File>) => void;
+    readonly onPasteFolders?: ((folders: ReadonlyArray<File>) => void) | undefined;
     readonly onTriggerEvent?: (event: V1ComposerTriggerEditorEvent) => void;
     readonly onEditorKeyDown?: (event: KeyboardEvent) => boolean;
   } & import("react").RefAttributes<V1ComposerEditorHandle>
@@ -1122,13 +1135,23 @@ export declare function useV1ThreadComposerState(input: {
   readonly setDraft: (update: string | ((current: string) => string)) => void;
   readonly largePastes: ReadonlyArray<V1LargePasteChip>;
   readonly setLargePastes: (next: ReadonlyArray<V1LargePasteChip>) => void;
+  readonly contextRecords: ReadonlyArray<import("@goat2/contracts-rs").ComposerContextRecord>;
+  readonly setContextRecords: (next: ReadonlyArray<import("@goat2/contracts-rs").ComposerContextRecord>) => void;
   readonly hasContent: boolean;
   readonly handleLargePaste: (pastedText: string) => void;
   readonly removeLargePaste: (chipId: string) => void;
   readonly expandLargePaste: (chipId: string) => void;
   readonly buildSubmitPayload: (textOverride?: string) => string;
-  readonly snapshotForSend: () => { readonly text: string; readonly largePastes: ReadonlyArray<V1LargePasteChip> };
-  readonly restoreAfterFailedSend: (snapshot: { readonly text: string; readonly largePastes: ReadonlyArray<V1LargePasteChip> }) => void;
+  readonly snapshotForSend: () => {
+    readonly text: string;
+    readonly largePastes: ReadonlyArray<V1LargePasteChip>;
+    readonly contextRecords: ReadonlyArray<import("@goat2/contracts-rs").ComposerContextRecord>;
+  };
+  readonly restoreAfterFailedSend: (snapshot: {
+    readonly text: string;
+    readonly largePastes: ReadonlyArray<V1LargePasteChip>;
+    readonly contextRecords?: ReadonlyArray<import("@goat2/contracts-rs").ComposerContextRecord>;
+  }) => void;
   readonly clearAfterSend: (sentText: string, sentPastes?: ReadonlyArray<V1LargePasteChip>) => void;
   readonly recordSent: (prompt: string) => void;
   readonly navigateHistory: (direction: "backward" | "forward") => boolean;
@@ -1576,3 +1599,11 @@ export interface UpdateEverythingDialogProps {
 }
 export declare const ProviderUpdatesAction: ComponentType<ProviderUpdatesActionProps>;
 export declare const UpdateEverythingDialog: ComponentType<UpdateEverythingDialogProps>;
+
+export type SidebarRowLayout = "auto" | "two-line" | "one-line";
+export declare const DEFAULT_SIDEBAR_ROW_LAYOUT: SidebarRowLayout;
+export declare const SIDEBAR_ROW_LAYOUT_STORAGE_KEY: string;
+export declare function getSidebarRowLayout(): SidebarRowLayout;
+export declare function setSidebarRowLayout(layout: SidebarRowLayout): void;
+export declare function useSidebarRowLayout(): SidebarRowLayout;
+export declare function resolveSidebarRowVariant(section: "priority" | "pinned" | "active" | "settled" | "snoozed", parentVariant: "card" | "slim" | undefined, layout: SidebarRowLayout): "card" | "slim";

@@ -33,6 +33,7 @@ pub(crate) struct RebuiltInput {
     pub thread_id: ThreadId,
     pub text: String,
     pub attachments: Vec<ChatAttachment>,
+    pub context_records: Vec<goat2_contracts::ComposerContextRecord>,
     pub first_input: bool,
     /// The thread's project (thread.created): a resent start_thread that names another project
     /// is not this start.
@@ -63,6 +64,7 @@ impl DedupeEntry {
                     thread_id,
                     text,
                     attachments,
+                    context_records,
                     ..
                 } => {
                     *thread_id == rebuilt.thread_id
@@ -71,12 +73,15 @@ impl DedupeEntry {
                             attachments.as_deref().unwrap_or(&[]),
                             &rebuilt.attachments,
                         )
+                        && context_records.as_deref().unwrap_or(&[])
+                            == rebuilt.context_records.as_slice()
                 }
                 // C5-36: a resent start with other attachments is not this start (review P1)
                 Command::StartThread {
                     text,
                     project_id,
                     attachments,
+                    context_records,
                     ..
                 } => {
                     rebuilt.first_input
@@ -86,6 +91,8 @@ impl DedupeEntry {
                             attachments.as_deref().unwrap_or(&[]),
                             &rebuilt.attachments,
                         )
+                        && context_records.as_deref().unwrap_or(&[])
+                            == rebuilt.context_records.as_slice()
                 }
                 _ => false,
             };
@@ -1187,7 +1194,7 @@ async fn handle_read_command(host: &Host, key: String, frame: Command) -> Comman
         crate::api::WsHost::reserve_read(host, &key, dedupe_args(&frame)).await?;
         let status = crate::worktree::restore::get_thread_workspace_status(host, thread_id).await;
         return Ok(CommandValue {
-            thread_workspace_status: Some(status),
+            thread_workspace_status: Some(Box::new(status)),
             ..CommandValue::default()
         });
     }
@@ -1229,6 +1236,54 @@ fn reserve_remote_start(host: &Host, key: &str, args: &serde_json::Value) {
             rerun: true,
         },
     );
+}
+
+/// A person's send, stop or answer naming another mesh machine (kept out of
+/// [handle_merge_back_inner]'s frame: its tests run close to the debug stack limit).
+#[inline(never)]
+fn is_remote_control(host: &Host, frame: &Command) -> bool {
+    match frame {
+        Command::SendInput {
+            machine: Some(machine),
+            ..
+        }
+        | Command::StopThread {
+            machine: Some(machine),
+            ..
+        }
+        | Command::ResolveRequest {
+            machine: Some(machine),
+            ..
+        } => crate::mcp::remote_dispatch::resolve_target_machine(host, machine).is_some(),
+        _ => false,
+    }
+}
+
+/// Forwards a person's command to the machine it names (see [is_remote_control]).
+async fn remote_control_command(
+    host: &Host,
+    frame: Command,
+) -> Result<crate::api::CommandValue, Refused> {
+    let machine = match &frame {
+        Command::SendInput {
+            machine: Some(machine),
+            ..
+        }
+        | Command::StopThread {
+            machine: Some(machine),
+            ..
+        }
+        | Command::ResolveRequest {
+            machine: Some(machine),
+            ..
+        } => machine.clone(),
+        _ => {
+            return Err(command_error(Reason::InvalidRequest, "not a remote command").into());
+        }
+    };
+    crate::mcp::remote_dispatch::ui_thread_control(host, &machine, frame)
+        .await
+        .map_err(Refused::passing_error)
 }
 
 async fn handle_merge_back_inner(
@@ -1583,9 +1638,11 @@ async fn handle_merge_back_inner(
         return reply;
     }
     // External work runs outside the lock so other commands can proceed.
-    let unlocked = matches!(
-        frame,
-        Command::SearchAcpRegistry { .. }
+    let remote_control = is_remote_control(host, &frame);
+    let unlocked = remote_control
+        || matches!(
+            frame,
+            Command::SearchAcpRegistry { .. }
             | Command::PrepareAcpRegistryAgent { .. }
             | Command::RescanGlobalSkills { .. }
             | Command::TerminalOpenTui { .. }
@@ -1603,13 +1660,15 @@ async fn handle_merge_back_inner(
             | Command::GitCreateBranch { .. }
             | Command::GitCheckoutBranch { .. }
             | Command::GitDeleteBranch { .. }
+            | Command::LinkThreadPullRequest { .. }
+            | Command::UnlinkThreadPullRequest { .. }
             | Command::RunStorageCleanup { .. }
             | Command::RespondWorktreeCleanupPreview { .. }
             // Pen 2 remote machine open/interest may dial a remote peer: never under the command lock.
             | Command::OpenMachine { .. }
             | Command::SetMachineInterest { .. }
             | Command::StartThread { machine: Some(_), .. }
-    );
+        );
     let (guard, answered) = if alongside {
         // Not registered: the first call's entry stays the one repeats see.
         drop(guard);
@@ -1642,17 +1701,18 @@ async fn handle_merge_back_inner(
         host,
         key: &key,
         answered,
-        unknown_on_drop: matches!(
-            frame,
-            Command::GitRunAction { .. }
-                | Command::GitCreateBranch { .. }
-                | Command::GitCheckoutBranch { .. }
-                | Command::GitDeleteBranch { .. }
-                | Command::StartThread {
-                    machine: Some(_),
-                    ..
-                }
-        ),
+        unknown_on_drop: remote_control
+            || matches!(
+                frame,
+                Command::GitRunAction { .. }
+                    | Command::GitCreateBranch { .. }
+                    | Command::GitCheckoutBranch { .. }
+                    | Command::GitDeleteBranch { .. }
+                    | Command::StartThread {
+                        machine: Some(_),
+                        ..
+                    }
+            ),
     };
     // A file save's cached reply keeps no path; a replay rebuilds it from the retry's own arguments
     // (lane C review on be147f7).
@@ -1674,11 +1734,15 @@ async fn handle_merge_back_inner(
     );
     // MCP thread.send_attachments: the person's send_input arm, with the calling run checked by the
     // thread's actor when it admits the input (see [send_with_attachments]).
-    let executed = match caller_run {
-        Some(caller) if matches!(frame, Command::SendInput { .. }) => {
-            Box::pin(execute_send_for(host, frame, caller)).await
+    let executed = if remote_control && caller_run.is_none() {
+        Box::pin(remote_control_command(host, frame)).await
+    } else {
+        match caller_run {
+            Some(caller) if matches!(frame, Command::SendInput { .. }) => {
+                Box::pin(execute_send_for(host, frame, caller)).await
+            }
+            _ => execute(host, frame, arrived, conn_id, conn_alive.as_ref()).await,
         }
-        _ => execute(host, frame, arrived, conn_id, conn_alive.as_ref()).await,
     };
     let _guard = match guard {
         Some(guard) => guard,
@@ -2182,15 +2246,21 @@ async fn send_input(host: &Host, thread_id: &ThreadId, input: NewInput) -> Execu
 /// thread) the input is the system's, and the thread's actor admits it only while that run is
 /// still its running run: the MCP caller cannot hold its run fence across this send, because that
 /// actor takes the fence to end the run (MB-FENCE).
+#[allow(clippy::too_many_arguments)]
 async fn send_with_attachments(
     host: &Host,
     thread_id: ThreadId,
     text: String,
     mode: goat2_contracts::InputMode,
     attachments: Vec<ChatAttachment>,
+    context_records: Vec<goat2_contracts::ComposerContextRecord>,
     client_request_id: String,
     caller_run: Option<CallerRun>,
 ) -> Executed {
+    // Validate structured composer context records before persisting, binding, or enqueueing.
+    if let Err(msg) = goat2_contracts::validate_composer_context_records(&context_records) {
+        return Err(command_error(Reason::InvalidRequest, msg).into());
+    }
     // Before anything is marked sent: refuse writes onto an archived bot's session thread.
     if crate::bot::registry::bot_of_thread(host, &thread_id)
         .is_some_and(|b| b.archived_at.is_some())
@@ -2256,6 +2326,7 @@ async fn send_with_attachments(
             target_boundary: None,
             text,
             attachments,
+            context_records,
             mode: Some(mode),
             client_request_id,
         },
@@ -2290,6 +2361,7 @@ async fn execute_send_for(host: &Host, frame: Command, caller_run: CallerRun) ->
         mode,
         attachments,
         workspace_strategy,
+        context_records,
         ..
     } = frame
     else {
@@ -2308,6 +2380,7 @@ async fn execute_send_for(host: &Host, frame: Command, caller_run: CallerRun) ->
         text,
         mode,
         attachments.unwrap_or_default(),
+        context_records.unwrap_or_default(),
         client_request_id,
         Some(caller_run),
     )
@@ -2525,6 +2598,7 @@ async fn merge_back(host: &Host, frame: Command, caller_run: Option<CallerRun>) 
         creation_source: None,
         text: summary,
         attachments: vec![],
+        context_records: vec![],
         mode: Some(InputMode::Followup),
         client_request_id: client_request_id.clone(),
         kind: Some(InputKind::MergeBack),
@@ -2701,6 +2775,8 @@ fn execute_part(frame: &Command) -> u8 {
         | Command::CreateAssetUrl { .. }
         | Command::NativeAppIconUrl { .. }
         | Command::CreateProject { .. }
+        | Command::CloneProject { .. }
+        | Command::CancelProjectClone { .. }
         | Command::DeleteProject { .. }
         | Command::GetTurnItem { .. }
         | Command::HandoffWorktree { .. }
@@ -2723,6 +2799,7 @@ fn execute_part(frame: &Command) -> u8 {
         | Command::SubscribeSettings { .. }
         | Command::SubscribeUsage { .. }
         | Command::QueryUsage { .. }
+        | Command::SubscribeProjectClones { .. }
         | Command::SubscribeProjects { .. }
         | Command::SubscribeHostStatus { .. }
         | Command::SubscribeMemory { .. }
@@ -2753,6 +2830,8 @@ fn execute_part(frame: &Command) -> u8 {
         | Command::ForgeProviders { .. }
         | Command::PullRequestGet { .. }
         | Command::ThreadPullRequest { .. }
+        | Command::LinkThreadPullRequest { .. }
+        | Command::UnlinkThreadPullRequest { .. }
         | Command::SubscribePullRequest { .. }
         | Command::SearchThreads { .. }
         | Command::SubscribeTerminal { .. }
@@ -3470,6 +3549,67 @@ async fn execute_0(host: &Host, frame: Command, arrived: tokio::time::Instant) -
     }
 }
 
+/// The remote branch of execute_1's StartThread (person-origin start on another machine).
+#[inline(never)]
+async fn execute_remote_start(host: &Host, frame: Command) -> Executed {
+    let Command::StartThread {
+        machine: Some(machine),
+        client_request_id,
+        kind,
+        title,
+        bot_id,
+        parent,
+        side_chat_of,
+        model_selection,
+        runtime_mode,
+        cwd,
+        text,
+        attachments,
+        mode,
+        workspace_strategy,
+        project_id,
+        ..
+    } = frame
+    else {
+        return Err(command_error(Reason::InvalidRequest, "not a remote thread start").into());
+    };
+    if kind != ThreadKind::User
+        || bot_id.is_some()
+        || parent.is_some()
+        || side_chat_of.is_some()
+        || attachments.as_ref().is_some_and(|a| !a.is_empty())
+        || mode.is_some()
+    {
+        return Err(
+            command_error(Reason::InvalidRequest, "unsupported remote start options").into(),
+        );
+    }
+    let model_selection = model_selection
+        .ok_or_else(|| command_error(Reason::InvalidRequest, "modelSelection is required"))?;
+    if runtime_mode
+        .as_ref()
+        .is_some_and(|m| crate::bot::routing::exceeds(&RuntimeMode::FullAccess, m))
+    {
+        return Err(command_error(Reason::NotAllowed, "unsupported runtime mode").into());
+    }
+    // Boxed: the peer dial and handshake would otherwise grow every command future (stack overflow in debug tests).
+    Box::pin(crate::mcp::remote_dispatch::ui_start_remote(
+        host,
+        &machine,
+        crate::mcp::remote_dispatch::UiStartRequest {
+            client_request_id,
+            title,
+            model_selection,
+            runtime_mode,
+            cwd,
+            text,
+            workspace_strategy,
+            project_id,
+        },
+    ))
+    .await
+}
+
 #[allow(unused_variables)]
 async fn execute_1(
     host: &Host,
@@ -3561,62 +3701,13 @@ async fn execute_1(
                 )),
             }
         }
-        Command::StartThread {
-            machine: Some(machine),
-            client_request_id,
-            kind,
-            title,
-            bot_id,
-            parent,
-            side_chat_of,
-            model_selection,
-            runtime_mode,
-            cwd,
-            text,
-            attachments,
-            mode,
-            workspace_strategy,
-            project_id,
-            ..
+        frame @ Command::StartThread {
+            machine: Some(_), ..
         } => {
-            if kind != ThreadKind::User
-                || bot_id.is_some()
-                || parent.is_some()
-                || side_chat_of.is_some()
-                || attachments.as_ref().is_some_and(|a| !a.is_empty())
-                || mode.is_some()
-            {
-                return Err(command_error(
-                    Reason::InvalidRequest,
-                    "unsupported remote start options",
-                )
-                .into());
-            }
-            let model_selection = model_selection.ok_or_else(|| {
-                command_error(Reason::InvalidRequest, "modelSelection is required")
-            })?;
-            if runtime_mode
-                .as_ref()
-                .is_some_and(|m| crate::bot::routing::exceeds(&RuntimeMode::FullAccess, m))
-            {
-                return Err(command_error(Reason::NotAllowed, "unsupported runtime mode").into());
-            }
-            // Boxed: the peer dial and handshake would otherwise grow every command future (stack overflow in debug tests).
-            Box::pin(crate::mcp::remote_dispatch::ui_start_remote(
-                host,
-                &machine,
-                crate::mcp::remote_dispatch::UiStartRequest {
-                    client_request_id,
-                    title,
-                    model_selection,
-                    runtime_mode,
-                    cwd,
-                    text,
-                    workspace_strategy,
-                    project_id,
-                },
-            ))
-            .await
+            // Own boxed frame: this arm's locals would otherwise sit in execute_1's debug poll frame on
+            // every StartThread, and core::commands dedupe_tests merge_back_* overflowed the 2 MiB
+            // test-thread stack after the remote start landed (28c6dc57b6).
+            Box::pin(execute_remote_start(host, frame)).await
         }
         Command::StartThread {
             client_request_id,
@@ -3632,8 +3723,15 @@ async fn execute_1(
             workspace_strategy,
             project_id,
             attachments,
+            context_records,
             ..
         } => {
+            // S4-03: validate structured composer context records before creating the thread or
+            // resolving attachments.
+            let context_records = context_records.unwrap_or_default();
+            if let Err(msg) = goat2_contracts::validate_composer_context_records(&context_records) {
+                return Err(command_error(Reason::InvalidRequest, msg).into());
+            }
             // C5-36: the first message's attachments are draft uploads no thread bound yet,
             // checked before the thread is made; bound to it right before its first input.
             let mut attachments = attachments.unwrap_or_default();
@@ -3786,10 +3884,18 @@ async fn execute_1(
             if let Some(parent) = &parent_ref {
                 record_child_started(host, parent, &card.id, text.clone().unwrap_or_default())?;
             }
-            // A first message is its text, its attachments or both.
+            // A first message is its text, its attachments, its context records, or any combination.
             let text = match text {
-                Some(text) if !text.trim().is_empty() || !attachments.is_empty() => Some(text),
-                None if !attachments.is_empty() => Some(String::new()),
+                Some(text)
+                    if !text.trim().is_empty()
+                        || !attachments.is_empty()
+                        || !context_records.is_empty() =>
+                {
+                    Some(text)
+                }
+                None if !attachments.is_empty() || !context_records.is_empty() => {
+                    Some(String::new())
+                }
                 _ => None,
             };
             let mut bound = (Vec::new(), 0);
@@ -3827,6 +3933,7 @@ async fn execute_1(
                         target_boundary: None,
                         text,
                         attachments,
+                        context_records,
                         mode: None,
                         client_request_id,
                     },
@@ -3894,7 +4001,7 @@ async fn execute_2(host: &Host, frame: Command, arrived: tokio::time::Instant) -
             let status =
                 crate::worktree::restore::get_thread_workspace_status(host, &thread_id).await;
             Ok(CommandValue {
-                thread_workspace_status: Some(status),
+                thread_workspace_status: Some(Box::new(status)),
                 ..CommandValue::default()
             })
         }
@@ -4348,8 +4455,13 @@ async fn execute_3(host: &Host, frame: Command, arrived: tokio::time::Instant) -
             mode,
             attachments,
             workspace_strategy,
+            context_records,
             ..
         } => {
+            let context_records = context_records.unwrap_or_default();
+            if let Err(msg) = goat2_contracts::validate_composer_context_records(&context_records) {
+                return Err(command_error(Reason::InvalidRequest, msg).into());
+            }
             if crate::bot::registry::bot_of_thread(host, &thread_id)
                 .is_some_and(|b| b.archived_at.is_some())
             {
@@ -4413,6 +4525,7 @@ async fn execute_3(host: &Host, frame: Command, arrived: tokio::time::Instant) -
                 text,
                 mode,
                 attachments.unwrap_or_default(),
+                context_records,
                 client_request_id,
                 None,
             )
@@ -5125,6 +5238,35 @@ async fn execute_8(host: &Host, frame: Command, arrived: tokio::time::Instant) -
             ask(host, &thread_id, Msg::RetryPreparation).await?;
             Ok(thread_value(&thread_id))
         }
+        Command::CloneProject {
+            client_request_id,
+            remote_url,
+            destination_path,
+            title,
+            protocol,
+            ..
+        } => {
+            let started = host
+                .start_project_clone(crate::projects::StartProjectCloneRequest {
+                    client_request_id,
+                    remote_url,
+                    destination_path,
+                    title,
+                    protocol,
+                })
+                .map_err(Refused::from)?;
+            Ok(CommandValue {
+                project_clone_started: Some(started),
+                ..Default::default()
+            })
+        }
+        Command::CancelProjectClone { clone_id, .. } => {
+            let action = host.cancel_project_clone(&clone_id).await;
+            Ok(CommandValue {
+                project_clone_action: Some(action),
+                ..Default::default()
+            })
+        }
         Command::ChangeThreadWorkspace { .. } | Command::HandoffWorktree { .. } => {
             Err(Refused::passing(
                 Reason::NotAvailable,
@@ -5434,7 +5576,7 @@ async fn execute_10(host: &Host, frame: Command, arrived: tokio::time::Instant) 
             };
             match host.inner.forge.git_run_action(input, thread_id).await {
                 Ok(result) => Ok(CommandValue {
-                    git_action: Some(result),
+                    git_action: Some(Box::new(result)),
                     ..Default::default()
                 }),
                 Err(err) => {
@@ -5580,6 +5722,120 @@ async fn execute_10(host: &Host, frame: Command, arrived: tokio::time::Instant) 
                 }
             }
         }
+        Command::LinkThreadPullRequest {
+            thread_id,
+            pull_request,
+            url,
+            ..
+        } => {
+            if let Some(ref raw_url) = url
+                && !goat2_contracts::valid_pr_url(raw_url, &pull_request)
+            {
+                return Err(Refused::passing(
+                    Reason::InvalidRequest,
+                    "invalid pull request url",
+                ));
+            }
+            let Some(card) = host.inner.store.card(&thread_id) else {
+                return Err(Refused::passing(Reason::ThreadNotFound, "no such thread"));
+            };
+            if card.archived_at.is_some() {
+                return Err(Refused::passing(Reason::NotAllowed, "thread is archived"));
+            }
+            let Some(forge) = crate::api::WsHost::forge(host) else {
+                return Err(Refused::passing(
+                    Reason::NotAvailable,
+                    "forge is not available on this host",
+                ));
+            };
+            let thread_cwd = crate::forge::ws::thread_cwd_for_card(&card);
+            let enriched = if forge.serves_forge()
+                && let Some(cwd) = thread_cwd.clone()
+            {
+                forge
+                    .pull_request_get(cwd, pull_request.clone(), false, false)
+                    .await
+                    .ok()
+                    .map(|(summary, _)| summary)
+            } else {
+                None
+            };
+            let summary = enriched.unwrap_or_else(|| {
+                let fallback_url = url
+                    .filter(|u| goat2_contracts::valid_pr_url(u, &pull_request))
+                    .unwrap_or_else(|| {
+                        format!(
+                            "https://{}/{}/pull/{}",
+                            pull_request.host,
+                            pull_request.repository,
+                            pull_request.number.get()
+                        )
+                    });
+                goat2_contracts::PullRequestSummary {
+                    host: pull_request.host,
+                    repository: pull_request.repository,
+                    number: pull_request.number,
+                    url: fallback_url,
+                    state: goat2_contracts::PullRequestState::Open,
+                    title: format!("#{}", pull_request.number.get()),
+                    head_branch: String::new(),
+                    base_branch: String::new(),
+                    is_draft: false,
+                    updated_at: None,
+                    synced_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    author: None,
+                    additions: None,
+                    deletions: None,
+                    changed_files: None,
+                    review_decision: None,
+                    checks_state: None,
+                    mergeability: None,
+                    rebase_required: None,
+                }
+            });
+            forge.link_thread_pr(
+                thread_id.clone(),
+                thread_cwd.clone().unwrap_or_default(),
+                summary,
+            );
+            let status = forge
+                .thread_pull_request(&thread_id, thread_cwd, false)
+                .await
+                .map_err(crate::forge::ws::map_forge_error)?;
+            Ok(CommandValue {
+                thread_pull_request: Some(Box::new(status)),
+                ..Default::default()
+            })
+        }
+        Command::UnlinkThreadPullRequest {
+            thread_id,
+            pull_request,
+            ..
+        } => {
+            let Some(card) = host.inner.store.card(&thread_id) else {
+                return Err(Refused::passing(Reason::ThreadNotFound, "no such thread"));
+            };
+            if card.archived_at.is_some() {
+                return Err(Refused::passing(Reason::NotAllowed, "thread is archived"));
+            }
+            let Some(forge) = crate::api::WsHost::forge(host) else {
+                return Err(Refused::passing(
+                    Reason::NotAvailable,
+                    "forge is not available on this host",
+                ));
+            };
+            let thread_cwd = crate::forge::ws::thread_cwd_for_card(&card);
+            forge.unlink_thread_pr(&thread_id, &pull_request);
+            let status = forge
+                .thread_pull_request(&thread_id, thread_cwd, false)
+                .await
+                .map_err(crate::forge::ws::map_forge_error)?;
+            Ok(CommandValue {
+                thread_pull_request: Some(Box::new(status)),
+                ..Default::default()
+            })
+        }
         _ => Err(command_error(Reason::InvalidRequest, "not a command frame").into()),
     }
 }
@@ -5659,9 +5915,9 @@ async fn project_frame(host: &Host, frame: &Command) -> Executed {
     .map_err(|e: Box<crate::projects::frames::Fail>| Refused::from(*e))?;
     let mut value = CommandValue::default();
     match answer {
-        FrameAnswer::Created(created) => value.project_created = Some(created),
+        FrameAnswer::Created(created) => value.project_created = Some(Box::new(created)),
         FrameAnswer::Project(project) => value.project = Some(project),
-        FrameAnswer::Opened(opened) => value.project_opened = Some(opened),
+        FrameAnswer::Opened(opened) => value.project_opened = Some(Box::new(opened)),
     }
     Ok(value)
 }
@@ -6524,6 +6780,7 @@ pub(crate) async fn rebuild_dedupe(host: &Host) {
                             thread_id: id.clone(),
                             text: input.text,
                             attachments: input.attachments,
+                            context_records: input.context_records,
                             first_input,
                             project_id: project_id.clone(),
                         };
@@ -6619,6 +6876,9 @@ impl WsHost for Host {
             .into_iter()
             .find(|(nid, _, _)| nid == pen_node_id)
             .map(|(_, dev, _)| dev)
+    }
+    fn peer_dialer(&self) -> Option<Arc<dyn crate::mcp::remote_dispatch::PeerDialer>> {
+        self.inner.remote_dispatch.current_dialer()
     }
     fn files_internal_dir(&self) -> Option<std::path::PathBuf> {
         Some(self.inner.opts.data_dir.clone())
@@ -6769,6 +7029,24 @@ impl WsHost for Host {
             Ok(projects) => Ok(projects.subscribe()),
             Err(reason) => Err(reason.clone()),
         }
+    }
+
+    fn watch_project_clones(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Vec<goat2_contracts::ProjectCloneSnapshot>>> {
+        Some(Host::watch_project_clones(self))
+    }
+    fn start_project_clone(
+        &self,
+        req: crate::projects::StartProjectCloneRequest,
+    ) -> Result<goat2_contracts::ProjectCloneStarted, Box<goat2_contracts::CommandError>> {
+        Host::start_project_clone(self, req)
+    }
+    async fn cancel_project_clone(
+        &self,
+        id: &str,
+    ) -> Option<goat2_contracts::ProjectCloneActionResult> {
+        Some(Host::cancel_project_clone(self, id).await)
     }
 
     fn watch_settings(
@@ -7452,6 +7730,7 @@ mod dedupe_tests {
                 thread_id: "t".into(),
                 text: "hi".into(),
                 attachments: files,
+                context_records: Vec::new(),
                 first_input: true,
                 project_id: None,
             }),
@@ -7473,6 +7752,21 @@ mod dedupe_tests {
         assert!(entry(vec![file("a")]).matches(&start(Some(vec![file("a")])), &args));
         assert!(!entry(vec![file("a")]).matches(&start(Some(vec![file("b")])), &args));
         assert!(!entry(vec![file("a")]).matches(&start(None), &args));
+    }
+
+    /// Debug async frames on the command path hold CommandValue by value about 180 times
+    /// (handle_merge_back_inner alone ~48 slots), so its size sets how deep merge_test and the
+    /// merge_back_* tests can go on the default 2 MiB test-thread stack (18ff42c6090 at 11,744 B
+    /// and the remote start at 11,488 B both overflowed). Box new large struct payloads instead of
+    /// raising this bound or the test stack.
+    #[test]
+    fn command_value_stays_small_enough_for_the_debug_command_stack() {
+        let size = std::mem::size_of::<CommandValue>();
+        println!("CommandValue: {size} bytes");
+        assert!(
+            size <= 8_192,
+            "CommandValue grew to {size} bytes; box the new large Option<struct> field"
+        );
     }
 
     #[tokio::test]
@@ -8374,6 +8668,7 @@ mod dedupe_tests {
                 thread_id: thread_id.clone(),
                 text: "hello".into(),
                 attachments: Vec::new(),
+                context_records: Vec::new(),
                 first_input: true,
                 project_id: None,
             }),
@@ -8385,6 +8680,7 @@ mod dedupe_tests {
             rerun: false,
         };
         let same_send = Command::SendInput {
+            machine: None,
             req_id: "r1".into(),
             client_request_id: "c1".into(),
             thread_id: thread_id.clone(),
@@ -8392,8 +8688,10 @@ mod dedupe_tests {
             mode: goat2_contracts::InputMode::Followup,
             attachments: None,
             workspace_strategy: None,
+            context_records: None,
         };
         let diff_text = Command::SendInput {
+            machine: None,
             req_id: "r2".into(),
             client_request_id: "c1".into(),
             thread_id: thread_id.clone(),
@@ -8401,8 +8699,10 @@ mod dedupe_tests {
             mode: goat2_contracts::InputMode::Followup,
             attachments: None,
             workspace_strategy: None,
+            context_records: None,
         };
         let diff_cmd = Command::StopThread {
+            machine: None,
             req_id: "r3".into(),
             client_request_id: "c1".into(),
             thread_id: thread_id.clone(),
@@ -8568,6 +8868,7 @@ mod dedupe_tests {
         //    reasoning effort and drops source-only options.
         let started_id = host
             .command(ClientFrame::StartThread {
+                context_records: None,
                 attachments: None,
                 machine: None,
                 req_id: "r".into(),
@@ -8690,6 +8991,7 @@ mod dedupe_tests {
         // 3. Unstarted thread cross-provider move also sanitizes incompatible options.
         let unstarted_id = host
             .command(ClientFrame::StartThread {
+                context_records: None,
                 attachments: None,
                 machine: None,
                 req_id: "r".into(),

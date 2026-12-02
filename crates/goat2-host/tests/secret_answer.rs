@@ -104,6 +104,7 @@ async fn start_running_thread(h: &Harness, title: &str) -> (ThreadId, Caller) {
     let reply = h
         .host
         .command(ClientFrame::StartThread {
+            context_records: None,
             req_id: format!("req-{title}"),
             client_request_id: format!("start-{title}"),
             project_id: None,
@@ -819,6 +820,9 @@ async fn refusals_expiry_run_end_and_drop_cleanup_work_deterministically() {
         .append(
             &thread_id,
             vec![LogEvent::RequestOpened(RequestOpened {
+                response_mode: None,
+                restart_questions: None,
+                resumed_after_restart: None,
                 computer_use_app: None,
                 opened_at: None,
                 request_id: idle_req_id.clone(),
@@ -1092,6 +1096,9 @@ async fn p1_1_ended_runtime_run_rejects_answer_even_while_fold_active_run_remain
                     engine_ref: None,
                 }),
                 LogEvent::RequestOpened(RequestOpened {
+                    response_mode: None,
+                    restart_questions: None,
+                    resumed_after_restart: None,
                     computer_use_app: None,
                     opened_at: None,
                     request_id: req_id.clone(),
@@ -1256,6 +1263,8 @@ async fn p1_2_host_restart_closes_open_secret_cards_and_rejects_under_new_run() 
     let (mut live2, _) = host2.watch_thread(&thread_id);
     host2
         .command(ClientFrame::SendInput {
+            machine: None,
+            context_records: None,
             req_id: "post-restart-send".into(),
             client_request_id: "post-restart-input".into(),
             thread_id: thread_id.clone(),

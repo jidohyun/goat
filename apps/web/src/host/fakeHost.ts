@@ -236,6 +236,7 @@ export class FakeHost implements Transport {
   // rerun: a state-free command (handoff_take_over) reserves its key for conflict checks but is never replayed.
   private results = new Map<string, { args: string; result: Omit<CommandResult, "reqId">; rerun?: boolean }>();
   private checkpointUndo = new Map<string, { readonly turn: number }>();
+  private linkedPullRequests = new Map<string, Array<import("@goat2/contracts-rs").PullRequestSummary>>();
   private terminalOpens = new Map<string, { args: string; result: Omit<CommandResult, "reqId"> }>();
   /** P3-T TUI hand-off: the TUI terminal holding each thread's session (released when it ends or is closed). */
   private tuiTerminals = new Map<string, string>();
@@ -879,6 +880,9 @@ export class FakeHost implements Transport {
         this.emit({ type: "fleet", subId: frame.subId, snapshot: this.fleetSnapshot() });
         return;
       }
+      case "subscribe_project_clones":
+        this.emit({ type: "error", subId: frame.subId, code: "not_available", message: "Project cloning is not available yet." });
+        return;
       case "subscribe_projects":
         if (this.world.projectsRefused !== undefined) {
           this.emit({ type: "error", subId: frame.subId, code: "not_available", message: this.world.projectsRefused });
@@ -1240,6 +1244,9 @@ export class FakeHost implements Transport {
   private run(frame: Exclude<FakeCommandFrame, { type: "terminal_open" | "workspace_list_entries" | "workspace_read_file" | "workspace_write_file" | "workspace_asset_url" | "workspace_git_status" }>): Omit<CommandResult, "reqId"> {
     const now = this.opts.now();
     switch (frame.type) {
+      case "clone_project":
+      case "cancel_project_clone":
+        return this.fail("not_available", "Project cloning is not available yet.");
       // Answered before dispatch (fleet updater / SSH prepare RPCs); unreachable here.
       case "fleet_update_check":
       case "fleet_update_apply":
@@ -1358,6 +1365,71 @@ export class FakeHost implements Transport {
       case "forget_machine":
       case "trust_machine":
         return this.fail("not_available", "Remote machines are not available in this demo.");
+      case "link_thread_pull_request": {
+        const t = this.world.threads[frame.threadId];
+        if (!t) return this.fail("thread_not_found", "No such thread.");
+        const existing = this.linkedPullRequests.get(frame.threadId) ?? [];
+        const matches = (entry: import("@goat2/contracts-rs").PullRequestSummary) =>
+          entry.host.toLowerCase() === frame.pullRequest.host.toLowerCase() &&
+          entry.repository.toLowerCase() === frame.pullRequest.repository.toLowerCase() &&
+          entry.number === frame.pullRequest.number;
+        const already = existing.find(matches);
+        const summary: import("@goat2/contracts-rs").PullRequestSummary = already ?? {
+          host: frame.pullRequest.host,
+          repository: frame.pullRequest.repository,
+          number: frame.pullRequest.number,
+          url:
+            frame.url ??
+            `https://${frame.pullRequest.host}/${frame.pullRequest.repository}/pull/${frame.pullRequest.number}`,
+          state: "open",
+          title: `PR #${frame.pullRequest.number}`,
+          headBranch: t.card.workspace?.branch ?? "main",
+          baseBranch: "main",
+          isDraft: false,
+          updatedAt: now,
+          syncedAt: now,
+        };
+        const next = already ? existing : [...existing, summary];
+        this.linkedPullRequests.set(frame.threadId, next);
+        return this.ok({
+          threadPullRequest: {
+            pullRequest: next[0] ?? null,
+            pullRequests: next,
+          },
+        });
+      }
+      case "unlink_thread_pull_request": {
+        const t = this.world.threads[frame.threadId];
+        if (!t) return this.fail("thread_not_found", "No such thread.");
+        const existing = this.linkedPullRequests.get(frame.threadId) ?? [];
+        const next = existing.filter(
+          (entry) =>
+            !(
+              entry.host.toLowerCase() === frame.pullRequest.host.toLowerCase() &&
+              entry.repository.toLowerCase() === frame.pullRequest.repository.toLowerCase() &&
+              entry.number === frame.pullRequest.number
+            ),
+        );
+        this.linkedPullRequests.set(frame.threadId, next);
+        return this.ok({
+          threadPullRequest: {
+            pullRequest: next[0] ?? null,
+            ...(next.length > 0 ? { pullRequests: next } : {}),
+          },
+        });
+      }
+      case "thread_pull_request": {
+        if (this.linkedPullRequests.has(frame.threadId)) {
+          const list = this.linkedPullRequests.get(frame.threadId) ?? [];
+          return this.ok({
+            threadPullRequest: {
+              pullRequest: list[0] ?? null,
+              ...(list.length > 0 ? { pullRequests: list } : {}),
+            },
+          });
+        }
+        return this.fail("not_available", "Forge and Git actions are not available in this demo.");
+      }
       case "git_status":
       case "git_run_action":
       case "git_create_branch":
@@ -1365,7 +1437,6 @@ export class FakeHost implements Transport {
       case "git_delete_branch":
       case "forge_providers":
       case "pull_request_get":
-      case "thread_pull_request":
         return this.fail("not_available", "Forge and Git actions are not available in this demo.");
       case "respond_worktree_cleanup_preview": {
         if (!this.cleanupServed) return this.fail("not_available", "storage cleanup is not available on this host yet");
@@ -1565,7 +1636,7 @@ export class FakeHost implements Transport {
         // As the host: with no active run and nothing older waiting the input is admitted to start the next run
         // (startsRun); a person's input runs alone, so behind a run or a start in flight it waits in the queue.
         const startsRun = !this.activeRun(t) && !this.starts.has(t.card.id) && this.queued(t).length === 0;
-        this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: frame.mode, text: frame.text, clientRequestId: frame.clientRequestId, ...(frame.attachments ? { attachments: frame.attachments.map(({ blob, ...attachment }) => ({ ...attachment, ...(blob == null ? {} : { blob }) })) } : {}), ...(startsRun ? { startsRun: true as const } : {}) });
+        this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: frame.mode, text: frame.text, clientRequestId: frame.clientRequestId, ...(frame.attachments ? { attachments: frame.attachments.map(({ blob, ...attachment }) => ({ ...attachment, ...(blob == null ? {} : { blob }) })) } : {}), ...(frame.contextRecords?.length ? { contextRecords: frame.contextRecords } : {}), ...(startsRun ? { startsRun: true as const } : {}) });
         if (startsRun) this.admitStart(t, inputId);
         // A send releases a held queue (host: Stop hold): the oldest waiting input runs first.
         else if (!this.activeRun(t) && !this.starts.has(t.card.id)) this.startDemoRun(t, [this.queued(t)[0]!]);
@@ -1802,7 +1873,7 @@ export class FakeHost implements Transport {
         if (unbound) { delete this.world.threads[id]; return unbound; }
         if (frame.text || frame.attachments?.length) {
           const inputId = `in-${frame.clientRequestId}`;
-          this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: "followup", text: frame.text ?? "", clientRequestId: frame.clientRequestId, ...(frame.attachments?.length ? { attachments: frame.attachments.map(({ blob, ...attachment }) => ({ ...attachment, ...(blob == null ? {} : { blob }) })) } : {}) });
+          this.append(t, { type: "input.accepted", inputId, from: { kind: "user" }, mode: "followup", text: frame.text ?? "", clientRequestId: frame.clientRequestId, ...(frame.attachments?.length ? { attachments: frame.attachments.map(({ blob, ...attachment }) => ({ ...attachment, ...(blob == null ? {} : { blob }) })) } : {}), ...(frame.contextRecords?.length ? { contextRecords: frame.contextRecords } : {}) });
           this.startDemoRun(t, [inputId]);
         } else this.touch(t, {});
         return this.ok({ threadId: id });

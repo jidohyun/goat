@@ -1,16 +1,17 @@
 // Send-first outbox (docs/structure/30_wire.md "UI outbox", owner 2026-11-28; plan 020 Revision 1 + 5).
 // Entries are keyed by clientRequestId and persisted before anything is sent. Never resent automatically.
-import type { ChatAttachmentInput } from "@goat2/contracts-rs";
+import type { ChatAttachmentInput, ComposerContextRecord, MachineRef } from "@goat2/contracts-rs";
 import type { ClientFrame, CommandResult, InputModeKnown } from "./wire.ts";
 
 export type OutboxStatus = "queued" | "sending" | "confirmed" | "unconfirmed" | "failed";
-export interface OutboxTarget { botId?: string; threadId?: string }
+export interface OutboxTarget { botId?: string; threadId?: string; machine?: MachineRef }
 export interface OutboxEntry {
   clientRequestId: string;
   target: OutboxTarget;
   text: string;
   mode: InputModeKnown;
   attachments?: ChatAttachmentInput[];
+  contextRecords?: ComposerContextRecord[];
   /** Every reqId used for this entry; a result carrying any of them settles it. */
   reqIds: string[];
   status: OutboxStatus;
@@ -71,13 +72,20 @@ export class Outbox {
     this.persist();
   }
 
-  add(target: OutboxTarget, text: string, mode: InputModeKnown, attachments?: ReadonlyArray<ChatAttachmentInput>): OutboxEntry {
+  add(
+    target: OutboxTarget,
+    text: string,
+    mode: InputModeKnown,
+    attachments?: ReadonlyArray<ChatAttachmentInput>,
+    contextRecords?: ReadonlyArray<ComposerContextRecord>,
+  ): OutboxEntry {
     const entry: OutboxEntry = {
       clientRequestId: this.newId(),
       target,
       text,
       mode,
       ...(attachments?.length ? { attachments: [...attachments] } : {}),
+      ...(contextRecords?.length ? { contextRecords: [...contextRecords] } : {}),
       reqIds: [],
       status: "queued",
       error: null,
@@ -106,9 +114,11 @@ export class Outbox {
       reqId,
       clientRequestId: e.clientRequestId,
       threadId,
+      ...(e.target.machine ? { machine: e.target.machine } : {}),
       text: e.text,
       mode: e.mode,
       ...(e.attachments?.length ? { attachments: e.attachments } : {}),
+      ...(e.contextRecords?.length ? { contextRecords: e.contextRecords } : {}),
     });
   }
 

@@ -106,6 +106,7 @@ async fn eventually(what: &str, f: impl Fn() -> bool) {
 async fn start_thread(t: &T, key: &str) -> ThreadId {
     t.host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: format!("r-{key}"),
@@ -302,6 +303,7 @@ async fn a_start_that_ends_before_its_turn_is_accepted_frees_the_critical_slot()
     .await;
     t.host
         .command(ClientFrame::StopThread {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "stop-first".into(),
             thread_id: first.clone(),
@@ -405,6 +407,7 @@ async fn a_thread_stopped_while_held_by_pressure_no_longer_reads_as_waiting() {
     .await;
     t.host
         .command(ClientFrame::StopThread {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "stop-held".into(),
             thread_id: held.clone(),
@@ -500,6 +503,7 @@ async fn a_stop_while_held_wakes_the_admission_feed_at_once() {
     feed.borrow_and_update();
     t.host
         .command(ClientFrame::StopThread {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "stop-held".into(),
             thread_id: held.clone(),

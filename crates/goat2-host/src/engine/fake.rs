@@ -173,6 +173,8 @@ struct Shared {
     running_program: HashMap<ThreadId, RunningProgram>,
     /// Threads whose session shutdown never finishes (an engine that ignores the stop).
     hang_shutdown: std::collections::HashSet<ThreadId>,
+    /// Optional OS children used to exercise process ownership in integration tests.
+    shutdown_children: HashMap<ThreadId, tokio::process::Child>,
     /// Threads whose current session reports `is_exited() == true` (simulating a session that
     /// began recycling before `EngineEvent::Exited` reached the actor). Cleared on fresh start.
     exited_sessions: std::collections::HashSet<ThreadId>,
@@ -228,6 +230,8 @@ struct Shared {
     install_updates: Option<mpsc::UnboundedSender<goat2_contracts::ProviderInstallState>>,
     turn_texts: HashMap<ThreadId, Vec<String>>,
     capabilities: Option<goat2_contracts::ProviderCapabilities>,
+    /// Override for `EngineFactory::screen_approval_identity()`. `None` defaults to `true`.
+    screen_approval_identity: Option<bool>,
 }
 
 /// The fake engine factory. Clone it to keep a control handle.
@@ -243,6 +247,18 @@ pub struct FakeEngine {
 }
 
 impl FakeEngine {
+    /// Builder configuring what `EngineFactory::screen_approval_identity()` reports (defaults to
+    /// `true` so fake sessions exercise screen capabilities unless a test opts out).
+    pub fn with_screen_approval_identity(self, enabled: bool) -> Self {
+        self.set_screen_approval_identity(enabled);
+        self
+    }
+
+    /// Updates what `EngineFactory::screen_approval_identity()` reports for subsequent starts.
+    pub fn set_screen_approval_identity(&self, enabled: bool) {
+        self.shared.lock().expect("fake").screen_approval_identity = Some(enabled);
+    }
+
     pub fn set_fork_capabilities(&self, capabilities: goat2_contracts::ProviderCapabilities) {
         self.shared.lock().expect("fake").fork_capabilities = Some(capabilities);
     }
@@ -413,6 +429,15 @@ impl FakeEngine {
             .expect("fake")
             .pgids
             .insert(thread_id.clone(), pgid);
+    }
+
+    /// Attach a test child to a session so shutdown reaps it like a real engine.
+    pub fn set_shutdown_child(&self, thread_id: &ThreadId, child: tokio::process::Child) {
+        self.shared
+            .lock()
+            .expect("fake")
+            .shutdown_children
+            .insert(thread_id.clone(), child);
     }
 
     /// Make this thread's session shutdown never finish.
@@ -950,6 +975,14 @@ impl EngineFactory for FakeEngine {
             .clone()
             .or_else(|| shared.capabilities.clone())
             .unwrap_or_else(super::codex::codex_capabilities)
+    }
+
+    fn screen_approval_identity(&self) -> bool {
+        self.shared
+            .lock()
+            .expect("fake")
+            .screen_approval_identity
+            .unwrap_or(true)
     }
 
     async fn fork(&self, spec: super::NativeForkSpec) -> Result<EngineRef, EngineError> {
@@ -1544,15 +1577,22 @@ impl EngineSession for FakeSession {
     }
 
     async fn shutdown(&self) {
-        let hangs = {
+        let (hangs, child) = {
             let mut shared = self.engine.shared.lock().expect("fake");
             shared.calls.push(FakeCall::Shutdown {
                 thread_id: self.thread_id.clone(),
             });
             shared.senders.remove(&self.thread_id);
             shared.active_turn.remove(&self.thread_id);
-            shared.hang_shutdown.contains(&self.thread_id)
+            (
+                shared.hang_shutdown.contains(&self.thread_id),
+                shared.shutdown_children.remove(&self.thread_id),
+            )
         };
+        if let Some(mut child) = child {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
         if hangs {
             std::future::pending::<()>().await;
         }

@@ -1013,6 +1013,8 @@ mod tests {
             (
                 "send_input",
                 goat2_contracts::ClientFrame::SendInput {
+                    machine: None,
+                    context_records: None,
                     req_id: "r-send-arch".into(),
                     client_request_id: "c-send-arch".into(),
                     thread_id: thread_id.clone(),
@@ -1259,6 +1261,8 @@ mod tests {
             (
                 "send_input",
                 goat2_contracts::ClientFrame::SendInput {
+                    machine: None,
+                    context_records: None,
                     req_id: "r-send-restored".into(),
                     client_request_id: "c-send-restored".into(),
                     thread_id: thread_id.clone(),

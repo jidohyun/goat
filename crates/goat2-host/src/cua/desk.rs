@@ -126,6 +126,9 @@ impl HostDesk {
             .map_or(0, |n| n.saturating_add(1));
         let id = attempt_id(&base, next_attempt);
         let opened = RequestOpened {
+            response_mode: None,
+            restart_questions: None,
+            resumed_after_restart: None,
             computer_use_app: Some(ComputerUseApp { app: named.clone() }),
             opened_at: None,
             request_id: id.clone(),
@@ -195,6 +198,9 @@ fn record_emergency_stop_on_host(host: &Host, thread: &ThreadId, reason: &str) {
     let summary = clamp_summary(normalized.to_owned());
     let id = RequestId::new(format!("cua_esc_stop_{}", uuid::Uuid::new_v4().simple()));
     let opened = RequestOpened {
+        response_mode: None,
+        restart_questions: None,
+        resumed_after_restart: None,
         code_cell_approval: None,
         computer_use_app: None,
         opened_at: None,
@@ -264,6 +270,15 @@ pub fn request_id(thread: &ThreadId, run: &RunId, app: &str) -> RequestId {
             run.as_str(),
             &app_key(app)
         ])
+    ))
+}
+
+/// Deterministic request id for a per-run whole-desktop foreground control approval (S1-12).
+/// Never auto-inherited across runs.
+pub fn foreground_request_id(thread: &ThreadId, run: &RunId) -> RequestId {
+    RequestId::new(format!(
+        "cua_{}",
+        crate::util::stable_id(&[thread.as_str(), "cua.foreground_approval", run.as_str()])
     ))
 }
 
@@ -664,6 +679,9 @@ impl HostDesk {
             (context, None)
         };
         let opened = RequestOpened {
+            response_mode: None,
+            restart_questions: None,
+            resumed_after_restart: None,
             computer_use_app,
             opened_at: None,
             request_id: id,
@@ -902,6 +920,16 @@ impl ApprovalDesk for HostDesk {
             Ok(RequestState::Decided(answer)) => Some(answer),
             _ => None,
         }
+    }
+
+    async fn foreground_allowed(&self, thread: &ThreadId, run: &RunId) -> bool {
+        matches!(
+            self.state(thread, &foreground_request_id(thread, run), None)
+                .await,
+            Ok(RequestState::Decided(
+                AppAnswer::AllowOnce | AppAnswer::AlwaysAllow
+            ))
+        )
     }
 
     /// Stop or the run's end: the thread has no active run (a host that is gone counts as none).
@@ -1484,6 +1512,7 @@ mod tests {
             "generation": 1
         });
         let ctx = AppCallCtx {
+            binding_hints: crate::screen::ScreenBindingHints::default(),
             thread: t.clone(),
             run_id: run.clone(),
             turn_id: "turn-1".into(),
@@ -1817,6 +1846,7 @@ mod tests {
         let card = store.card(&t).unwrap();
         let mk_input = |id: &str, from: InputSource, kind: Option<InputKind>| {
             LogEvent::InputAccepted(InputAccepted {
+                context_records: Vec::new(),
                 input_id: InputId::new(id),
                 from,
                 mode: InputMode::Collect,
@@ -1881,6 +1911,9 @@ mod tests {
 
     fn opened(id: RequestId, run: &str, origin: RequestOrigin) -> LogEvent {
         LogEvent::RequestOpened(RequestOpened {
+            response_mode: None,
+            restart_questions: None,
+            resumed_after_restart: None,
             computer_use_app: None,
             opened_at: None,
             request_id: id,
@@ -2429,6 +2462,7 @@ mod tests {
 
         let engine = CuaAppEngine::new(None, None, desk.clone());
         let mk_ctx = |thread: &ThreadId, run: &RunId| AppCallCtx {
+            binding_hints: crate::screen::ScreenBindingHints::default(),
             thread: thread.clone(),
             run_id: run.clone(),
             turn_id: "turn-1".into(),
@@ -2636,6 +2670,7 @@ mod tests {
 
         let engine = CuaAppEngine::new(None, None, desk.clone());
         let mk_ctx = |thread: &ThreadId, run: &RunId| AppCallCtx {
+            binding_hints: crate::screen::ScreenBindingHints::default(),
             thread: thread.clone(),
             run_id: run.clone(),
             turn_id: "turn-1".into(),
@@ -2810,6 +2845,7 @@ mod tests {
 
         let engine = CuaAppEngine::new(None, None, desk.clone());
         let mk_ctx = |thread: &ThreadId, run: &RunId| AppCallCtx {
+            binding_hints: crate::screen::ScreenBindingHints::default(),
             thread: thread.clone(),
             run_id: run.clone(),
             turn_id: "turn-1".into(),

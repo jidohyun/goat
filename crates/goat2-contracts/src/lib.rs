@@ -22,6 +22,7 @@ pub mod card;
 pub mod codegen;
 pub mod computer_use_permissions;
 pub mod connect;
+pub mod context;
 pub mod cursor;
 pub mod decision;
 pub mod desktop_apps;
@@ -44,6 +45,7 @@ pub mod peer;
 pub mod phone;
 pub mod probe;
 pub mod project;
+pub mod project_clone;
 pub mod project_ops;
 pub mod project_search;
 pub mod provider;
@@ -95,6 +97,7 @@ pub use computer_use_permissions::{
     ComputerUseReadiness, ComputerUseReadinessKnown,
 };
 pub use connect::*;
+pub use context::*;
 pub use cursor::*;
 pub use decision::*;
 pub use desktop_apps::{
@@ -121,6 +124,7 @@ pub use peer::*;
 pub use phone::{MAX_PHONES, PhoneCapacity, PhoneInvite, PhonePairingOutcome, PhoneRow};
 pub use probe::*;
 pub use project::*;
+pub use project_clone::*;
 pub use project_ops::*;
 pub use project_search::*;
 pub use provider::*;

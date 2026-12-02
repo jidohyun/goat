@@ -1965,6 +1965,9 @@ async fn ensure_project_delete_human_approval(
             },
         };
         let opened = RequestOpened {
+            response_mode: None,
+            restart_questions: None,
+            resumed_after_restart: None,
             opened_at: None,
             computer_use_app: None,
             request_id: id.clone(),
@@ -3318,6 +3321,7 @@ mod tests {
             .unwrap();
         let resp = host
             .command(ClientFrame::StartThread {
+                context_records: None,
                 attachments: None,
                 machine: None,
                 req_id: "bot-clone".into(),
@@ -3434,6 +3438,9 @@ mod tests {
 
         let open_ev = |rid: &RequestId| {
             LogEvent::RequestOpened(RequestOpened {
+                response_mode: None,
+                restart_questions: None,
+                resumed_after_restart: None,
                 opened_at: None,
                 computer_use_app: None,
                 request_id: rid.clone(),

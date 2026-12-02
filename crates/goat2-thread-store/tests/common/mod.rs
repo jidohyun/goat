@@ -67,6 +67,7 @@ pub fn input_mode(id: &str, text: &str, mode: InputMode) -> LogEvent {
         mode,
         text: text.into(),
         attachments: Vec::new(),
+        context_records: Vec::new(),
         client_request_id: format!("cr-{id}"),
         kind: None,
         source: None,
@@ -132,6 +133,9 @@ pub fn answer(run: &str, id: &str, text: &str) -> LogEvent {
 
 pub fn request(id: &str, run: Option<&str>, kind: RequestKind) -> LogEvent {
     LogEvent::RequestOpened(RequestOpened {
+        response_mode: None,
+        restart_questions: None,
+        resumed_after_restart: None,
         computer_use_app: None,
         opened_at: None,
         request_id: RequestId::new(id),

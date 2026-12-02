@@ -563,6 +563,91 @@ pub fn sanitize_code_run_input(input: &serde_json::Value) -> serde_json::Value {
     Value::Object(out)
 }
 
+/// Closed vocabulary shared by the recorder and sanitizer; never derive labels from arguments.
+pub fn screen_call_verb(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "list_apps"
+        | "list_windows"
+        | "list_menu_bar_extras"
+        | "get_window_state"
+        | "get_accessibility_tree"
+        | "verify_state"
+        | "screenshot"
+        | "list_tabs"
+        | "observe"
+        | "tab_status"
+        | "read_page"
+        | "wait_for"
+        | "tab_logs" => "observe",
+        "bind_app" | "end_foreground" | "select_tab" | "claim_tab" | "keep_tab" => "observe",
+        "click" => "click",
+        "right_click" => "right-click",
+        "hover" => "hover",
+        "drag" => "drag",
+        "scroll" => "scroll",
+        "type_text" => "type",
+        "press_key" => "press key",
+        "set_value" => "set value",
+        "bring_to_front" => "focus",
+        "launch_app" => "launch",
+        "open_tab" | "navigate_tab" => "open",
+        "reload_tab" => "reload",
+        "back_tab" => "back",
+        "forward_tab" => "forward",
+        "close_tab" => "close tab",
+        "select" => "select",
+        "select_text" => "select text",
+        "invoke_menu" => "menu",
+        "fetch_tab" => "fetch",
+        "tab_dialog" => "dialog",
+        "tab_upload" => "upload",
+        "tab_evaluate" => "evaluate",
+        "tab_fill_secret" | "tab_fill_login" | "tab_fill_card" | "tab_fill_one_time_code" => {
+            "fill secret"
+        }
+        _ => return None,
+    })
+}
+
+/// Only named keys and command/control shortcuts can be displayed without exposing typed text.
+pub fn safe_screen_shortcut(raw: &str) -> Option<String> {
+    let parts: Vec<_> = raw.split('+').collect();
+    let (key, modifiers) = parts.split_last()?;
+    let named = matches!(
+        *key,
+        "Enter"
+            | "Return"
+            | "Tab"
+            | "Escape"
+            | "Backspace"
+            | "Delete"
+            | "Space"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+            | "Up"
+            | "Down"
+            | "Left"
+            | "Right"
+    ) || key
+        .strip_prefix('F')
+        .and_then(|v| v.parse::<u8>().ok())
+        .is_some_and(|n| (1..=24).contains(&n));
+    if modifiers
+        .iter()
+        .any(|m| !matches!(*m, "cmd" | "ctrl" | "alt" | "shift"))
+    {
+        return None;
+    }
+    let char_shortcut = key.len() == 1
+        && key.is_ascii()
+        && !key.as_bytes()[0].is_ascii_whitespace()
+        && (modifiers.contains(&"cmd") || modifiers.contains(&"ctrl"))
+        && !modifiers.contains(&"alt");
+    (named || char_shortcut).then(|| raw.to_owned())
+}
+
 /// Sanitize a [crate::tool_output_meta::ScreenRunMeta] so only strictly whitelisted safe fields
 /// survive redaction (never `extra`, never raw DOM/code/text).
 pub fn sanitize_screen_run_meta(
@@ -640,7 +725,72 @@ pub fn sanitize_screen_run_meta(
     });
     let error_code = meta.error_code.as_deref().and_then(|s| ascii_tok(s, 64));
 
+    let calls = meta.calls.as_ref().and_then(|calls| {
+        let kept: Vec<_> = calls
+            .iter()
+            .take(32)
+            .filter_map(|call| {
+                let verb = screen_call_verb(&call.method)?;
+                let outcome = match call.outcome.as_str() {
+                    "confirmed" | "partial" | "unverifiable" | "suspected_noop" | "refused"
+                    | "failed" | "unknown" | "unknown_outcome" => call.outcome.clone(),
+                    _ => "unknown".to_owned(),
+                };
+                // Subject labels are already derived from host bindings, not call arguments.
+                let subject = call.subject.as_ref().and_then(|target| {
+                    if !matches!(target.kind.as_str(), "app" | "tab") {
+                        return None;
+                    }
+                    let label = validate_safe_cell_title_str(Some(&target.label))?;
+                    if label.chars().count() > 40 || label.contains(['/', '\\']) {
+                        return None;
+                    }
+                    if target.kind == "tab" && label != "localhost" && label != "web page" {
+                        let parts: Vec<_> = label.split('.').collect();
+                        const TLDS: &[&str] = &[
+                            "com", "org", "net", "io", "dev", "app", "ai", "co", "me", "xyz",
+                            "info", "edu", "gov", "de", "fr", "nl", "ch", "se", "no", "fi", "dk",
+                            "it", "es", "pl", "cz", "ca", "us", "eu",
+                        ];
+                        if parts.len() != 2
+                            || !TLDS.contains(parts.last()?)
+                            || parts.iter().any(|part| {
+                                part.is_empty()
+                                    || !part.bytes().all(|b| {
+                                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
+                                    })
+                            })
+                        {
+                            return None;
+                        }
+                    }
+                    Some(ScreenTargetLabel {
+                        kind: target.kind.clone(),
+                        label,
+                        bundle_id: None,
+                        extra: Default::default(),
+                    })
+                });
+                let shortcut = if call.method == "press_key" {
+                    call.shortcut.as_deref().and_then(safe_screen_shortcut)
+                } else {
+                    None
+                };
+                Some(crate::tool_output_meta::ScreenCallMeta {
+                    method: call.method.clone(),
+                    verb: verb.to_owned(),
+                    subject,
+                    shortcut,
+                    outcome,
+                    error_code: call.error_code.as_deref().and_then(|s| ascii_tok(s, 64)),
+                    duration_ms: call.duration_ms,
+                })
+            })
+            .collect();
+        (!kept.is_empty()).then_some(kept)
+    });
     let clean = ScreenRunMeta {
+        calls,
         cell_id,
         title,
         status,
@@ -660,7 +810,8 @@ pub fn sanitize_screen_run_meta(
         && clean.duration_ms.is_none()
         && clean.steps.is_none()
         && clean.targets.is_none()
-        && clean.error_code.is_none();
+        && clean.error_code.is_none()
+        && clean.calls.is_none();
     (!empty).then_some(clean)
 }
 
@@ -894,33 +1045,55 @@ pub fn is_screen_tool_call(name: Option<&str>, input: &serde_json::Value) -> boo
         name.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .any(|part| names.contains(&part))
     }
+    fn is_prefixed_goat_tool(token: &str, suffix: &str) -> bool {
+        let Some(rest) = token.strip_prefix("goat-") else {
+            return false;
+        };
+        let Some(id) = rest.strip_suffix(suffix) else {
+            return false;
+        };
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+    fn has_prefixed_goat_tool(name: &str, suffix: &str) -> bool {
+        name.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .any(|part| is_prefixed_goat_tool(part, suffix))
+    }
     fn direct(name: &str) -> bool {
         has_name(
             name,
             &[
                 "goat_screen_run",
+                "goat_goat_screen_run",
                 "goat__goat_screen_run",
                 "mcp__goat__goat_screen_run",
                 "mcp_goat_goat_screen_run",
             ],
-        )
+        ) || has_prefixed_goat_tool(name, "_goat_screen_run")
     }
     fn dispatcher(name: &str) -> bool {
         has_name(
             name,
             &[
                 "goat_call",
+                "goat_goat_call",
                 "goat__goat_call",
                 "mcp__goat__goat_call",
                 "mcp_goat_goat_call",
             ],
-        )
+        ) || has_prefixed_goat_tool(name, "_goat_call")
     }
     fn dispatcher_identity(name: &str) -> bool {
         matches!(
             name,
-            "goat_call" | "goat__goat_call" | "mcp__goat__goat_call" | "mcp_goat_goat_call"
-        )
+            "goat_call"
+                | "goat_goat_call"
+                | "goat__goat_call"
+                | "mcp__goat__goat_call"
+                | "mcp_goat_goat_call"
+        ) || is_prefixed_goat_tool(name, "_goat_call")
     }
     let own = name.unwrap_or_default();
     if direct(own) {
@@ -1089,10 +1262,24 @@ pub fn is_code_run_tool_call(name: Option<&str>, input: &serde_json::Value) -> b
         (!inner.is_empty()).then_some(inner)
     }
 
+    fn is_prefixed_goat_id(id: &str, suffix: &str) -> bool {
+        let Some(rest) = id.strip_prefix("goat-") else {
+            return false;
+        };
+        let Some(thread_part) = rest.strip_suffix(suffix) else {
+            return false;
+        };
+        !thread_part.is_empty()
+            && thread_part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
     fn is_direct_code_run_id(id: &str) -> bool {
         matches!(
             id,
             "goat_run"
+                | "goat_goat_run"
                 | "goat__goat_run"
                 | "mcp__goat__goat_run"
                 | "mcp_goat_goat_run"
@@ -1101,6 +1288,7 @@ pub fn is_code_run_tool_call(name: Option<&str>, input: &serde_json::Value) -> b
                 | "goat:goat_run"
                 | "@goat/goat_run"
                 | "goat_code_run"
+                | "goat_goat_code_run"
                 | "goat__goat_code_run"
                 | "mcp__goat__goat_code_run"
                 | "mcp_goat_goat_code_run"
@@ -1108,7 +1296,9 @@ pub fn is_code_run_tool_call(name: Option<&str>, input: &serde_json::Value) -> b
                 | "goat.goat_code_run"
                 | "goat:goat_code_run"
                 | "@goat/goat_code_run"
-        ) || id.eq_ignore_ascii_case("code.run")
+        ) || is_prefixed_goat_id(id, "_goat_run")
+            || is_prefixed_goat_id(id, "_goat_code_run")
+            || id.eq_ignore_ascii_case("code.run")
             || id.eq_ignore_ascii_case("mcp__goat__code.run")
             || id.eq_ignore_ascii_case("mcp_goat_code.run")
             || id.eq_ignore_ascii_case("goat__code.run")
@@ -1119,13 +1309,15 @@ pub fn is_code_run_tool_call(name: Option<&str>, input: &serde_json::Value) -> b
     fn is_qualified_code_run_id(id: &str) -> bool {
         matches!(
             id,
-            "goat__goat_run"
+            "goat_goat_run"
+                | "goat__goat_run"
                 | "mcp__goat__goat_run"
                 | "mcp_goat_goat_run"
                 | "goat/goat_run"
                 | "goat.goat_run"
                 | "goat:goat_run"
                 | "@goat/goat_run"
+                | "goat_goat_code_run"
                 | "goat__goat_code_run"
                 | "mcp__goat__goat_code_run"
                 | "mcp_goat_goat_code_run"
@@ -1133,7 +1325,9 @@ pub fn is_code_run_tool_call(name: Option<&str>, input: &serde_json::Value) -> b
                 | "goat.goat_code_run"
                 | "goat:goat_code_run"
                 | "@goat/goat_code_run"
-        ) || id.eq_ignore_ascii_case("mcp__goat__code.run")
+        ) || is_prefixed_goat_id(id, "_goat_run")
+            || is_prefixed_goat_id(id, "_goat_code_run")
+            || id.eq_ignore_ascii_case("mcp__goat__code.run")
             || id.eq_ignore_ascii_case("mcp_goat_code.run")
             || id.eq_ignore_ascii_case("goat__code.run")
             || id.eq_ignore_ascii_case("goat/code.run")
@@ -1144,6 +1338,7 @@ pub fn is_code_run_tool_call(name: Option<&str>, input: &serde_json::Value) -> b
         matches!(
             id,
             "goat_call"
+                | "goat_goat_call"
                 | "goat__goat_call"
                 | "mcp__goat__goat_call"
                 | "mcp_goat_goat_call"
@@ -1151,20 +1346,21 @@ pub fn is_code_run_tool_call(name: Option<&str>, input: &serde_json::Value) -> b
                 | "goat.goat_call"
                 | "goat:goat_call"
                 | "@goat/goat_call"
-        )
+        ) || is_prefixed_goat_id(id, "_goat_call")
     }
 
     fn is_qualified_dispatcher_id(id: &str) -> bool {
         matches!(
             id,
-            "goat__goat_call"
+            "goat_goat_call"
+                | "goat__goat_call"
                 | "mcp__goat__goat_call"
                 | "mcp_goat_goat_call"
                 | "goat/goat_call"
                 | "goat.goat_call"
                 | "goat:goat_call"
                 | "@goat/goat_call"
-        )
+        ) || is_prefixed_goat_id(id, "_goat_call")
     }
 
     fn direct_code_run(raw: &str) -> bool {
@@ -1403,6 +1599,126 @@ mod screen_identity_regressions {
         ));
         assert!(!is_screen_tool_call(Some("Bash: goat_run"), &json!({})));
     }
+
+    #[test]
+    fn opencode_prefixed_goat_screen_tools_are_classified_and_redacted() {
+        for (name, input) in [
+            ("goat_goat_run", json!({"code": "return 1"})),
+            ("goat_goat_code_run", json!({"code": "return 1"})),
+            ("goat-thr_123_goat_run", json!({"code": "return 1"})),
+            ("goat-thr_123_goat_code_run", json!({"code": "return 1"})),
+        ] {
+            assert!(
+                is_code_run_tool_call(Some(name), &input),
+                "expected code_run tool call for {name}: {input}"
+            );
+            assert!(
+                !is_screen_tool_call(Some(name), &input),
+                "code_run tool call must stay separated from screen redaction for {name}"
+            );
+        }
+        for (name, input) in [
+            (
+                "goat_goat_screen_run",
+                json!({"code": "return await screen.capture()"}),
+            ),
+            (
+                "goat_goat_call",
+                json!({"path": "screen.run", "args": {"code": "secret()"}}),
+            ),
+            (
+                "goat-thr_123_goat_screen_run",
+                json!({"code": "return await screen.capture()"}),
+            ),
+            (
+                "goat-a1b2c3d4e5f60718_goat_screen_run",
+                json!({"code": "return await screen.click(1, 2)"}),
+            ),
+            ("goat-thr-123_goat_screen_run", json!({"code": "return 1"})),
+            (
+                "goat-thr_123_goat_call",
+                json!({"path": "screen.run", "args": {"code": "secret()"}}),
+            ),
+            (
+                "use_tool",
+                json!({
+                    "tool_name": "goat-thr_123_goat_call",
+                    "tool_input": {"path": "screen.run", "args": {"code": "secret()"}}
+                }),
+            ),
+        ] {
+            assert!(
+                is_screen_tool_call(Some(name), &input),
+                "expected screen tool call for {name}: {input}"
+            );
+            let mut item = TurnItem {
+                id: ItemId::new("it-1"),
+                thread_id: ThreadId::new("thr_123"),
+                run_id: Some(RunId::new("run-1")),
+                provider_thread_id: None,
+                provider_turn_id: None,
+                native_item_ref: None,
+                parent_item_id: None,
+                ordinal: 0,
+                status: TurnItemStatus::Completed,
+                title: Some("Typed password into login form".into()),
+                started_at: None,
+                completed_at: None,
+                updated_at: "2026-12-02T00:00:00Z".into(),
+                body: TurnItemBody::DynamicTool {
+                    tool_name: Some(name.into()),
+                    input: input.clone(),
+                    output: Some(json!({"secret": "value"})),
+                    output_omitted: Some(false),
+                    tool_summary: Some("sensitive summary".into()),
+                    output_meta: None,
+                },
+            };
+            item.redact_screen_tool();
+            assert_eq!(item.title.as_deref(), Some("Screen tool"));
+            let TurnItemBody::DynamicTool {
+                tool_name,
+                input,
+                output,
+                output_omitted,
+                tool_summary,
+                output_meta,
+            } = item.body
+            else {
+                unreachable!()
+            };
+            assert_eq!(tool_name.as_deref(), Some("goat_screen_run"));
+            assert_eq!(input, serde_json::Value::Null);
+            assert!(output.is_none());
+            assert!(output_omitted.is_none());
+            assert!(tool_summary.is_none());
+            assert!(output_meta.is_none());
+        }
+
+        // Unrelated names and non-screen goat_call routes must NOT be classified as screen calls.
+        for (name, input) in [
+            ("my-goat-foo", json!({})),
+            ("my-goat-thr_123_goat_screen_run", json!({})),
+            ("goat-_goat_screen_run", json!({})),
+            ("goat-bad space_goat_screen_run", json!({})),
+            (
+                "goat-thr_123_goat_call",
+                json!({"path": "thread.read", "args": {"threadId": "thr_123"}}),
+            ),
+            (
+                "use_tool",
+                json!({
+                    "tool_name": "goat-thr_123_goat_call",
+                    "tool_input": {"path": "thread.read", "args": {"threadId": "thr_123"}}
+                }),
+            ),
+        ] {
+            assert!(
+                !is_screen_tool_call(Some(name), &input),
+                "must NOT classify {name} ({input}) as screen tool call"
+            );
+        }
+    }
 }
 
 /// The `type`-tagged part of a [TurnItem].
@@ -1457,6 +1773,11 @@ pub enum TurnItemBody {
     UserInputRequest {
         request_id: RequestId,
         questions: Vec<UserInputQuestion>,
+        /// Durable producer evidence that every source question had text and the request was not
+        /// made by a provider-native subagent. Absent/false fails closed during host recovery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        restart_message_eligible: Option<bool>,
     },
     ApprovalRequest {
         request_id: RequestId,
@@ -1889,5 +2210,43 @@ mod preparation_log {
             return Err(serde::de::Error::custom("invalid preparation log"));
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod screen_call_privacy_tests {
+    use super::*;
+    use crate::{ScreenCallMeta, ScreenRunMeta, ScreenTargetLabel};
+
+    #[test]
+    fn receipts_strip_unsafe_fields_and_bound_the_list() {
+        let call = ScreenCallMeta {
+            method: "type_text".into(),
+            verb: "secret value".into(),
+            subject: Some(ScreenTargetLabel {
+                kind: "tab".into(),
+                label: "example.com/private".into(),
+                bundle_id: Some("secret".into()),
+                extra: Default::default(),
+            }),
+            shortcut: Some("secret text".into()),
+            outcome: "confirmed".into(),
+            error_code: Some("bad error text".into()),
+            duration_ms: 9,
+        };
+        let result = sanitize_screen_run_meta(&ScreenRunMeta {
+            calls: Some(vec![call; 40]),
+            ..Default::default()
+        })
+        .unwrap();
+        let calls = result.calls.unwrap();
+        assert_eq!(calls.len(), 32);
+        assert_eq!(calls[0].verb, "type");
+        assert!(calls[0].subject.is_none());
+        assert!(calls[0].shortcut.is_none());
+        assert!(calls[0].error_code.is_none());
+        let json = serde_json::to_string(&calls).unwrap();
+        assert!(!json.contains("secret"));
+        assert!(!json.contains("private"));
     }
 }

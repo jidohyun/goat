@@ -57,6 +57,9 @@ fn card() -> ThreadCard {
 
 fn request(kind: RequestKind) -> RequestOpened {
     RequestOpened {
+        response_mode: None,
+        restart_questions: None,
+        resumed_after_restart: None,
         computer_use_app: None,
         request_id: RequestId::from(format!("{kind:?}").as_str()),
         run_id: None,
@@ -78,6 +81,7 @@ fn request(kind: RequestKind) -> RequestOpened {
 
 fn queued(id: &str, source: InputSource) -> QueuedInput {
     QueuedInput {
+        context_records: Vec::new(),
         created_by: None,
         sender_thread_id: None,
         creation_source: None,
@@ -1683,6 +1687,7 @@ mod promote_and_delete_receipt_tests {
         let _ack = crate::core::commands::ask(&host, &child_id, |tx| {
             crate::core::actor::Msg::Input(
                 crate::core::actor::NewInput {
+                    context_records: Vec::new(),
                     created_by: None,
                     sender_thread_id: None,
                     creation_source: None,

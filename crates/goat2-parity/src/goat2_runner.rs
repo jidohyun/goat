@@ -109,6 +109,7 @@ pub fn command_for_step(step: &Step, ctx: &StepContext<'_>) -> Result<Option<Cli
             ..
         } => match ctx.threads.get(alias) {
             Some(thread_id) => ClientFrame::SendInput {
+                machine: None,
                 req_id: id.clone(),
                 client_request_id: input.clone(),
                 thread_id: thread_id.clone(),
@@ -120,6 +121,7 @@ pub fn command_for_step(step: &Step, ctx: &StepContext<'_>) -> Result<Option<Cli
                 },
                 attachments: None,
                 workspace_strategy: None,
+                context_records: None,
             },
             // A thread's first send starts it, as v1's first message does.
             None => {
@@ -141,6 +143,7 @@ pub fn command_for_step(step: &Step, ctx: &StepContext<'_>) -> Result<Option<Cli
                     mode: None,
                     workspace_strategy: None,
                     project_id: None,
+                    context_records: None,
                 }
             }
         },
@@ -184,6 +187,7 @@ pub fn command_for_step(step: &Step, ctx: &StepContext<'_>) -> Result<Option<Cli
                 mode: None,
                 workspace_strategy: None,
                 project_id: None,
+                context_records: None,
             }
         }
         Step::Archive {
@@ -215,6 +219,7 @@ pub fn command_for_step(step: &Step, ctx: &StepContext<'_>) -> Result<Option<Cli
                 .cloned()
                 .ok_or_else(|| format!("request {request} of {alias} has not opened"))?;
             ClientFrame::ResolveRequest {
+                machine: None,
                 req_id: id.clone(),
                 client_request_id: id.clone(),
                 thread_id: thread(alias)?,
@@ -228,6 +233,7 @@ pub fn command_for_step(step: &Step, ctx: &StepContext<'_>) -> Result<Option<Cli
         Step::Interrupt {
             id, thread: alias, ..
         } => ClientFrame::StopThread {
+            machine: None,
             req_id: id.clone(),
             client_request_id: id.clone(),
             thread_id: thread(alias)?,
@@ -735,6 +741,7 @@ pub mod drive {
             self.send(&ClientFrame::SubscribeThread {
                 sub_id: format!("t:{alias}"),
                 thread_id,
+                machine: None,
                 after: None,
                 compact_window: None,
                 max_turns: None,
@@ -781,6 +788,7 @@ pub mod drive {
                         let _ = self.send(&ClientFrame::ReadPage {
                             req_id: format!("page:{thread_id}"),
                             thread_id,
+                            machine: None,
                             before: seq + 1,
                             limit: 500,
                         });

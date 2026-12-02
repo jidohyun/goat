@@ -517,6 +517,7 @@ fn start_thread(
         side_chat_of: None,
         workspace_strategy: None,
         project_id: None,
+        context_records: None,
     };
     let v = host.command(req, &frame)?;
     v["threadId"]
@@ -535,6 +536,7 @@ fn send_input(
     host.command(
         req,
         &ClientFrame::SendInput {
+            machine: None,
             req_id: req.into(),
             client_request_id: req.into(),
             thread_id: ThreadId::from(thread),
@@ -542,6 +544,7 @@ fn send_input(
             mode,
             attachments: None,
             workspace_strategy: None,
+            context_records: None,
         },
     )
 }
@@ -813,6 +816,7 @@ fn user_start(i: &str, title: String, model: &str, ws: &Path, text: Option<Strin
         side_chat_of: None,
         workspace_strategy: None,
         project_id: None,
+        context_records: None,
     }
 }
 

@@ -5,6 +5,8 @@
 mod cut_stream;
 #[path = "core_behaviour/queued_start.rs"]
 mod queued_start;
+#[path = "core_behaviour/restart_durability.rs"]
+mod restart_durability;
 #[path = "core_behaviour/reused_item_ids.rs"]
 mod reused_item_ids;
 #[path = "core_behaviour/send_idle.rs"]
@@ -859,6 +861,7 @@ async fn start_user_thread(t: &T, key: &str, text: Option<&str>) -> ThreadId {
     let value = t
         .host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: format!("r-{key}"),
@@ -890,6 +893,8 @@ async fn send(
 ) -> goat2_contracts::CommandValue {
     t.host
         .command(ClientFrame::SendInput {
+            machine: None,
+            context_records: None,
             req_id: format!("r-{key}"),
             client_request_id: key.into(),
             thread_id: id.clone(),
@@ -1241,6 +1246,7 @@ async fn stop_holds_queue_stops_wait_children_and_keeps_async_children() {
         .unwrap();
     t.host
         .command(ClientFrame::StopThread {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "stop-1".into(),
             thread_id: bot.clone(),
@@ -1401,6 +1407,8 @@ async fn commands_are_deduped_by_client_request_id() {
     let conflict = t
         .host
         .command(ClientFrame::SendInput {
+            machine: None,
+            context_records: None,
             req_id: "x".into(),
             client_request_id: "dd-1".into(),
             thread_id: id.clone(),
@@ -1421,6 +1429,7 @@ async fn a_child_start_refused_on_the_budget_runs_again_when_resent() {
     let t = setup(manual()).await;
     let parent = start_user_thread(&t, "budget-parent", None).await;
     let start = |key: &str| ClientFrame::StartThread {
+        context_records: None,
         attachments: None,
         req_id: format!("r-{key}"),
         client_request_id: key.into(),
@@ -1604,6 +1613,7 @@ async fn restart_settles_runs_and_wakes_parents() {
                 .append(
                     &unknown_thread,
                     vec![LogEvent::InputAccepted(goat2_contracts::InputAccepted {
+                        context_records: Vec::new(),
                         created_by: None,
                         sender_thread_id: None,
                         creation_source: None,
@@ -1715,6 +1725,7 @@ async fn restart_settles_runs_and_wakes_parents() {
         .request_id
         .clone();
     host.command(ClientFrame::ResolveRequest {
+        machine: None,
         req_id: "r".into(),
         client_request_id: "resend-1".into(),
         thread_id: unknown_thread.clone(),
@@ -1778,6 +1789,7 @@ async fn stop_cancels_a_wait_child_that_has_not_started_yet() {
     .await;
     t.host
         .command(ClientFrame::StopThread {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "stop-pre".into(),
             thread_id: bot.clone(),
@@ -1898,6 +1910,8 @@ async fn refused_steer_fails_closed_and_unknown_steer_asks_a_person() {
     let refused = t
         .host
         .command(ClientFrame::SendInput {
+            machine: None,
+            context_records: None,
             req_id: "r".into(),
             client_request_id: "sr-1".into(),
             thread_id: id.clone(),
@@ -2361,6 +2375,7 @@ async fn recovery_tells_apart_two_results_of_the_same_child() {
                     vec![
                         reported("run_b", "second result"),
                         LogEvent::InputAccepted(goat2_contracts::InputAccepted {
+                            context_records: Vec::new(),
                             created_by: None,
                             sender_thread_id: None,
                             creation_source: None,
@@ -2594,6 +2609,7 @@ async fn an_engine_sign_in_need_becomes_a_signin_request() {
     assert!(!data_contains(&t, "SECRET-CODE"));
     t.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "auth-done".into(),
             thread_id: id.clone(),
@@ -3401,6 +3417,7 @@ async fn a_failed_approval_answer_never_returns_the_engine_text() {
     let refused = t
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "approval-fail-1".into(),
             thread_id: id.clone(),
@@ -3666,6 +3683,7 @@ async fn an_engine_sign_in_link_shows_on_its_provider() {
     // Settling the request takes the link off the entry.
     t.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "prov-auth-done".into(),
             thread_id: id.clone(),
@@ -3929,6 +3947,7 @@ async fn a_thread_starts_on_its_provider_instance_driver() {
 async fn start_thread_on(t: &T, key: &str, instance: &str) -> ThreadId {
     t.host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: format!("r-{key}"),
@@ -4526,6 +4545,7 @@ async fn each_provider_instance_runs_with_its_own_home() {
     // A thread on the second instance starts with that instance and its home.
     t.host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: "r-home-thread".into(),
@@ -4619,6 +4639,7 @@ async fn a_linked_provider_home_is_never_used() {
     // A thread on it never starts (no fallback to the shared home).
     t.host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: "r-link-thread".into(),
@@ -4809,6 +4830,7 @@ async fn keyed_signin_answers_engine_and_declines_at_run_end() {
         let request_id = signins(&t, &id)[0].request_id.clone();
         t.host
             .command(ClientFrame::ResolveRequest {
+                machine: None,
                 req_id: "r".into(),
                 client_request_id: "resolve".into(),
                 thread_id: id.clone(),
@@ -4867,6 +4889,7 @@ async fn a_repeated_keyed_signin_declines_the_replaced_key_and_errors_never_show
     let reply = t
         .host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "resolve-fail".into(),
             thread_id: id.clone(),
@@ -4981,6 +5004,7 @@ async fn a_key_answered_after_a_failed_decline_is_never_declined_later() {
     let request_id = signins(&t, &id)[0].request_id.clone();
     t.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "resolve-a".into(),
             thread_id: id.clone(),
@@ -5059,6 +5083,7 @@ async fn one_engine_key_has_one_signin_and_one_answer() {
         let request_id = signins(&t, &id)[0].request_id.clone();
         t.host
             .command(ClientFrame::ResolveRequest {
+                machine: None,
                 req_id: "r".into(),
                 client_request_id: "resolve-shared".into(),
                 thread_id: id.clone(),
@@ -5122,6 +5147,7 @@ async fn a_settled_signin_key_is_never_answered_again() {
     let request_id = signins(&t, &id)[0].request_id.clone();
     t.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "resolve-k".into(),
             thread_id: id.clone(),
@@ -5479,6 +5505,8 @@ async fn flaky_setup(
 
 fn send_frame(id: &ThreadId, key: &str, mode: InputMode) -> ClientFrame {
     ClientFrame::SendInput {
+        machine: None,
+        context_records: None,
         req_id: format!("r-{key}"),
         client_request_id: key.into(),
         thread_id: id.clone(),
@@ -5648,6 +5676,8 @@ async fn a_failed_log_write_fences_the_thread() {
     let _ = t
         .host
         .command(ClientFrame::SendInput {
+            machine: None,
+            context_records: None,
             req_id: "r".into(),
             client_request_id: "after-fence".into(),
             thread_id: id.clone(),
@@ -5980,6 +6010,8 @@ async fn a_session_signin_left_by_a_restart_is_closed() {
     let _ = t
         .host
         .command(ClientFrame::SendInput {
+            machine: None,
+            context_records: None,
             req_id: "r".into(),
             client_request_id: "wake".into(),
             thread_id: id.clone(),
@@ -6197,6 +6229,7 @@ async fn a_runless_engine_request_is_answered_through_the_session_and_ends_with_
     // The person's answer reaches the engine through the session.
     t.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "sr-answer".into(),
             thread_id: id.clone(),
@@ -6432,6 +6465,7 @@ async fn an_open_runless_request_keeps_its_session_from_the_idle_stop() {
     let open = open_requests(&t, &id).remove(0);
     t.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "keep-answer".into(),
             thread_id: id.clone(),
@@ -7291,6 +7325,7 @@ async fn an_engine_that_cannot_start_waits_for_resend_or_drop() {
     t.fake.set_script(manual());
     t.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "nostart-resend".into(),
             thread_id: id.clone(),
@@ -7482,6 +7517,192 @@ async fn a_steer_whose_send_boundary_cannot_be_written_is_never_sent() {
 }
 
 #[tokio::test]
+async fn recovered_question_answer_is_single_use_and_starts_a_new_run() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().to_path_buf();
+    let (id, request_id) = flaky_first_generation(path.clone(), |t, _| {
+        Box::pin(async move {
+            let id = start_user_thread(&t, "restart-question", Some("start")).await;
+            eventually("turn running", || running(&t, &id)).await;
+            let mut item = late_text(&id, "question-item", "placeholder");
+            item.body = serde_json::from_value(serde_json::json!({
+                "type": "user_input_request",
+                "requestId": "engine-question",
+                "restartMessageEligible": true,
+                "questions": [{
+                    "id": "release",
+                    "header": "Release",
+                    "question": "Which release?",
+                    "options": [{"label": "Hold", "description": "Wait"}]
+                }]
+            }))
+            .unwrap();
+            t.fake.emit(
+                &id,
+                goat2_host::engine::EngineEvent::RequestOpened {
+                    turn_id: t.fake.active_turn(&id).unwrap(),
+                    key: "question-key".into(),
+                    item_id: None,
+                    kind: RequestKind::Question,
+                    summary: "Which release?".into(),
+                    item: Some(Box::new(item)),
+                },
+            );
+            eventually("question opened", || !open_requests(&t, &id).is_empty()).await;
+            let request_id = open_requests(&t, &id)[0].request_id.clone();
+            (id, request_id)
+        })
+    });
+    let t = open_at(&path, None, FakeEngine::new(manual()), 2).await;
+    let request = open_requests(&t, &id)
+        .into_iter()
+        .find(|r| r.request_id == request_id)
+        .expect("question survives restart");
+    let wire = serde_json::to_value(&request).unwrap();
+    assert_eq!(wire["responseMode"], "message");
+    assert_eq!(wire["resumedAfterRestart"], true);
+    let answer = |client: &str| ClientFrame::ResolveRequest {
+        machine: None,
+        req_id: client.into(),
+        client_request_id: client.into(),
+        thread_id: id.clone(),
+        request_id: request_id.clone(),
+        outcome: RequestOutcome::Answered,
+        text: None,
+        answers: Some(serde_json::Map::from_iter([(
+            "release".into(),
+            serde_json::json!("Hold"),
+        )])),
+        option_id: None,
+    };
+    t.host.command(answer("answer-once")).await.unwrap();
+    assert!(t.host.command(answer("answer-twice")).await.is_err());
+    eventually("answer starts run", || !turns(&t, &id).is_empty()).await;
+    let inputs: Vec<_> = events(&t, &id)
+        .into_iter()
+        .filter_map(|e| match e {
+            LogEvent::InputAccepted(i) if i.client_request_id == format!("answer:{request_id}") => {
+                Some(i.text)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs.len(), 1);
+    assert!(
+        inputs[0].contains("Which release?")
+            && inputs[0].contains("Hold")
+            && inputs[0].contains("Wait")
+    );
+}
+
+#[tokio::test]
+async fn direct_child_followup_registers_before_restart() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().to_path_buf();
+    let (parent, child) = flaky_first_generation(path.clone(), |t, _| {
+        Box::pin(async move {
+            let parent = main_bot(&t);
+            send(&t, &parent, "restart-parent", "go", InputMode::Followup).await;
+            eventually("parent running", || running(&t, &parent)).await;
+            let me = caller(&t, &parent).await;
+            let child = child_id(
+                &t.host
+                    .thread_start(
+                        &me,
+                        ThreadStartMcpInput {
+                            task: "first child run".into(),
+                            ..thread_start_input("")
+                        },
+                    )
+                    .await,
+            );
+            eventually("child running", || running(&t, &child)).await;
+            t.fake.finish_turn(&child, "first result");
+            eventually("first child reported", || {
+                t.host
+                    .store()
+                    .fold(&parent)
+                    .is_some_and(|f| !f.running_child_ids.contains(&child))
+            })
+            .await;
+            send(
+                &t,
+                &child,
+                "direct-followup",
+                "second child run",
+                InputMode::Followup,
+            )
+            .await;
+            eventually("followup running", || running(&t, &child)).await;
+            assert!(
+                t.host
+                    .store()
+                    .fold(&parent)
+                    .unwrap()
+                    .running_child_ids
+                    .contains(&child)
+            );
+            (parent, child)
+        })
+    });
+    let t = open_at(&path, None, FakeEngine::new(manual()), 2).await;
+    eventually("followup reported on restart", || events(&t, &parent).iter().any(|event| matches!(event,
+        LogEvent::ChildReported(r) if r.child_thread_id == child && r.status == ChildResultStatus::InterruptedByRestart))).await;
+    let started = events(&t, &parent)
+        .iter()
+        .filter(|event| {
+            matches!(event,
+        LogEvent::ChildStarted(s) if s.child_thread_id == child)
+        })
+        .count();
+    assert_eq!(started, 2);
+}
+
+#[tokio::test]
+async fn accepted_unread_steer_is_held_after_restart() {
+    let keep = tempfile::tempdir().unwrap();
+    let path = keep.path().to_path_buf();
+    let (id, input_id) = flaky_first_generation(path.clone(), |t, _| {
+        Box::pin(async move {
+            let id = start_user_thread(&t, "unread-steer", Some("start")).await;
+            eventually("turn running", || running(&t, &id)).await;
+            let input_id = send(&t, &id, "unread-steer-input", "unread", InputMode::Steer)
+                .await
+                .input_id
+                .unwrap();
+            eventually("steer accepted", || {
+                t.host.store().fold(&id).is_some_and(|f| {
+                    f.steered_inputs
+                        .iter()
+                        .any(|input| input.input_id == input_id)
+                })
+            })
+            .await;
+            (id, input_id)
+        })
+    });
+    let t = open_at(&path, None, FakeEngine::new(manual()), 2).await;
+    let fold = t.host.store().fold(&id).unwrap();
+    assert!(fold.steered_inputs.is_empty());
+    assert!(
+        fold.held_inputs
+            .iter()
+            .any(|held| held.inputs.iter().any(|input| input.input_id == input_id))
+    );
+    assert!(
+        fold.open_requests
+            .iter()
+            .any(|request| request.kind == RequestKind::Resend)
+    );
+    assert!(
+        !t.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, FakeCall::Turn { .. } | FakeCall::Steer { .. }))
+    );
+}
+
+#[tokio::test]
 async fn an_accepted_steer_whose_outcome_is_lost_waits_for_resend_after_a_restart() {
     let keep = tempfile::tempdir().unwrap();
     let path = keep.path().to_path_buf();
@@ -7552,6 +7773,7 @@ fn start_frame(
     parent: Option<&ThreadId>,
 ) -> ClientFrame {
     ClientFrame::StartThread {
+        context_records: None,
         attachments: None,
         machine: None,
         req_id: format!("r-{key}"),
@@ -8240,6 +8462,9 @@ async fn handoff_take_over_checks_the_request_and_is_not_available_yet() {
     let open =
         |request_id: &str, kind: RequestKind, handoff: Option<goat2_contracts::RequestHandoff>| {
             LogEvent::RequestOpened(goat2_contracts::RequestOpened {
+                response_mode: None,
+                restart_questions: None,
+                resumed_after_restart: None,
                 computer_use_app: None,
                 opened_at: None,
                 request_id: request_id.into(),
@@ -8731,6 +8956,7 @@ async fn an_engine_approval_with_a_waiting_card_opens_a_request_and_the_run_fini
         .clone();
     t.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "approve".into(),
             thread_id: id.clone(),
@@ -9476,6 +9702,7 @@ async fn a_person_stop_marks_the_run_and_a_parent_stop_does_not() {
     // The person presses Stop on the bot: interrupted, stoppedBy person.
     t.host
         .command(ClientFrame::StopThread {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "sb-stop".into(),
             thread_id: bot.clone(),
@@ -9573,6 +9800,7 @@ async fn a_person_stop_is_marked_through_a_restart_and_its_cascade_is_not() {
 
             t.host
                 .command(ClientFrame::StopThread {
+                    machine: None,
                     req_id: "r".into(),
                     client_request_id: "sbc-stop".into(),
                     thread_id: bot.clone(),
@@ -9682,6 +9910,7 @@ async fn a_person_stop_while_a_parent_stop_is_ending_the_turn_does_not_mark_it()
     // The person's Stop retries the interrupt (finding 2: intended) but marks nothing.
     t.host
         .command(ClientFrame::StopThread {
+            machine: None,
             req_id: "r".into(),
             client_request_id: "sbp-stop".into(),
             thread_id: child.clone(),
@@ -9740,6 +9969,7 @@ async fn a_person_stop_after_an_interrupt_keeps_the_interrupts_record() {
         assert!(running(&t, id), "the engine holds the interrupt");
         t.host
             .command(ClientFrame::StopThread {
+                machine: None,
                 req_id: "r".into(),
                 client_request_id: format!("sbi-stop-{id}"),
                 thread_id: id.clone(),
@@ -9928,6 +10158,7 @@ async fn stop_held_queue_persists_across_restart_until_resumed_or_emptied() {
             send(&t, &id, "held-2", "second", InputMode::Followup).await;
             t.host
                 .command(ClientFrame::StopThread {
+                    machine: None,
                     req_id: "r".into(),
                     client_request_id: "held-stop".into(),
                     thread_id: id.clone(),
@@ -10004,6 +10235,8 @@ async fn rebuilt_dedupe_across_restart_replays_matching_send_and_rejects_mismatc
     let mismatch = t
         .host
         .command(ClientFrame::SendInput {
+            machine: None,
+            context_records: None,
             req_id: "r2".into(),
             client_request_id: "dr-req-1".into(),
             thread_id: id.clone(),
@@ -10020,6 +10253,7 @@ async fn rebuilt_dedupe_across_restart_replays_matching_send_and_rejects_mismatc
     let wrong_cmd = t
         .host
         .command(ClientFrame::StopThread {
+            machine: None,
             req_id: "r3".into(),
             client_request_id: "dr-req-1".into(),
             thread_id: id.clone(),
@@ -10138,6 +10372,9 @@ async fn operation_handoff_reads_store_without_an_active_run() {
     let id = start_user_thread(&t, "operation-handoff-read", None).await;
     let opened = |id: &str| {
         LogEvent::RequestOpened(goat2_contracts::RequestOpened {
+            response_mode: None,
+            restart_questions: None,
+            resumed_after_restart: None,
             computer_use_app: None,
             opened_at: None,
             request_id: id.into(),
@@ -10228,6 +10465,9 @@ async fn operation_handoff_pages_past_unknown_only_events() {
         Box::pin(async move {
             let id = start_user_thread(&t, "handoff-skipped-page", None).await;
             let opened = goat2_contracts::RequestOpened {
+                response_mode: None,
+                restart_questions: None,
+                resumed_after_restart: None,
                 computer_use_app: None,
                 opened_at: None,
                 request_id: "older-approval".into(),

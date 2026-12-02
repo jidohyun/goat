@@ -301,6 +301,27 @@
       ],
       "type": "object"
     },
+    "ChildRegistration": {
+      "properties": {
+        "acceptedInputsBefore": {
+          "description": "Child lifetime input count when this round was registered. Equality after a restart proves\nthat this round accepted no input, even when earlier rounds ran.",
+          "format": "uint64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "childThreadId": {
+          "$ref": "#/$defs/ThreadId"
+        }
+      },
+      "required": [
+        "childThreadId"
+      ],
+      "type": "object"
+    },
     "ChildReported": {
       "description": "`child.reported` (parent log): written before the parent's model is called.",
       "properties": {
@@ -345,7 +366,8 @@
             "failed",
             "interrupted",
             "unknown",
-            "interrupted_by_restart"
+            "interrupted_by_restart",
+            "not_started"
           ],
           "type": "string"
         },
@@ -658,6 +680,143 @@
         },
         {
           "type": "string"
+        }
+      ]
+    },
+    "ComposerContextRecord": {
+      "description": "One structured context reference attached to a composer message.",
+      "oneOf": [
+        {
+          "properties": {
+            "browserInstanceId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "environmentId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "tab",
+              "type": "string"
+            },
+            "mentionId": {
+              "type": "string"
+            },
+            "tabId": {
+              "type": "string"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "mentionId",
+            "tabId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "appBundleId": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "app",
+              "type": "string"
+            },
+            "mentionId": {
+              "type": "string"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "mentionId",
+            "appBundleId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "appBundleId": {
+              "type": "string"
+            },
+            "appName": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "window",
+              "type": "string"
+            },
+            "mentionId": {
+              "type": "string"
+            },
+            "windowId": {
+              "type": "string"
+            },
+            "windowTitle": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "mentionId",
+            "appBundleId",
+            "windowId"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "thread",
+              "type": "string"
+            },
+            "mentionId": {
+              "type": "string"
+            },
+            "threadId": {
+              "type": "string"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "mentionId",
+            "threadId"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1065,10 +1224,26 @@
           },
           "type": "array"
         },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadReport"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "runningChildIds": {
           "description": "Children started and not yet reported: the host's record of unreported children (restart\nreporting). Since goat2 9f5e8d8 `card.children` is derived from the child cards, not from this.",
           "items": {
             "$ref": "#/$defs/ThreadId"
+          },
+          "type": "array"
+        },
+        "runningChildRegistrations": {
+          "items": {
+            "$ref": "#/$defs/ChildRegistration"
           },
           "type": "array"
         },
@@ -1382,6 +1557,12 @@
         "clientRequestId": {
           "description": "Idempotency key, kept so the host dedupes across restarts. Host-generated for child and\nsystem inputs.",
           "type": "string"
+        },
+        "contextRecords": {
+          "items": {
+            "$ref": "#/$defs/ComposerContextRecord"
+          },
+          "type": "array"
         },
         "createdBy": {
           "$ref": "#/$defs/Actor",
@@ -2491,6 +2672,12 @@
           },
           "type": "array"
         },
+        "contextRecords": {
+          "items": {
+            "$ref": "#/$defs/ComposerContextRecord"
+          },
+          "type": "array"
+        },
         "createdBy": {
           "$ref": "#/$defs/Actor",
           "description": "Lane A's store slice copies these from `input.accepted` and keeps them through checkpoints\nand compaction so a queued input delivered after a restart still gets its sender note.\nThe thread-store fold copies them when it queues the input; every later move (steer,\nresend hold, return to the queue) keeps the whole entry. Absent on inputs accepted without\nthem and in checkpoints written before C5-43b."
@@ -2707,6 +2894,33 @@
         "requestId": {
           "$ref": "#/$defs/RequestId"
         },
+        "responseMode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestResponseMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The answer is submitted as a new message after the original session has ended."
+        },
+        "restartQuestions": {
+          "description": "Validated source questions that may reopen in message mode after a restart. Present only\nwhen the producer proved non-empty text and non-native-subagent origin.",
+          "items": {
+            "$ref": "#/$defs/UserInputQuestion"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "resumedAfterRestart": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "runId": {
           "anyOf": [
             {
@@ -2815,6 +3029,19 @@
         "outcome"
       ],
       "type": "object"
+    },
+    "RequestResponseMode": {
+      "anyOf": [
+        {
+          "enum": [
+            "message"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
     },
     "RequestSecret": {
       "description": "What a `request.opened` of kind `secret` asks for: [SecretRequest] without its request id,\nstatus and machine (the request and its resolution carry those). No value is ever stored.",
@@ -2985,6 +3212,55 @@
         }
       ]
     },
+    "ScreenCallMeta": {
+      "description": "A privacy-limited receipt for one answered screen operation.",
+      "properties": {
+        "durationMs": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "errorCode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "shortcut": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScreenTargetLabel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verb": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "verb",
+        "outcome",
+        "durationMs"
+      ],
+      "type": "object"
+    },
     "ScreenCellActionKind": {
       "anyOf": [
         {
@@ -3067,6 +3343,15 @@
         "actionCount": {
           "format": "double",
           "type": "number"
+        },
+        "calls": {
+          "items": {
+            "$ref": "#/$defs/ScreenCallMeta"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "cellId": {
           "type": "string"
@@ -3555,6 +3840,17 @@
             "null"
           ]
         },
+        "childRegistration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChildRegistration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Per-round child registration metadata accompanying child.started on the parent log."
+        },
         "followUpMode": {
           "anyOf": [
             {
@@ -3641,6 +3937,17 @@
             }
           ],
           "description": "Host-written with modelSelection only while the thread has never started (G9). A started\nthread changes instance only through `provider.switched` (G16)."
+        },
+        "report": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadReport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Explicit child result, retained independently of the run's final assistant message."
         },
         "runtimeMode": {
           "anyOf": [
@@ -3868,6 +4175,41 @@
             "bot",
             "worker",
             "user"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
+    "ThreadReport": {
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/ThreadReportOutcome"
+        },
+        "runId": {
+          "$ref": "#/$defs/RunId"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "runId",
+        "outcome",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "ThreadReportOutcome": {
+      "anyOf": [
+        {
+          "enum": [
+            "succeeded",
+            "failed",
+            "blocked",
+            "cancelled"
           ],
           "type": "string"
         },
@@ -4380,6 +4722,13 @@
             },
             "requestId": {
               "$ref": "#/$defs/RequestId"
+            },
+            "restartMessageEligible": {
+              "description": "Durable producer evidence that every source question had text and the request was not\nmade by a provider-native subagent. Absent/false fails closed during host recovery.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "type": {
               "const": "user_input_request",

@@ -88,6 +88,7 @@ impl TestEnv {
 async fn start_thread(host: &Host, req_id: &str, runtime_mode: Option<RuntimeMode>) -> ThreadId {
     let resp = host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: req_id.into(),
@@ -752,6 +753,7 @@ async fn mcp_schedule_run_refuses_non_full_access_caller() {
     // Person approves the schedule.write request.
     env.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "approve-sched-1".into(),
             client_request_id: "approve-sched-1".into(),
             thread_id: tid.clone(),
@@ -932,6 +934,7 @@ async fn mcp_schedule_approval_gate_covers_create_update_delete_and_decline() {
 
     env.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "decline-1".into(),
             client_request_id: "decline-1".into(),
             thread_id: tid.clone(),
@@ -972,6 +975,8 @@ async fn mcp_schedule_approval_gate_covers_create_update_delete_and_decline() {
     }
     env.host
         .command(ClientFrame::SendInput {
+            machine: None,
+            context_records: None,
             req_id: "run-2".into(),
             client_request_id: "run-2".into(),
             thread_id: tid.clone(),
@@ -1002,6 +1007,7 @@ async fn mcp_schedule_approval_gate_covers_create_update_delete_and_decline() {
 
     env.host
         .command(ClientFrame::ResolveRequest {
+            machine: None,
             req_id: "accept-2".into(),
             client_request_id: "accept-2".into(),
             thread_id: tid.clone(),
@@ -1224,6 +1230,8 @@ async fn mcp_schedule_hard_blocks_recursive_create_from_fresh_and_bound_schedule
 
     env.host
         .command(ClientFrame::SendInput {
+            machine: None,
+            context_records: None,
             req_id: "normal-after-sched".into(),
             client_request_id: "normal-after-sched".into(),
             thread_id: owner_tid.clone(),
@@ -1810,6 +1818,7 @@ async fn ws_scheduled_task_frames_are_closed_bounded_and_validate_bound_thread()
     let bound_res = env
         .host
         .command(goat2_contracts::ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: "st-p".into(),

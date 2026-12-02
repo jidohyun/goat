@@ -201,6 +201,11 @@ impl EngineFactory for CodexEngineFactory {
         crate::capabilities::codex_capabilities()
     }
 
+    /// Codex MCP tool approvals carry verified server/tool identity and screen calls are redacted.
+    fn screen_approval_identity(&self) -> bool {
+        true
+    }
+
     /// v1 `CodexTextGeneration` (src/text_generation.rs): one `codex exec` per call.
     async fn generate_text(
         &self,
@@ -3029,7 +3034,8 @@ impl Actor {
                     ordinal,
                     now,
                 );
-                let (item, ids) = approvals::user_input_item(&ctx, &p.questions);
+                let (item, ids) =
+                    approvals::user_input_item(&ctx, &p.questions, subagent_thread.is_some());
                 (item, RequestKind::Question, PendingKind::UserInput { ids })
             }
             ServerRequest::Elicitation(p) => {
