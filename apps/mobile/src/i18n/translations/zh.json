@@ -1,4 +1,7 @@
 {
+  "fb905b3823736278": "{model}, {period}",
+  "11a5a798041da0a8": "{tokens} tokens",
+  "ed6bb7819c246893": "Daily usage by model isn't available yet. This shows the total for the period.",
   "0df2005b6be2aa79": "暂停期间，智能体无法在此环境中读取或保存 GOAT 记忆。这段时间的消息也不会纳入以后的摘要。暂停时已在发送的请求仍可能完成。",
   "bff6d8d7d2ebfda1": "记忆设置已更新。",
   "fc747df3adbcb304": "在对话中使用 GOAT 记忆",
@@ -582,5 +585,8 @@
   "fcc03ac164ca00af": "每活跃小时 {tokens}",
   "fce17caaa0d1a45b": "未定价",
   "791d30fae1b05310": "Choose a machine",
-  "727c78648636b42c": "Library machine, {machine}. Double tap to change."
+  "727c78648636b42c": "Library machine, {machine}. Double tap to change.",
+  "a4faed3c6b1bc556": "Searching memory...",
+  "410e8a2d2a865c55": "Could not search memory. Please try again.",
+  "ae5d0acc44abf889": "Search is incomplete. Some matches may be missing."
 }

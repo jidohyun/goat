@@ -1,4 +1,7 @@
 {
+  "fb905b3823736278": "{model}, {period}",
+  "11a5a798041da0a8": "{tokens} tokens",
+  "ed6bb7819c246893": "Daily usage by model isn't available yet. This shows the total for the period.",
   "0df2005b6be2aa79": "Während der Pause können Agenten in dieser Umgebung keine GOAT-Erinnerungen lesen oder speichern. Nachrichten aus dieser Zeit werden von künftigen Zusammenfassungen ausgeschlossen. Eine Anfrage, die beim Pausieren schon unterwegs war, kann noch abgeschlossen werden.",
   "bff6d8d7d2ebfda1": "Die Gedächtniseinstellungen wurden aktualisiert.",
   "fc747df3adbcb304": "GOAT-Gedächtnis in Unterhaltungen verwenden",
@@ -582,5 +585,8 @@
   "fcc03ac164ca00af": "{tokens} pro aktiver Stunde",
   "fce17caaa0d1a45b": "Ohne Preis",
   "791d30fae1b05310": "Choose a machine",
-  "727c78648636b42c": "Library machine, {machine}. Double tap to change."
+  "727c78648636b42c": "Library machine, {machine}. Double tap to change.",
+  "a4faed3c6b1bc556": "Searching memory...",
+  "410e8a2d2a865c55": "Could not search memory. Please try again.",
+  "ae5d0acc44abf889": "Search is incomplete. Some matches may be missing."
 }
