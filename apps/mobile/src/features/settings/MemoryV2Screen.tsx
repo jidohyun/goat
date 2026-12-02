@@ -781,7 +781,16 @@ function MemoryV2ConnectedScreen({
           </View>
         ) : null;
   if (!online) {
-    return <ScreenScrollView contentInsetAdjustmentBehavior="automatic"><View className="px-4 py-4">{undoToast}</View></ScreenScrollView>;
+    return (
+      <ScreenScrollView contentInsetAdjustmentBehavior="automatic">
+        <View className="gap-3 px-4 py-4">
+          <Text textRole="footnote" className="text-foreground-muted">
+            {gt("Reconnect this environment to manage its memory.")}
+          </Text>
+          {undoToast}
+        </View>
+      </ScreenScrollView>
+    );
   }
   return (
     <View className="relative flex-1">

@@ -505,6 +505,7 @@ describe("MemoryV2Screen 3-tab rendering and copy guardrails", () => {
       await act(async () => { vi.advanceTimersByTime(2000); root?.render(<MemoryV2Screen {...props} online={false} />); });
       await act(async () => { vi.advanceTimersByTime(20000); });
       expect(el.textContent).toContain("Removed USER.md");
+      expect(el.textContent).toContain("Reconnect this environment to manage its memory.");
       await act(async () => { root?.render(<MemoryV2Screen {...props} online />); });
       const toast = findButtonExact(el, "Undo")!.parentElement!.parentElement!;
       await act(async () => { toast.dispatchEvent(new Event("touchstart", { bubbles: true })); });
