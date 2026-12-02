@@ -439,6 +439,19 @@ function buildCommandBody(
         });
       }
       if (input.answers !== undefined) {
+        // The GOAT 2 wire has no field for files attached to an answer. Refuse visibly instead of
+        // resolving the question with the text alone, which would silently drop the attachment.
+        if (
+          input.attachmentsByQuestionId !== undefined &&
+          Object.values(input.attachmentsByQuestionId).some((items) => items.length > 0)
+        ) {
+          return Effect.fail(
+            dispatchError(
+              input,
+              "Files attached to an answer can't be sent to this computer yet. Remove the attachment and answer again.",
+            ),
+          );
+        }
         const answerEntries = Object.entries(input.answers);
         if (answerEntries.length === 1 && answerEntries[0]?.[0] === GOAT2_DECISION_QUESTION_ID) {
           const rawChoice = answerEntries[0][1];
