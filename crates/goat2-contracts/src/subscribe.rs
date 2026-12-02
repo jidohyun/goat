@@ -1591,6 +1591,15 @@ pub enum ClientFrame {
         #[schemars(length(min = 1, max = 256))]
         sub_id: String,
         thread_id: ThreadId,
+        /// Destination machine; omitted for this host.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "closed_optional_machine_ref"
+        )]
+        #[ts(optional)]
+        #[schemars(with = "ClosedMachineRef")]
+        machine: Option<crate::MachineRef>,
         after: Option<ThreadCursor>,
         /// `true`: request a compact mobile tail (default [crate::limits::COMPACT_REPLAY_MAX_TURNS]
         /// turns and [crate::limits::COMPACT_REPLAY_MAX_BYTES] raw bytes, including the latest
@@ -1656,6 +1665,15 @@ pub enum ClientFrame {
         #[schemars(length(min = 1, max = 256))]
         req_id: String,
         thread_id: ThreadId,
+        /// Destination machine; omitted for this host.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "closed_optional_machine_ref"
+        )]
+        #[ts(optional)]
+        #[schemars(with = "ClosedMachineRef")]
+        machine: Option<crate::MachineRef>,
         #[serde(with = "crate::serde_util::safe_u64")]
         #[ts(as = "u64")]
         #[schemars(with = "u64")]
@@ -2421,6 +2439,14 @@ pub enum ClientFrame {
         #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "closed_optional_machine_ref"
+        )]
+        #[ts(optional)]
+        #[schemars(with = "ClosedMachineRef")]
+        machine: Option<crate::MachineRef>,
         text: String,
         #[serde(deserialize_with = "known_input_mode")]
         #[ts(as = "InputModeKnown")]
@@ -2653,6 +2679,14 @@ pub enum ClientFrame {
         #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "closed_optional_machine_ref"
+        )]
+        #[ts(optional)]
+        #[schemars(with = "ClosedMachineRef")]
+        machine: Option<crate::MachineRef>,
     },
     /// Stop chosen agents of `threadId` (the parent): app-owned child threads and provider-native
     /// subagents, each fenced by the run the client saw (P3-A agents view). Closed like the other
@@ -2721,6 +2755,14 @@ pub enum ClientFrame {
         #[schemars(length(min = 1, max = 256))]
         client_request_id: String,
         thread_id: ThreadId,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "closed_optional_machine_ref"
+        )]
+        #[ts(optional)]
+        #[schemars(with = "ClosedMachineRef")]
+        machine: Option<crate::MachineRef>,
         request_id: RequestId,
         #[serde(deserialize_with = "known_request_outcome")]
         #[ts(as = "RequestOutcomeKnown")]
@@ -4384,7 +4426,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::storage_cleanup::ThreadWorkspaceStatus")]
-    pub thread_workspace_status: Option<crate::storage_cleanup::ThreadWorkspaceStatus>,
+    pub thread_workspace_status: Option<Box<crate::storage_cleanup::ThreadWorkspaceStatus>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -4543,7 +4585,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::GitActionResult")]
-    pub git_action: Option<crate::GitActionResult>,
+    pub git_action: Option<Box<crate::GitActionResult>>,
     /// Result of `git_create_branch`. Absent-only; null is invalid.
     #[serde(
         default,
@@ -4597,7 +4639,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::PullRequestDetail")]
-    pub pull_request_detail: Option<crate::PullRequestDetail>,
+    pub pull_request_detail: Option<Box<crate::PullRequestDetail>>,
     /// Result of `thread_pull_request` (P3-G). Absent-only; null is invalid.
     #[serde(
         default,
@@ -4606,7 +4648,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::ThreadPullRequestStatus")]
-    pub thread_pull_request: Option<crate::ThreadPullRequestStatus>,
+    pub thread_pull_request: Option<Box<crate::ThreadPullRequestStatus>>,
     /// Result of search_threads (P5-S).
     #[serde(
         default,
@@ -4706,7 +4748,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::ProjectCreateResult")]
-    pub project_created: Option<crate::ProjectCreateResult>,
+    pub project_created: Option<Box<crate::ProjectCreateResult>>,
     /// `update_project`: the updated project; `delete_project`: the deleted one.
     #[serde(
         default,
@@ -4724,7 +4766,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::ProjectOpened")]
-    pub project_opened: Option<crate::ProjectOpened>,
+    pub project_opened: Option<Box<crate::ProjectOpened>>,
     /// `stop_agents`: one result per target, in request order. Absent for every other command;
     /// never null.
     #[serde(

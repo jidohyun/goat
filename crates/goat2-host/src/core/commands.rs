@@ -1187,7 +1187,7 @@ async fn handle_read_command(host: &Host, key: String, frame: Command) -> Comman
         crate::api::WsHost::reserve_read(host, &key, dedupe_args(&frame)).await?;
         let status = crate::worktree::restore::get_thread_workspace_status(host, thread_id).await;
         return Ok(CommandValue {
-            thread_workspace_status: Some(status),
+            thread_workspace_status: Some(Box::new(status)),
             ..CommandValue::default()
         });
     }
@@ -1229,6 +1229,54 @@ fn reserve_remote_start(host: &Host, key: &str, args: &serde_json::Value) {
             rerun: true,
         },
     );
+}
+
+/// A person's send, stop or answer naming another mesh machine (kept out of
+/// [handle_merge_back_inner]'s frame: its tests run close to the debug stack limit).
+#[inline(never)]
+fn is_remote_control(host: &Host, frame: &Command) -> bool {
+    match frame {
+        Command::SendInput {
+            machine: Some(machine),
+            ..
+        }
+        | Command::StopThread {
+            machine: Some(machine),
+            ..
+        }
+        | Command::ResolveRequest {
+            machine: Some(machine),
+            ..
+        } => crate::mcp::remote_dispatch::resolve_target_machine(host, machine).is_some(),
+        _ => false,
+    }
+}
+
+/// Forwards a person's command to the machine it names (see [is_remote_control]).
+async fn remote_control_command(
+    host: &Host,
+    frame: Command,
+) -> Result<crate::api::CommandValue, Refused> {
+    let machine = match &frame {
+        Command::SendInput {
+            machine: Some(machine),
+            ..
+        }
+        | Command::StopThread {
+            machine: Some(machine),
+            ..
+        }
+        | Command::ResolveRequest {
+            machine: Some(machine),
+            ..
+        } => machine.clone(),
+        _ => {
+            return Err(command_error(Reason::InvalidRequest, "not a remote command").into());
+        }
+    };
+    crate::mcp::remote_dispatch::ui_thread_control(host, &machine, frame)
+        .await
+        .map_err(Refused::passing_error)
 }
 
 async fn handle_merge_back_inner(
@@ -1583,9 +1631,11 @@ async fn handle_merge_back_inner(
         return reply;
     }
     // External work runs outside the lock so other commands can proceed.
-    let unlocked = matches!(
-        frame,
-        Command::SearchAcpRegistry { .. }
+    let remote_control = is_remote_control(host, &frame);
+    let unlocked = remote_control
+        || matches!(
+            frame,
+            Command::SearchAcpRegistry { .. }
             | Command::PrepareAcpRegistryAgent { .. }
             | Command::RescanGlobalSkills { .. }
             | Command::TerminalOpenTui { .. }
@@ -1609,7 +1659,7 @@ async fn handle_merge_back_inner(
             | Command::OpenMachine { .. }
             | Command::SetMachineInterest { .. }
             | Command::StartThread { machine: Some(_), .. }
-    );
+        );
     let (guard, answered) = if alongside {
         // Not registered: the first call's entry stays the one repeats see.
         drop(guard);
@@ -1642,17 +1692,18 @@ async fn handle_merge_back_inner(
         host,
         key: &key,
         answered,
-        unknown_on_drop: matches!(
-            frame,
-            Command::GitRunAction { .. }
-                | Command::GitCreateBranch { .. }
-                | Command::GitCheckoutBranch { .. }
-                | Command::GitDeleteBranch { .. }
-                | Command::StartThread {
-                    machine: Some(_),
-                    ..
-                }
-        ),
+        unknown_on_drop: remote_control
+            || matches!(
+                frame,
+                Command::GitRunAction { .. }
+                    | Command::GitCreateBranch { .. }
+                    | Command::GitCheckoutBranch { .. }
+                    | Command::GitDeleteBranch { .. }
+                    | Command::StartThread {
+                        machine: Some(_),
+                        ..
+                    }
+            ),
     };
     // A file save's cached reply keeps no path; a replay rebuilds it from the retry's own arguments
     // (lane C review on be147f7).
@@ -1674,11 +1725,15 @@ async fn handle_merge_back_inner(
     );
     // MCP thread.send_attachments: the person's send_input arm, with the calling run checked by the
     // thread's actor when it admits the input (see [send_with_attachments]).
-    let executed = match caller_run {
-        Some(caller) if matches!(frame, Command::SendInput { .. }) => {
-            Box::pin(execute_send_for(host, frame, caller)).await
+    let executed = if remote_control && caller_run.is_none() {
+        Box::pin(remote_control_command(host, frame)).await
+    } else {
+        match caller_run {
+            Some(caller) if matches!(frame, Command::SendInput { .. }) => {
+                Box::pin(execute_send_for(host, frame, caller)).await
+            }
+            _ => execute(host, frame, arrived, conn_id, conn_alive.as_ref()).await,
         }
-        _ => execute(host, frame, arrived, conn_id, conn_alive.as_ref()).await,
     };
     let _guard = match guard {
         Some(guard) => guard,
@@ -3463,6 +3518,67 @@ async fn execute_0(host: &Host, frame: Command, arrived: tokio::time::Instant) -
     }
 }
 
+/// The remote branch of execute_1's StartThread (person-origin start on another machine).
+#[inline(never)]
+async fn execute_remote_start(host: &Host, frame: Command) -> Executed {
+    let Command::StartThread {
+        machine: Some(machine),
+        client_request_id,
+        kind,
+        title,
+        bot_id,
+        parent,
+        side_chat_of,
+        model_selection,
+        runtime_mode,
+        cwd,
+        text,
+        attachments,
+        mode,
+        workspace_strategy,
+        project_id,
+        ..
+    } = frame
+    else {
+        return Err(command_error(Reason::InvalidRequest, "not a remote thread start").into());
+    };
+    if kind != ThreadKind::User
+        || bot_id.is_some()
+        || parent.is_some()
+        || side_chat_of.is_some()
+        || attachments.as_ref().is_some_and(|a| !a.is_empty())
+        || mode.is_some()
+    {
+        return Err(
+            command_error(Reason::InvalidRequest, "unsupported remote start options").into(),
+        );
+    }
+    let model_selection = model_selection
+        .ok_or_else(|| command_error(Reason::InvalidRequest, "modelSelection is required"))?;
+    if runtime_mode
+        .as_ref()
+        .is_some_and(|m| crate::bot::routing::exceeds(&RuntimeMode::FullAccess, m))
+    {
+        return Err(command_error(Reason::NotAllowed, "unsupported runtime mode").into());
+    }
+    // Boxed: the peer dial and handshake would otherwise grow every command future (stack overflow in debug tests).
+    Box::pin(crate::mcp::remote_dispatch::ui_start_remote(
+        host,
+        &machine,
+        crate::mcp::remote_dispatch::UiStartRequest {
+            client_request_id,
+            title,
+            model_selection,
+            runtime_mode,
+            cwd,
+            text,
+            workspace_strategy,
+            project_id,
+        },
+    ))
+    .await
+}
+
 #[allow(unused_variables)]
 async fn execute_1(
     host: &Host,
@@ -3554,62 +3670,13 @@ async fn execute_1(
                 )),
             }
         }
-        Command::StartThread {
-            machine: Some(machine),
-            client_request_id,
-            kind,
-            title,
-            bot_id,
-            parent,
-            side_chat_of,
-            model_selection,
-            runtime_mode,
-            cwd,
-            text,
-            attachments,
-            mode,
-            workspace_strategy,
-            project_id,
-            ..
+        frame @ Command::StartThread {
+            machine: Some(_), ..
         } => {
-            if kind != ThreadKind::User
-                || bot_id.is_some()
-                || parent.is_some()
-                || side_chat_of.is_some()
-                || attachments.as_ref().is_some_and(|a| !a.is_empty())
-                || mode.is_some()
-            {
-                return Err(command_error(
-                    Reason::InvalidRequest,
-                    "unsupported remote start options",
-                )
-                .into());
-            }
-            let model_selection = model_selection.ok_or_else(|| {
-                command_error(Reason::InvalidRequest, "modelSelection is required")
-            })?;
-            if runtime_mode
-                .as_ref()
-                .is_some_and(|m| crate::bot::routing::exceeds(&RuntimeMode::FullAccess, m))
-            {
-                return Err(command_error(Reason::NotAllowed, "unsupported runtime mode").into());
-            }
-            // Boxed: the peer dial and handshake would otherwise grow every command future (stack overflow in debug tests).
-            Box::pin(crate::mcp::remote_dispatch::ui_start_remote(
-                host,
-                &machine,
-                crate::mcp::remote_dispatch::UiStartRequest {
-                    client_request_id,
-                    title,
-                    model_selection,
-                    runtime_mode,
-                    cwd,
-                    text,
-                    workspace_strategy,
-                    project_id,
-                },
-            ))
-            .await
+            // Own boxed frame: this arm's locals would otherwise sit in execute_1's debug poll frame on
+            // every StartThread, and core::commands dedupe_tests merge_back_* overflowed the 2 MiB
+            // test-thread stack after the remote start landed (28c6dc57b6).
+            Box::pin(execute_remote_start(host, frame)).await
         }
         Command::StartThread {
             client_request_id,
@@ -3887,7 +3954,7 @@ async fn execute_2(host: &Host, frame: Command, arrived: tokio::time::Instant) -
             let status =
                 crate::worktree::restore::get_thread_workspace_status(host, &thread_id).await;
             Ok(CommandValue {
-                thread_workspace_status: Some(status),
+                thread_workspace_status: Some(Box::new(status)),
                 ..CommandValue::default()
             })
         }
@@ -5427,7 +5494,7 @@ async fn execute_10(host: &Host, frame: Command, arrived: tokio::time::Instant) 
             };
             match host.inner.forge.git_run_action(input, thread_id).await {
                 Ok(result) => Ok(CommandValue {
-                    git_action: Some(result),
+                    git_action: Some(Box::new(result)),
                     ..Default::default()
                 }),
                 Err(err) => {
@@ -5652,9 +5719,9 @@ async fn project_frame(host: &Host, frame: &Command) -> Executed {
     .map_err(|e: Box<crate::projects::frames::Fail>| Refused::from(*e))?;
     let mut value = CommandValue::default();
     match answer {
-        FrameAnswer::Created(created) => value.project_created = Some(created),
+        FrameAnswer::Created(created) => value.project_created = Some(Box::new(created)),
         FrameAnswer::Project(project) => value.project = Some(project),
-        FrameAnswer::Opened(opened) => value.project_opened = Some(opened),
+        FrameAnswer::Opened(opened) => value.project_opened = Some(Box::new(opened)),
     }
     Ok(value)
 }
@@ -6616,6 +6683,9 @@ impl WsHost for Host {
             .find(|(nid, _, _)| nid == pen_node_id)
             .map(|(_, dev, _)| dev)
     }
+    fn peer_dialer(&self) -> Option<Arc<dyn crate::mcp::remote_dispatch::PeerDialer>> {
+        self.inner.remote_dispatch.current_dialer()
+    }
     fn files_internal_dir(&self) -> Option<std::path::PathBuf> {
         Some(self.inner.opts.data_dir.clone())
     }
@@ -6854,6 +6924,16 @@ impl WsHost for Host {
         request: crate::mcp::remote_dispatch::PeerRpcRequest,
     ) -> crate::mcp::remote_dispatch::PeerRpcResponse {
         crate::mcp::remote_dispatch::handle_peer_rpc(self, peer, request).await
+    }
+
+    async fn handle_peer_rpc_with_access(
+        &self,
+        peer: &crate::ws::peer::Peer,
+        request: crate::mcp::remote_dispatch::PeerRpcRequest,
+        access: &crate::ws::peer::PeerAccess,
+    ) -> crate::mcp::remote_dispatch::PeerRpcResponse {
+        crate::mcp::remote_dispatch::handle_peer_rpc_with_access(self, peer, request, Some(access))
+            .await
     }
 
     fn remote_cards(&self) -> Option<Arc<goat2_mesh::remote::RemoteCards>> {
@@ -7469,6 +7549,21 @@ mod dedupe_tests {
         assert!(entry(vec![file("a")]).matches(&start(Some(vec![file("a")])), &args));
         assert!(!entry(vec![file("a")]).matches(&start(Some(vec![file("b")])), &args));
         assert!(!entry(vec![file("a")]).matches(&start(None), &args));
+    }
+
+    /// Debug async frames on the command path hold CommandValue by value about 180 times
+    /// (handle_merge_back_inner alone ~48 slots), so its size sets how deep merge_test and the
+    /// merge_back_* tests can go on the default 2 MiB test-thread stack (18ff42c6090 at 11,744 B
+    /// and the remote start at 11,488 B both overflowed). Box new large struct payloads instead of
+    /// raising this bound or the test stack.
+    #[test]
+    fn command_value_stays_small_enough_for_the_debug_command_stack() {
+        let size = std::mem::size_of::<CommandValue>();
+        println!("CommandValue: {size} bytes");
+        assert!(
+            size <= 8_192,
+            "CommandValue grew to {size} bytes; box the new large Option<struct> field"
+        );
     }
 
     #[tokio::test]
@@ -8381,6 +8476,7 @@ mod dedupe_tests {
             rerun: false,
         };
         let same_send = Command::SendInput {
+            machine: None,
             req_id: "r1".into(),
             client_request_id: "c1".into(),
             thread_id: thread_id.clone(),
@@ -8390,6 +8486,7 @@ mod dedupe_tests {
             workspace_strategy: None,
         };
         let diff_text = Command::SendInput {
+            machine: None,
             req_id: "r2".into(),
             client_request_id: "c1".into(),
             thread_id: thread_id.clone(),
@@ -8399,6 +8496,7 @@ mod dedupe_tests {
             workspace_strategy: None,
         };
         let diff_cmd = Command::StopThread {
+            machine: None,
             req_id: "r3".into(),
             client_request_id: "c1".into(),
             thread_id: thread_id.clone(),

@@ -19,6 +19,7 @@ mod mcp_terminal;
 mod mcp_terminal_tests;
 pub(crate) mod pr_watch;
 pub(crate) mod queue_policy;
+mod restart_recovery_helpers;
 pub mod sched;
 pub(crate) mod secret_ledger;
 pub mod settle;
@@ -249,6 +250,9 @@ pub struct HostOptions {
     /// `SecretReference` entries and `AnswerSecretRequest` reference answers; `None` wires
     /// [crate::secrets::OnePasswordReader::from_data_dir] at host open.
     pub secret_reader: Option<Arc<dyn crate::secrets::ReferenceReader>>,
+    /// Optional override for the OS passkey backend; `None` wires
+    /// [crate::secrets::default_passkey_backend] at host open.
+    pub passkey_backend: Option<Arc<dyn crate::secrets::PasskeyBackend>>,
     /// Clock used by the host's [crate::secrets::SecretRequests] service and secret-request expiry
     /// checks; `None` uses the system clock. Tests inject one to advance time without waiting.
     pub secret_clock: Option<crate::secrets::Clock>,
@@ -391,6 +395,7 @@ impl HostOptions {
             restart_stale_deadline: Duration::from_secs(5),
             bot_guards: crate::bot::guards::GuardOptions::default(),
             secret_reader: None,
+            passkey_backend: None,
             secret_clock: None,
             app_engine: None,
             cua_desk: None,
@@ -728,6 +733,8 @@ pub(crate) struct Inner {
     pub wait_mode: Mutex<HashMap<RunId, HashSet<ThreadId>>>,
     /// Child slots reserved by in-flight starts, per parent (atomic cap check).
     pub child_reservations: Mutex<HashMap<ThreadId, usize>>,
+    /// Serializes follow-up child.started read-check-append across MCP and direct human sends.
+    pub child_registrations: Mutex<()>,
     /// Per-thread run fence: a run ends and MCP writes for that run commit under this lock, so
     /// a write either lands inside its run or is refused.
     fences: Mutex<HashMap<ThreadId, Arc<tokio::sync::Mutex<()>>>>,
@@ -802,6 +809,8 @@ pub(crate) struct Inner {
     /// Password-manager reference reader for external MCP server `SecretReference` slots and
     /// `AnswerSecretRequest` reference answers (`OnePasswordReader` by default, or test override).
     pub secret_reader: Arc<dyn crate::secrets::ReferenceReader>,
+    /// Host-owned OS passkey backend (`default_passkey_backend()` by default, or test override).
+    pub passkey_backend: Arc<dyn crate::secrets::PasskeyBackend>,
     /// Clock used by [Self::secret_requests] and secret request expiry checks.
     pub secret_clock: crate::secrets::Clock,
     /// Host-owned secure-input service (`<dataDir>/secrets`, Blocker S6 / docs/structure/71 I-3),
@@ -1039,6 +1048,10 @@ impl Host {
                     &opts.data_dir,
                 ))
             });
+        let passkey_backend: Arc<dyn crate::secrets::PasskeyBackend> = opts
+            .passkey_backend
+            .clone()
+            .unwrap_or_else(crate::secrets::default_passkey_backend);
         let secret_clock = opts
             .secret_clock
             .clone()
@@ -1288,6 +1301,7 @@ impl Host {
                 waiters: Mutex::new(HashMap::new()),
                 wait_mode: Mutex::new(HashMap::new()),
                 child_reservations: Mutex::new(HashMap::new()),
+                child_registrations: Mutex::new(()),
                 fences: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
@@ -1324,6 +1338,7 @@ impl Host {
                 skills,
                 mcp_servers,
                 secret_reader,
+                passkey_backend,
                 secret_clock,
                 secret_requests: OnceLock::new(),
                 secret_events,
@@ -1581,6 +1596,11 @@ impl Host {
     /// Password-manager reference reader wired into this host.
     pub fn secret_reader(&self) -> &Arc<dyn crate::secrets::ReferenceReader> {
         &self.inner.secret_reader
+    }
+
+    /// OS passkey backend wired into this host (`default_passkey_backend()` by default).
+    pub fn passkey_backend(&self) -> &Arc<dyn crate::secrets::PasskeyBackend> {
+        &self.inner.passkey_backend
     }
 
     /// Scope that secret refs minted for `thread_id` are bound to (v1 `thread.projectId`).

@@ -538,6 +538,10 @@ pub trait WsHost: Send + Sync + 'static {
     fn peer_device_id(&self, _pen_node_id: &str) -> Option<String> {
         None
     }
+    /// Authenticated peer transport for remote read-only UI streams.
+    fn peer_dialer(&self) -> Option<Arc<dyn crate::mcp::remote_dispatch::PeerDialer>> {
+        None
+    }
     /// The live fleet snapshot (lane C's fleet frame; stage A: this device alone, lane R-E).
     /// None = not known yet (the feed waits); Err = the feed is off on this host, with the reason.
     /// Wakes with [WsHost::watch_host_status].
@@ -673,6 +677,15 @@ pub trait WsHost: Send + Sync + 'static {
             "Remote dispatch RPC is not enabled on this host",
             false,
         )
+    }
+    /// RPC dispatch with the live authenticated peer policy from the mesh listener.
+    async fn handle_peer_rpc_with_access(
+        &self,
+        peer: &crate::ws::peer::Peer,
+        request: crate::mcp::remote_dispatch::PeerRpcRequest,
+        _access: &crate::ws::peer::PeerAccess,
+    ) -> crate::mcp::remote_dispatch::PeerRpcResponse {
+        self.handle_peer_rpc(peer, request).await
     }
 }
 
@@ -966,6 +979,8 @@ pub struct ThreadListArgs {
     pub project_id: Option<goat2_contracts::ProjectId>,
     #[serde(default)]
     pub all_projects: Option<bool>,
+    #[serde(default)]
+    pub all_hosts: Option<bool>,
     #[serde(default)]
     pub host: Option<String>,
     #[serde(default)]
