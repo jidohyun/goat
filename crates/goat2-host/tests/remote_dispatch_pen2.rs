@@ -179,6 +179,7 @@ async fn create_active_thread(
 ) -> (ThreadId, Caller) {
     let tid = host
         .command(ClientFrame::StartThread {
+            context_records: None,
             attachments: None,
             machine: None,
             req_id: format!("req-{key}"),

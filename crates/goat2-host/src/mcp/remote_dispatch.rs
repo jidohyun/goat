@@ -1999,6 +1999,7 @@ pub async fn thread_launch(host: &Host, caller: &Caller, args: ThreadLaunchArgs)
     let mut launch_status: Option<&'static str> = None;
     if let Some(message) = args.message.filter(|m| !m.trim().is_empty()) {
         let input = NewInput {
+            context_records: Vec::new(),
             caller_run: None,
             from: InputSource::User,
             created_by: Some(goat2_contracts::Actor::Agent),
@@ -3342,6 +3343,7 @@ pub async fn origin_report(host: &Host, caller: &Caller, args: OriginReportArgs)
                     format!("local-report:{}:seq:{sequence}", binding.correlation_id)
                 });
             let wake = NewInput {
+                context_records: Vec::new(),
                 caller_run: None,
                 from: InputSource::Child {
                     thread_id: caller.thread_id.clone(),
@@ -3699,6 +3701,7 @@ async fn handle_ui_start(host: &Host, peer: &Peer, request: UiStartRequest) -> S
                 cwd: request.cwd,
                 text: request.text,
                 attachments: None,
+                context_records: None,
                 mode: None,
                 workspace_strategy: request.workspace_strategy,
                 project_id: request.project_id,
@@ -4338,6 +4341,7 @@ async fn execute_remote_launch(
         // remote agent knows how to call `origin.report` back to its origin.
         let initial_text = format!("{message}\n\n{REPORTING_NOTE}");
         let input = NewInput {
+            context_records: Vec::new(),
             caller_run: None,
             from: InputSource::User,
             created_by: Some(goat2_contracts::Actor::Agent),
@@ -4601,6 +4605,7 @@ async fn handle_remote_send(
     };
     let text = crate::core::instructions::with_message_sender_note(&sender, &text);
     let input = NewInput {
+        context_records: Vec::new(),
         caller_run: None,
         from: InputSource::System,
         created_by: Some(goat2_contracts::Actor::Agent),
@@ -4871,6 +4876,7 @@ async fn handle_deliver_origin_report(
         source,
     );
     let wake = NewInput {
+        context_records: Vec::new(),
         caller_run: None,
         from: InputSource::Child {
             thread_id: remote_thread_id,
@@ -5202,6 +5208,7 @@ async fn deliver_local_run_completion(
         OriginReportSource::Runtime,
     );
     let wake = NewInput {
+        context_records: Vec::new(),
         caller_run: None,
         from: InputSource::Child {
             thread_id: thread_id.clone(),
