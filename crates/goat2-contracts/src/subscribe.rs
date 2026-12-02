@@ -4426,7 +4426,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::storage_cleanup::ThreadWorkspaceStatus")]
-    pub thread_workspace_status: Option<crate::storage_cleanup::ThreadWorkspaceStatus>,
+    pub thread_workspace_status: Option<Box<crate::storage_cleanup::ThreadWorkspaceStatus>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -4585,7 +4585,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::GitActionResult")]
-    pub git_action: Option<crate::GitActionResult>,
+    pub git_action: Option<Box<crate::GitActionResult>>,
     /// Result of `git_create_branch`. Absent-only; null is invalid.
     #[serde(
         default,
@@ -4639,7 +4639,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::PullRequestDetail")]
-    pub pull_request_detail: Option<crate::PullRequestDetail>,
+    pub pull_request_detail: Option<Box<crate::PullRequestDetail>>,
     /// Result of `thread_pull_request` (P3-G). Absent-only; null is invalid.
     #[serde(
         default,
@@ -4648,7 +4648,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::ThreadPullRequestStatus")]
-    pub thread_pull_request: Option<crate::ThreadPullRequestStatus>,
+    pub thread_pull_request: Option<Box<crate::ThreadPullRequestStatus>>,
     /// Result of search_threads (P5-S).
     #[serde(
         default,
@@ -4748,7 +4748,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::ProjectCreateResult")]
-    pub project_created: Option<crate::ProjectCreateResult>,
+    pub project_created: Option<Box<crate::ProjectCreateResult>>,
     /// `update_project`: the updated project; `delete_project`: the deleted one.
     #[serde(
         default,
@@ -4766,7 +4766,7 @@ pub struct CommandValue {
     )]
     #[ts(optional)]
     #[schemars(with = "crate::ProjectOpened")]
-    pub project_opened: Option<crate::ProjectOpened>,
+    pub project_opened: Option<Box<crate::ProjectOpened>>,
     /// `stop_agents`: one result per target, in request order. Absent for every other command;
     /// never null.
     #[serde(
