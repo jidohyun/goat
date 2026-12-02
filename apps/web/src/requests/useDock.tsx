@@ -71,6 +71,8 @@ export function useComposerDock(input: {
     resolve: async (body) => {
       if (!threadId) return webT("dock.error.noHostThread");
       const command = { type: "resolve_request" as const, threadId, ...body, ...(input.machine ? { machine: input.machine } : {}) };
+      // An uncertain answer whose request is no longer open has settled one way or the other: forget its key.
+      if (uncertainAnswer.current && !input.openRequests.some((request) => request.requestId === uncertainAnswer.current?.requestId)) uncertainAnswer.current = null;
       const fingerprint = input.machine ? JSON.stringify(command) : null;
       if (fingerprint && uncertainAnswer.current && uncertainAnswer.current.body !== fingerprint) return "The previous answer may have been applied. Retry that answer before sending a different one.";
       const key = fingerprint ? (uncertainAnswer.current?.body === fingerprint ? uncertainAnswer.current.key : newId()) : undefined;
@@ -79,9 +81,6 @@ export function useComposerDock(input: {
       return r.ok ? null : (r.error?.message ?? webT("dock.error.hostRefused"));
     },
   });
-  useEffect(() => {
-    if (uncertainAnswer.current && !input.openRequests.some((request) => request.requestId === uncertainAnswer.current?.requestId)) uncertainAnswer.current = null;
-  }, [input.openRequests]);
   // A request's waiting item may sit in an older page: load pages until it is here (the dock fails closed meanwhile).
   // ratchet-allow react-effect-hooks -- Loads older thread pages while an open request's waiting item is not yet in memory.
   useEffect(() => {
