@@ -592,7 +592,7 @@ export function UpdateEverythingDialog({
         <DialogPanel className="gap-3 pt-1">
           {check?.timedOutHosts?.map((host) => (
             <div key={host} role="alert" data-fleet-timeout={host} className="flex items-center justify-between gap-3 rounded-lg border border-warning/40 bg-warning-surface px-3 py-2 text-xs text-warning-foreground">
-              <span>{host}: {check.errors?.find((entry) => entry.host === host)?.error ?? t("fleetUpdates.dialog.checkError")}</span>
+              <span>{check.errors?.find((entry) => entry.host === host)?.error ?? \`\${host}: \${t("fleetUpdates.dialog.checkError")}\`}</span>
               <Button type="button" size="xs" variant="outline" disabled={loadingCheck} onClick={() => void runCheck({ force: true, hosts: [host] })}>
                 {t("fleetUpdates.dialog.retry")}
               </Button>

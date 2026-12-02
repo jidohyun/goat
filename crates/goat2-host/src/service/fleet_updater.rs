@@ -706,6 +706,13 @@ impl FleetUpdater {
             }
         }
 
+        // Finished probes describe the fleet before this apply: drop them so the next check (the dialog,
+        // the badge) probes again instead of showing an update that was just installed. Running probes stay.
+        self.probes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, probe| probe.outcome.is_none());
+
         FleetUpdateApplyResult {
             // Policy invariant: the coordinator always enforces Home-before-Children ordering.
             open_codex_order_enforced: true,
