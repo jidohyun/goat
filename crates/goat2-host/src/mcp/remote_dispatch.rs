@@ -785,6 +785,8 @@ struct DispatchState {
 pub struct RemoteDispatchService {
     state_path: Option<PathBuf>,
     ui_receipt_store_unreadable: bool,
+    /// The state file exists but could not be read or moved aside: never overwrite it.
+    persist_blocked: bool,
     dialer: Mutex<Option<Arc<dyn PeerDialer>>>,
     rpc_timeout: Mutex<Duration>,
     state: Mutex<DispatchState>,
@@ -871,20 +873,33 @@ impl RemoteDispatchService {
 
     pub fn open(data_dir: Option<&Path>, default_dialer: Option<Arc<dyn PeerDialer>>) -> Arc<Self> {
         let state_path = data_dir.map(|d| d.join("remote-dispatch").join("state.json"));
-        let (persisted, ui_receipt_store_unreadable) = match state_path.as_ref().map(std::fs::read)
-        {
-            Some(Ok(bytes)) => match serde_json::from_slice::<PersistedState>(&bytes) {
-                Ok(state) => (state, false),
-                Err(_) => (PersistedState::default(), true),
-            },
-            Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => {
-                (PersistedState::default(), true)
-            }
-            _ => (PersistedState::default(), false),
-        };
+        // An unparsable file is moved aside (state.json.unreadable-<unix secs>) so nothing is lost and the next
+        // write starts clean; UI starts stay refused for this process only (their keyed receipts are gone, so a
+        // replay could start a thread twice). A file that cannot be read or moved is never overwritten.
+        let (persisted, ui_receipt_store_unreadable, persist_blocked) =
+            match state_path.as_ref().map(|p| (p, std::fs::read(p))) {
+                Some((_, Ok(bytes))) => match serde_json::from_slice::<PersistedState>(&bytes) {
+                    Ok(state) => (state, false, false),
+                    Err(_) => {
+                        let path = state_path.as_ref().expect("state path");
+                        let secs = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        let aside = path.with_file_name(format!("state.json.unreadable-{secs}"));
+                        let moved = std::fs::rename(path, &aside).is_ok();
+                        tracing::warn!(moved, "remote dispatch state did not parse; moved aside");
+                        (PersistedState::default(), true, !moved)
+                    }
+                },
+                Some((_, Err(error))) if error.kind() != std::io::ErrorKind::NotFound => {
+                    (PersistedState::default(), true, true)
+                }
+                _ => (PersistedState::default(), false, false),
+            };
         Arc::new(Self {
             state_path,
             ui_receipt_store_unreadable,
+            persist_blocked,
             dialer: Mutex::new(default_dialer),
             rpc_timeout: Mutex::new(DEFAULT_PEER_RPC_TIMEOUT),
             state: Mutex::new(DispatchState {
@@ -1116,7 +1131,7 @@ impl RemoteDispatchService {
     }
 
     fn persist_locked(&self, persisted: &PersistedState) {
-        if self.ui_receipt_store_unreadable {
+        if self.persist_blocked {
             tracing::warn!("remote dispatch state is unreadable; refusing to overwrite it");
             return;
         }
@@ -4441,6 +4456,32 @@ fn status_json(host: &Host, card: ThreadCard) -> Value {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn unparsable_state_is_moved_aside_and_the_next_write_starts_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("remote-dispatch");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("state.json"), b"{not json").unwrap();
+        let svc = RemoteDispatchService::open(Some(dir.path()), None);
+        // UI starts stay refused for this process; persistence is not blocked.
+        assert!(svc.ui_receipt_store_unreadable);
+        assert!(!svc.persist_blocked);
+        let aside: Vec<_> = std::fs::read_dir(&state_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.unreadable-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1, "the bad file is kept aside");
+        svc.persist_locked(&PersistedState::default());
+        let reopened = RemoteDispatchService::open(Some(dir.path()), None);
+        assert!(!reopened.ui_receipt_store_unreadable);
+        assert!(!reopened.persist_blocked);
+    }
 
     #[test]
     fn remote_report_framing_quotes_injected_closing_tags_and_unicode_separators() {
