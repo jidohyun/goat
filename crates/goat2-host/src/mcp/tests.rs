@@ -44,6 +44,18 @@ impl McpHost for Fake {
         self.provider_searches.lock().unwrap().push(args.search);
         SurfaceResult::ok(json!({}))
     }
+    async fn provider_diagnose(
+        &self,
+        _: &api::Caller,
+        _: api::ProviderDiagnoseArgs,
+    ) -> SurfaceResult {
+        self.routes.lock().unwrap().push("provider.diagnose");
+        SurfaceResult::ok(json!({}))
+    }
+    async fn provider_addable_list(&self, _: &api::Caller) -> SurfaceResult {
+        self.routes.lock().unwrap().push("provider.addable_list");
+        SurfaceResult::ok(json!({}))
+    }
     async fn authorize_terminal_operate(
         &self,
         _: &api::Caller,
@@ -612,6 +624,17 @@ impl McpHost for Fake {
     }
     async fn thread_read(&self, _: &api::Caller, _: api::ThreadReadArgs) -> SurfaceResult {
         self.routes.lock().unwrap().push("thread.read");
+        SurfaceResult::ok(json!({}))
+    }
+    async fn thread_turn_diff(
+        &self,
+        _: &api::Caller,
+        args: api::ThreadTurnDiffArgs,
+    ) -> SurfaceResult {
+        self.routes.lock().unwrap().push("thread.turn_diff");
+        if args.to_turn_count == 100 {
+            return SurfaceResult::ok(json!({"diff": "x".repeat(100_000), "truncated": false}));
+        }
         SurfaceResult::ok(json!({}))
     }
     async fn thread_launch(&self, _: &api::Caller, _: api::ThreadLaunchArgs) -> SurfaceResult {
@@ -1210,6 +1233,25 @@ async fn call(url: &str, token: &str, name: &str, args: Value) -> Value {
     value
 }
 #[tokio::test]
+async fn thread_turn_diff_direct_and_call_keep_large_result() {
+    let (url, _) = serve().await;
+    let args = json!({"threadId":"child", "fromTurnCount":0, "toTurnCount":100});
+    let direct = call(&url, "good", "goat_thread_turn_diff", args.clone()).await;
+    let indirect = call(
+        &url,
+        "good",
+        "goat_call",
+        json!({"path":"thread.turn_diff", "args":args}),
+    )
+    .await;
+    assert_eq!(direct, indirect);
+    let by_name = call(&url, "good", "goat_call", json!({"name":"goat_thread_turn_diff", "args": {"threadId":"child", "fromTurnCount":0, "toTurnCount":100}})).await;
+    assert_eq!(direct, by_name);
+    assert_eq!(direct["value"]["diff"].as_str().unwrap().len(), 100_000);
+    assert_eq!(direct["value"]["truncated"], false);
+}
+
+#[tokio::test]
 async fn meta_discovery_and_direct_calls() {
     let (url, host) = serve().await;
     let list = rpc(&url, "good", "tools/list", json!({})).await;
@@ -1743,6 +1785,12 @@ fn registry_examples_decode() {
                 "workspace.read" => serde_json::from_value::<api::WorkspaceReadArgs>(a).map(|_| ()),
                 "project.list" => serde_json::from_value::<api::ProjectListArgs>(a).map(|_| ()),
                 "provider.list" => serde_json::from_value::<api::ProviderListArgs>(a).map(|_| ()),
+                "provider.diagnose" => {
+                    serde_json::from_value::<api::ProviderDiagnoseArgs>(a).map(|_| ())
+                }
+                "provider.addable_list" => {
+                    serde_json::from_value::<api::TerminalListArgs>(a).map(|_| ())
+                }
                 "terminal.list" => serde_json::from_value::<api::TerminalListArgs>(a).map(|_| ()),
                 "terminal.read" => serde_json::from_value::<api::TerminalReadArgs>(a).map(|_| ()),
                 "terminal.open" => serde_json::from_value::<api::TerminalOpenArgs>(a).map(|_| ()),
@@ -1756,6 +1804,9 @@ fn registry_examples_decode() {
                 "project.create" => serde_json::from_value::<api::ProjectCreateArgs>(a).map(|_| ()),
                 "project.update" => serde_json::from_value::<api::ProjectUpdateArgs>(a).map(|_| ()),
                 "thread.read" => serde_json::from_value::<api::ThreadReadArgs>(a).map(|_| ()),
+                "thread.turn_diff" => {
+                    serde_json::from_value::<api::ThreadTurnDiffArgs>(a).map(|_| ())
+                }
                 "thread.list" => serde_json::from_value::<api::ThreadListArgs>(a).map(|_| ()),
                 "thread.wait" => serde_json::from_value::<api::ThreadWaitArgs>(a).map(|_| ()),
                 "thread.stop" => serde_json::from_value::<api::ThreadStopArgs>(a).map(|_| ()),
@@ -2182,6 +2233,8 @@ fn registry_schema_fields_match_structs() {
             "workspace.search" => fields::<api::WorkspaceSearchArgs>(e),
             "project.list" => fields::<api::ProjectListArgs>(e),
             "provider.list" => fields::<api::ProviderListArgs>(e),
+            "provider.diagnose" => fields::<api::ProviderDiagnoseArgs>(e),
+            "provider.addable_list" => fields::<api::TerminalListArgs>(e),
             "terminal.list" => fields::<api::TerminalListArgs>(e),
             "terminal.read" => fields::<api::TerminalReadArgs>(e),
             "terminal.open" => fields::<api::TerminalOpenArgs>(e),
@@ -2203,6 +2256,7 @@ fn registry_schema_fields_match_structs() {
                 fields::<api::ProjectUpdateArgs>(&full);
             }
             "thread.read" => fields::<api::ThreadReadArgs>(e),
+            "thread.turn_diff" => fields::<api::ThreadTurnDiffArgs>(e),
             "thread.list" => fields::<api::ThreadListArgs>(e),
             "thread.wait" => fields::<api::ThreadWaitArgs>(e),
             "thread.stop" => fields::<api::ThreadStopArgs>(e),
@@ -2538,6 +2592,8 @@ async fn every_canonical_example_reaches_a_handler() {
                 | "workspace.search"
                 | "project.list"
                 | "provider.list"
+                | "provider.diagnose"
+                | "provider.addable_list"
                 | "terminal.list"
                 | "terminal.read"
                 | "terminal.open"
@@ -2554,6 +2610,7 @@ async fn every_canonical_example_reaches_a_handler() {
                 | "attachment.pending_list"
                 | "attachment.discard"
                 | "thread.read"
+                | "thread.turn_diff"
                 | "thread.launch"
                 | "task.create"
                 | "thread.status"
@@ -5210,4 +5267,19 @@ async fn appearance_and_machine_color_paths_validate_keys_and_replay_idempotentl
     )
     .await;
     assert_eq!(gated_alias["status"], "needs_human", "{gated_alias}");
+}
+
+#[tokio::test]
+async fn provider_diagnosis_argument_validation() {
+    let (url, _) = serve().await;
+    for (path, args) in [
+        ("provider.diagnose", json!({"host":""})),
+        ("provider.diagnose", json!({"instanceId":null})),
+        ("provider.diagnose", json!({"driver":3})),
+        ("provider.diagnose", json!({"unknown":true})),
+        ("provider.addable_list", json!({"host":"remote"})),
+    ] {
+        let result = call(&url, "good", "goat_call", json!({"path":path,"args":args})).await;
+        assert_eq!(result["error"]["reason"], "invalid_params", "{result}");
+    }
 }
