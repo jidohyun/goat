@@ -700,6 +700,7 @@ export declare const V1AgentsDetailsSection: ComponentType<{
 }>;
 export declare function openThreadFindForId(threadId: string): void;
 export declare const V1ThreadTimeline: ComponentType<{
+  readonly onShowTurnDiff?: (() => void) | undefined;
   parentThreadLink?: { readonly threadId: string; readonly title: string } | null;
   forkedFromLink?: { readonly threadId: string; readonly title: string } | null;
   enableFind?: boolean;
@@ -869,6 +870,7 @@ export declare const V1ThreadComposer: ComponentType<{
   readonly onSwitchModel?: (() => void) | undefined;
   readonly attachments?: ComposerUploads | null | undefined;
   readonly editorRef?: { readonly current: V1ComposerEditorHandle | null } | undefined;
+  readonly folderDropRemote?: boolean | undefined;
   /** W5-S3: Target identity key for v1 pointer-based thread context drag-and-drop. */
   readonly dropTargetKey?: string | undefined;
   /** W5-S3: Called when one or more threads are dropped onto the composer surface. */

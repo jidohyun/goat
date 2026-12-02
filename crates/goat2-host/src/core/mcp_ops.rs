@@ -24,11 +24,11 @@ use super::commands::{NewThread, ask, create_thread};
 use super::{ChildOutcome, Host};
 use crate::api::{
     AskKind, Caller, DecisionRequestArgs, ErrorCode, Handoff, HandoffObservation,
-    HandoffWithdrawArgs, HtmlRenderArgs, ListDetail, McpGrant, McpHost, NextCall, ProjectListArgs,
-    QueuedRunStartArgs, ReportResultArgs, RequestAskArgs, SurfaceError, SurfaceResult,
-    TaskCancelArgs, TaskReadArgs, ThreadListArgs, ThreadReadArgs, ThreadSearchArgs, ThreadSendArgs,
-    ThreadStartMcpInput, ThreadStopArgs, ThreadUnwatchArgs, ThreadWaitArgs, UserSendArgs,
-    WorkspaceListArgs, WorkspaceReadArgs, WorkspaceSearchArgs, WorkspaceWriteArgs,
+    HandoffWithdrawArgs, HtmlListArgs, HtmlRenderArgs, ListDetail, McpGrant, McpHost, NextCall,
+    ProjectListArgs, QueuedRunStartArgs, ReportResultArgs, RequestAskArgs, SurfaceError,
+    SurfaceResult, TaskCancelArgs, TaskReadArgs, ThreadListArgs, ThreadReadArgs, ThreadSearchArgs,
+    ThreadSendArgs, ThreadStartMcpInput, ThreadStopArgs, ThreadUnwatchArgs, ThreadWaitArgs,
+    UserSendArgs, WorkspaceListArgs, WorkspaceReadArgs, WorkspaceSearchArgs, WorkspaceWriteArgs,
 };
 use crate::mcp::outbound::MCP_LIST_PAGE_MAX_BYTES;
 use crate::util::new_id;
@@ -309,22 +309,6 @@ fn card_json(card: &ThreadCard) -> serde_json::Value {
         value["fenced"] = json!(fenced);
     }
     value
-}
-
-fn authorize_worktree_preview(
-    _: &Caller,
-    args: &crate::api::WorktreeCleanupArgs,
-) -> Result<(), Box<SurfaceError>> {
-    if args.dry_run {
-        Ok(())
-    } else {
-        Err(Box::new(SurfaceError::new(
-            ErrorCode::Unavailable,
-            "not_available",
-            "Worktree removal is not available yet",
-            false,
-        )))
-    }
 }
 
 fn inventory_error(error: crate::worktree::inventory::InventoryError) -> SurfaceResult {
@@ -2484,6 +2468,7 @@ impl McpHost for Host {
             force: args.force.unwrap_or(false),
             delete_branch: args.delete_branch.unwrap_or(false),
             delete_unsaved_branch: args.delete_unsaved_branch.unwrap_or(false),
+            cleanup: false,
             // P5-W's host receipt is for the UI's keyed command; MCP settles through its own
             // durable router key (a removal stopped mid-way replays as unknown from that row).
             pending: None,
@@ -2544,16 +2529,29 @@ impl McpHost for Host {
         caller: &Caller,
         args: &crate::api::WorktreeCleanupArgs,
     ) -> Result<(), SurfaceError> {
-        authorize_worktree_preview(caller, args).map_err(|error| *error)
+        if args.dry_run {
+            Ok(())
+        } else {
+            self.authorize_worktree_remover(caller)
+                .map_err(|error| *error)
+        }
     }
     async fn worktree_cleanup(
         &self,
         caller: &Caller,
         args: crate::api::WorktreeCleanupArgs,
     ) -> SurfaceResult {
-        if let Err(error) = authorize_worktree_preview(caller, &args) {
-            return (*error).into();
-        }
+        let _guard = if args.dry_run {
+            None
+        } else {
+            if let Err(error) = self.authorize_worktree_remover(caller) {
+                return (*error).into();
+            }
+            match self.fence(caller).await {
+                Ok(guard) => Some(guard),
+                Err(error) => return *error,
+            }
+        };
         let repo = args.repo.as_deref().map(std::path::Path::new);
         let ctx = match self.caller_inventory_context(caller, repo) {
             Ok(ctx) => ctx,
@@ -2561,10 +2559,38 @@ impl McpHost for Host {
         };
         let git = crate::worktree::git::Git::default();
         match crate::worktree::inventory::cleanup_preview(&git, &ctx, repo).await {
-            Ok(preview) => {
+            Ok(mut preview) => {
+                if !args.dry_run {
+                    let candidates = std::mem::take(&mut preview.removed);
+                    for mut candidate in candidates {
+                        let request = crate::worktree::remove_host::RemoveRequest {
+                            path: Some(candidate.path.clone()),
+                            cleanup: true,
+                            ..Default::default()
+                        };
+                        match crate::worktree::remove_host::host_remove_worktree(self, &request)
+                            .await
+                        {
+                            Ok(result) if result.recoverable_path.is_none() => {
+                                preview.removed.push(candidate)
+                            }
+                            Ok(result) => {
+                                candidate.reason = format!(
+                                    "folder retained at {}",
+                                    result.recoverable_path.unwrap().as_str()
+                                );
+                                preview.kept.push(candidate);
+                            }
+                            Err(error) => {
+                                candidate.reason = format!("{error:?}");
+                                preview.kept.push(candidate);
+                            }
+                        }
+                    }
+                }
                 // Unconverted for the same reason as worktree_inventory.
                 SurfaceResult::ok(json!({
-                    "dryRun": true,
+                    "dryRun": args.dry_run,
                     "removed": preview.removed,
                     "kept": preview.kept,
                     "remaining": 0,
@@ -5892,6 +5918,31 @@ impl McpHost for Host {
     /// own thread only; exactly one of html and path; a path only from a full-access thread
     /// (the host reads the file for the caller, so a supervised thread passes the HTML its
     /// provider already let it read).
+    async fn html_list(&self, caller: &Caller, args: HtmlListArgs) -> SurfaceResult {
+        if args.limit.is_some_and(|n| !(1..=100).contains(&n)) {
+            return err(
+                ErrorCode::InvalidRequest,
+                "invalid_request",
+                "limit must be between 1 and 100.",
+            );
+        }
+        let assets = self.inner.assets.clone();
+        let thread = caller.thread_id.clone();
+        match tokio::task::spawn_blocking(move || {
+            assets.list_html(&thread, args.cursor.as_deref(), args.limit.unwrap_or(20))
+        })
+        .await
+        {
+            Ok(Ok(pages)) => SurfaceResult::ok(pages),
+            _ => SurfaceResult::err(
+                ErrorCode::Internal,
+                "orchestration_error",
+                "The saved HTML pages could not be listed.",
+                false,
+            ),
+        }
+    }
+
     async fn html_render(&self, caller: &Caller, args: HtmlRenderArgs) -> SurfaceResult {
         let source = match (args.html, args.path) {
             (Some(html), None) => crate::html_render::Source::Html(html),
@@ -8437,7 +8488,7 @@ fn card_matches_statuses(card: &ThreadCard, busy: bool, wanted: &[String]) -> bo
 }
 
 /// Pages prepared at once across the host (html.render; lane E review of 8c583c014a).
-fn render_permits() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
+pub(crate) fn render_permits() -> &'static std::sync::Arc<tokio::sync::Semaphore> {
     static PERMITS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
     PERMITS.get_or_init(|| {
@@ -11398,6 +11449,33 @@ mod mcp3b_contract_tests {
         assert_eq!(error.code, ErrorCode::Conflict);
         assert_eq!(error.reason, "idempotency_mismatch");
 
+        host.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn task_create_exposes_child_task_identity() {
+        let (_dir, host, _parent_id, caller) = make_host();
+        let args: crate::api::TaskCreateArgs = serde_json::from_value(json!({
+            "task": "Inspect the bounded task", "title": "Task identity", "clientRequestId": "task-shape"
+        })).unwrap();
+        let SurfaceResult::Ok { value, .. } = host.task_create(&caller, args).await else {
+            panic!("task.create failed")
+        };
+        let task_id = value["taskId"].as_str().expect("taskId");
+        assert_eq!(value["childThreadId"], task_id);
+        assert_eq!(value["started"]["childThreadId"], task_id);
+        assert_eq!(value["link"], value["started"]["link"]);
+        assert!(matches!(
+            host.task_read(
+                &caller,
+                TaskReadArgs {
+                    task_id: ThreadId::new(task_id),
+                    host: None
+                }
+            )
+            .await,
+            SurfaceResult::Ok { .. }
+        ));
         host.shutdown().await;
     }
 
