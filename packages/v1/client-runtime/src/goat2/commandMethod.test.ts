@@ -139,7 +139,7 @@ describe("GOAT 2 command methods", () => {
       return { error, sent: host.sent };
     })));
     expect(result.error).toBeInstanceOf(OrchestrationV2DispatchCommandError);
-    expect(String((result.error as Error).message)).toContain("Files attached to an answer");
+    expect(String((result.error as Error).message)).toContain("send the file as a normal message in this thread");
     expect(result.sent).toEqual([]);
   });
 

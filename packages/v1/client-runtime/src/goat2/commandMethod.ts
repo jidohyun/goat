@@ -439,8 +439,13 @@ function buildCommandBody(
         });
       }
       if (input.answers !== undefined) {
-        // The GOAT 2 wire has no field for files attached to an answer. Refuse visibly instead of
-        // resolving the question with the text alone, which would silently drop the attachment.
+        // The GOAT 2 wire has no field for files attached to an answer (ResolveRequest in
+        // crates/goat2-contracts/src/subscribe.rs), and desktop GOAT 2 has no answer-attachment path.
+        // Refuse visibly instead of resolving the question with the text alone, which would silently
+        // drop the attachment. GOAT 1 parity (backlog): the server claims the uploads
+        // (apps/server/src/orchestration-v2/ThreadMessageIntake.ts, runtime-request.respond branch)
+        // and appendUserInputAttachmentPaths (apps/server/src/provider/userInputAttachments.ts) appends
+        // quoted file references to each answer before it reaches the provider.
         if (
           input.attachmentsByQuestionId !== undefined &&
           Object.values(input.attachmentsByQuestionId).some((items) => items.length > 0)
@@ -448,7 +453,7 @@ function buildCommandBody(
           return Effect.fail(
             dispatchError(
               input,
-              "Files attached to an answer can't be sent to this computer yet. Remove the attachment and answer again.",
+              "Files can't be attached to an answer yet. Answer without the file, then send the file as a normal message in this thread.",
             ),
           );
         }
