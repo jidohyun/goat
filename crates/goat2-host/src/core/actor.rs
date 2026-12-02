@@ -173,6 +173,22 @@ pub(super) fn redact_approval_item(host: &Host, item: &mut goat2_contracts::Turn
                                 sr.targets = None;
                             }
                         }
+                        if let Some(calls) = sr.calls.as_mut() {
+                            for call in calls {
+                                if call.subject.as_ref().is_some_and(|subject| {
+                                    scrub_live_and_pattern(&subject.label) != subject.label
+                                }) {
+                                    call.subject = None;
+                                }
+                                if call
+                                    .error_code
+                                    .as_ref()
+                                    .is_some_and(|code| scrub_live_and_pattern(code) != *code)
+                                {
+                                    call.error_code = None;
+                                }
+                            }
+                        }
                         meta.screen_run = goat2_contracts::sanitize_screen_run_meta(sr);
                         *tool_summary = meta
                             .screen_run
@@ -233,6 +249,22 @@ pub(super) fn redact_approval_item(host: &Host, item: &mut goat2_contracts::Turn
                             });
                             if targets.is_empty() {
                                 sr.targets = None;
+                            }
+                        }
+                        if let Some(calls) = sr.calls.as_mut() {
+                            for call in calls {
+                                if call.subject.as_ref().is_some_and(|subject| {
+                                    scrub_live_and_pattern(&subject.label) != subject.label
+                                }) {
+                                    call.subject = None;
+                                }
+                                if call
+                                    .error_code
+                                    .as_ref()
+                                    .is_some_and(|code| scrub_live_and_pattern(code) != *code)
+                                {
+                                    call.error_code = None;
+                                }
                             }
                         }
                         meta.screen_run = goat2_contracts::sanitize_screen_run_meta(sr);
@@ -497,7 +529,7 @@ pub enum Msg {
     },
     /// P5-W A4: stop a warm idle engine session before restoring or rebinding a worktree so the
     /// next turn never runs inside an old or deleted folder. Refused if the thread is not idle.
-    StopIdleForWorkspace(Reply<()>),
+    StopIdleForWorkspace(Option<u64>, Reply<()>),
     /// One run, fenced ([Host::interrupt_thread]): interrupts the active run when it is
     /// `run_id` (or any active run when `run_id` is none), never its wait-mode children; with
     /// `hold` the queue is held as a Stop holds it.
@@ -633,7 +665,7 @@ impl std::fmt::Debug for Msg {
             Msg::RetryPreparation(_) => "retry_preparation",
             Msg::IdleCheck(_) => "idle_check",
             Msg::RestartIfStale(_) => "restart_if_stale",
-            Msg::StopIdleForWorkspace(_) => "stop_idle_for_workspace",
+            Msg::StopIdleForWorkspace(_, _) => "stop_idle_for_workspace",
             Msg::Settled => "settled",
             Msg::MemoryLimit { .. } => "memory_limit",
         })
@@ -1985,10 +2017,13 @@ impl Actor {
                     }
                 }
             }
-            Msg::StopIdleForWorkspace(reply) => {
+            Msg::StopIdleForWorkspace(expected_generation, reply) => {
                 self.prune_ended_subagents();
-                let busy = !matches!(self.phase, Phase::Idle)
+                let busy = expected_generation.is_some_and(|generation| {
+                    self.session.as_ref().is_none_or(|s| s.pgen != generation)
+                }) || !matches!(self.phase, Phase::Idle)
                     || self.pending_starts > 0
+                    || !self.pending().is_empty()
                     || !self.session_requests.is_empty()
                     || !self.live_subagents.is_empty();
                 if busy {
