@@ -1231,6 +1231,54 @@ fn reserve_remote_start(host: &Host, key: &str, args: &serde_json::Value) {
     );
 }
 
+/// A person's send, stop or answer naming another mesh machine (kept out of
+/// [handle_merge_back_inner]'s frame: its tests run close to the debug stack limit).
+#[inline(never)]
+fn is_remote_control(host: &Host, frame: &Command) -> bool {
+    match frame {
+        Command::SendInput {
+            machine: Some(machine),
+            ..
+        }
+        | Command::StopThread {
+            machine: Some(machine),
+            ..
+        }
+        | Command::ResolveRequest {
+            machine: Some(machine),
+            ..
+        } => crate::mcp::remote_dispatch::resolve_target_machine(host, machine).is_some(),
+        _ => false,
+    }
+}
+
+/// Forwards a person's command to the machine it names (see [is_remote_control]).
+async fn remote_control_command(
+    host: &Host,
+    frame: Command,
+) -> Result<crate::api::CommandValue, Refused> {
+    let machine = match &frame {
+        Command::SendInput {
+            machine: Some(machine),
+            ..
+        }
+        | Command::StopThread {
+            machine: Some(machine),
+            ..
+        }
+        | Command::ResolveRequest {
+            machine: Some(machine),
+            ..
+        } => machine.clone(),
+        _ => {
+            return Err(command_error(Reason::InvalidRequest, "not a remote command").into());
+        }
+    };
+    crate::mcp::remote_dispatch::ui_thread_control(host, &machine, frame)
+        .await
+        .map_err(Refused::passing_error)
+}
+
 async fn handle_merge_back_inner(
     host: &Host,
     mut frame: Command,
@@ -1583,21 +1631,7 @@ async fn handle_merge_back_inner(
         return reply;
     }
     // External work runs outside the lock so other commands can proceed.
-    let remote_control = match &frame {
-        Command::SendInput {
-            machine: Some(machine),
-            ..
-        }
-        | Command::StopThread {
-            machine: Some(machine),
-            ..
-        }
-        | Command::ResolveRequest {
-            machine: Some(machine),
-            ..
-        } => crate::mcp::remote_dispatch::resolve_target_machine(host, machine).is_some(),
-        _ => false,
-    };
+    let remote_control = is_remote_control(host, &frame);
     let unlocked = remote_control
         || matches!(
             frame,
@@ -1692,24 +1726,7 @@ async fn handle_merge_back_inner(
     // MCP thread.send_attachments: the person's send_input arm, with the calling run checked by the
     // thread's actor when it admits the input (see [send_with_attachments]).
     let executed = if remote_control && caller_run.is_none() {
-        let machine = match &frame {
-            Command::SendInput {
-                machine: Some(machine),
-                ..
-            }
-            | Command::StopThread {
-                machine: Some(machine),
-                ..
-            }
-            | Command::ResolveRequest {
-                machine: Some(machine),
-                ..
-            } => machine.clone(),
-            _ => unreachable!(),
-        };
-        crate::mcp::remote_dispatch::ui_thread_control(host, &machine, frame)
-            .await
-            .map_err(Refused::passing_error)
+        Box::pin(remote_control_command(host, frame)).await
     } else {
         match caller_run {
             Some(caller) if matches!(frame, Command::SendInput { .. }) => {
