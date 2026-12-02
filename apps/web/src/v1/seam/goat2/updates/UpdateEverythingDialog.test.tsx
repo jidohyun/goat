@@ -596,6 +596,30 @@ describe("UpdateEverythingDialog", () => {
     expect(transport.framesOf("fleet_update_check").at(-1)?.["force"]).toBe(true);
   });
 
+  it("shows a timed out host and retries only that host without losing completed rows", async () => {
+    vi.useFakeTimers();
+    const { transport } = await mountOpenDialog(makeCheck({
+      appAndServers: [makeApp()],
+      timedOutHosts: ["slow-box"],
+      errors: [{ host: "slow-box", error: "did not answer in 30 s" }],
+    }), { checkingMorePollMs: 50 });
+    const dialog = getDialog();
+    const timeout = dialog.querySelector('[data-fleet-timeout="slow-box"]');
+    expect(timeout?.textContent).toContain("slow-box: did not answer in 30 s");
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(transport.framesOf("fleet_update_check")).toHaveLength(1);
+    act(() => { timeout?.querySelector<HTMLButtonElement>("button")?.click(); });
+    expect(transport.framesOf("fleet_update_check").at(-1)).toMatchObject({ force: true, hosts: ["slow-box"] });
+    act(() => { transport.replyOk(transport.lastReqId("fleet_update_check"), {
+      checkedAt: "2026-12-02T12:01:00Z", checkingMore: false, runtimes: [],
+      appAndServers: [{ id: "slow-box:server", host: "slow-box", machineLabel: "Slow Box", kind: "host_server", currentVersion: "1.0", availableVersion: "2.0", selectable: true, updateAvailable: true }],
+    }); });
+    await flushMicrotasks();
+    expect(dialog.querySelector('[data-fleet-timeout="slow-box"]')).toBeNull();
+    expect(dialog.querySelector('[data-fleet-row="app:local"]')).not.toBeNull();
+    expect(dialog.querySelector('[data-fleet-row="slow-box:server"]')?.textContent).toContain("Slow Box");
+  });
+
   it("polls past repeated identical checkedAt and stops cleanly at maxCheckingMorePolls cap", async () => {
     vi.useFakeTimers();
     const sameSnapshot = makeCheck({ checkingMore: true, appAndServers: [makeApp()] });
@@ -622,6 +646,19 @@ describe("UpdateEverythingDialog", () => {
 
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
     expect(transport.framesOf("fleet_update_check")).toHaveLength(3);
+  });
+
+  it("keeps polling by default while a large fleet is still checking", async () => {
+    vi.useFakeTimers();
+    const snapshot = makeCheck({ checkingMore: true, appAndServers: [makeApp()] });
+    const { transport } = await mountOpenDialog(snapshot, { checkingMorePollMs: 50 });
+    for (let i = 0; i < 21; i += 1) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(60); });
+      act(() => { transport.replyOk(transport.lastReqId("fleet_update_check"), snapshot); });
+      await flushMicrotasks();
+    }
+    expect(transport.framesOf("fleet_update_check")).toHaveLength(22);
+    expect(getDialog().querySelector("[data-fleet-checking-more]")).not.toBeNull();
   });
 
   it("shows Still running + Check status without Retry on unknown_outcome and renders Skipped for ok skipped items", async () => {
