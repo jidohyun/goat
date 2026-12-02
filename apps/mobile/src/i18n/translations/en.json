@@ -580,5 +580,7 @@
   "fa8c94215417c702": "no known rates · {tokens} tokens",
   "fc76edd6a70035d8": "Refresh memory",
   "fcc03ac164ca00af": "{tokens} per active hour",
-  "fce17caaa0d1a45b": "Unpriced"
+  "fce17caaa0d1a45b": "Unpriced",
+  "791d30fae1b05310": "Choose a machine",
+  "727c78648636b42c": "Library machine, {machine}. Double tap to change."
 }
