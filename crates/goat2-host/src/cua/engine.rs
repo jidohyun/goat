@@ -1068,10 +1068,15 @@ impl CaptureOverlayGuard {
             .cancel_capture(true);
     }
 
-    fn finish_and_send(mut self, config: &HostCursorConfig, driver: &CuaDriver) -> bool {
+    fn finish_and_send(
+        mut self,
+        read_config: impl FnOnce() -> HostCursorConfig,
+        driver: &CuaDriver,
+    ) -> bool {
         self.finished = true;
         let mut guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cmd) = guard.end_capture(config) {
+        let config = read_config();
+        if let Some(cmd) = guard.end_capture(&config) {
             driver.send_overlay(cmd);
             true
         } else {
@@ -1647,9 +1652,13 @@ impl CuaAppEngine {
     }
 
     /// Translates a host `CursorPhaseEvent` into a native fd 3 helper overlay command when the
-    /// target belongs to a bound desktop window. Holds `overlay_bridge` across fd 3 enqueue so
-    /// no concurrent `CaptureOverlayGuard::enter_and_enqueue` can race ahead of or behind it.
+    /// target belongs to a bound desktop window. Holds `overlay_bridge` across live settings read
+    /// and fd 3 enqueue so no concurrent settings disable or capture hide can race with it.
     pub fn handle_cursor_phase_event(&self, event: &CursorPhaseEvent) {
+        let mut bridge = self
+            .overlay_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let suppressed = self.current_overlay_suppression();
         if suppressed.is_some()
             && !matches!(
@@ -1660,26 +1669,23 @@ impl CuaAppEngine {
             return;
         }
         let cfg = self.cursor_config();
-        let mut bridge = self
-            .overlay_bridge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         if let Some(cmd) = bridge.on_cursor_event(event, &cfg) {
             self.send_active_overlay(cmd);
         }
     }
 
     /// Re-evaluates the active native fd 3 overlay after a host cursor setting or badge change.
-    /// Holds `overlay_bridge` across fd 3 enqueue so a redraw can never overtake a capture hide.
+    /// Holds `overlay_bridge` across live settings read and fd 3 enqueue so a redraw can never
+    /// overtake a capture hide or use stale settings.
     fn sync_overlay_settings(&self) {
-        if self.current_overlay_suppression().is_some() {
-            return;
-        }
-        let cfg = self.cursor_config();
         let mut bridge = self
             .overlay_bridge
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if self.current_overlay_suppression().is_some() {
+            return;
+        }
+        let cfg = self.cursor_config();
         if let Some(cmd) = bridge.on_settings_changed(&cfg) {
             self.send_active_overlay(cmd);
         }
@@ -2087,21 +2093,6 @@ impl CuaAppEngine {
         point: Option<AgentCursorPoint>,
         cursor_label: Option<&str>,
     ) {
-        if let Some(sup) = self.current_overlay_suppression() {
-            match sup {
-                OverlaySuppression::ScreenLocked => {
-                    driver.send_overlay(json!({"op": "hide", "reason": "screen_locked"}));
-                }
-                OverlaySuppression::HumanInputPaused => {
-                    driver.send_overlay(json!({"op": "hide", "reason": "human_input"}));
-                }
-                OverlaySuppression::EmergencyStopped => {
-                    driver.send_overlay(json!({"op": "hide"}));
-                }
-            }
-            return;
-        }
-        let cursor_cfg = self.cursor_config();
         let binding = OverlayTargetBinding {
             window_id,
             pid,
@@ -2123,6 +2114,21 @@ impl CuaAppEngine {
             .overlay_bridge
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if let Some(sup) = self.current_overlay_suppression() {
+            match sup {
+                OverlaySuppression::ScreenLocked => {
+                    driver.send_overlay(json!({"op": "hide", "reason": "screen_locked"}));
+                }
+                OverlaySuppression::HumanInputPaused => {
+                    driver.send_overlay(json!({"op": "hide", "reason": "human_input"}));
+                }
+                OverlaySuppression::EmergencyStopped => {
+                    driver.send_overlay(json!({"op": "hide"}));
+                }
+            }
+            return;
+        }
+        let cursor_cfg = self.cursor_config();
         let cmd = bridge.show_direct(
             thread_id,
             run_id,
@@ -3490,7 +3496,7 @@ impl CuaAppEngine {
                         && let Some(live_driver) = inner.driver.as_ref()
                     {
                         let restored =
-                            capture_guard.finish_and_send(&self.cursor_config(), live_driver);
+                            capture_guard.finish_and_send(|| self.cursor_config(), live_driver);
                         if !restored
                             && !self
                                 .overlay_hub_wired
@@ -3527,12 +3533,12 @@ impl CuaAppEngine {
                         let mut hide_cmd = bridge.unbind_target(&ctx.thread, &target_id);
                         let win_key = format!("window:{overlay_window_id}");
                         if win_key != target_id {
-                            hide_cmd =
-                                hide_cmd.or_else(|| bridge.unbind_target(&ctx.thread, &win_key));
+                            let next = bridge.unbind_target(&ctx.thread, &win_key);
+                            hide_cmd = hide_cmd.or(next);
                         }
                         if key.1 != target_id && key.1 != win_key {
-                            hide_cmd =
-                                hide_cmd.or_else(|| bridge.unbind_target(&ctx.thread, &key.1));
+                            let next = bridge.unbind_target(&ctx.thread, &key.1);
+                            hide_cmd = hide_cmd.or(next);
                         }
                         if let Some(cmd) = hide_cmd {
                             self.send_active_overlay(cmd);
@@ -3553,7 +3559,7 @@ impl CuaAppEngine {
                         && let Some(live_driver) = inner.driver.as_ref()
                     {
                         let restored =
-                            capture_guard.finish_and_send(&self.cursor_config(), live_driver);
+                            capture_guard.finish_and_send(|| self.cursor_config(), live_driver);
                         if !restored
                             && !self
                                 .overlay_hub_wired
@@ -3615,12 +3621,12 @@ impl CuaAppEngine {
                         let mut hide_cmd = bridge.unbind_target(&ctx.thread, &target_id);
                         let win_key = format!("window:{overlay_window_id}");
                         if win_key != target_id {
-                            hide_cmd =
-                                hide_cmd.or_else(|| bridge.unbind_target(&ctx.thread, &win_key));
+                            let next = bridge.unbind_target(&ctx.thread, &win_key);
+                            hide_cmd = hide_cmd.or(next);
                         }
                         if key.1 != target_id && key.1 != win_key {
-                            hide_cmd =
-                                hide_cmd.or_else(|| bridge.unbind_target(&ctx.thread, &key.1));
+                            let next = bridge.unbind_target(&ctx.thread, &key.1);
+                            hide_cmd = hide_cmd.or(next);
                         }
                         if let Some(cmd) = hide_cmd {
                             self.send_active_overlay(cmd);
@@ -11491,6 +11497,180 @@ for raw in sys.stdin:
             cmds_b[count_before_end_fg..]
                 .iter()
                 .any(|c| c["op"] == json!("hide") && c["reason"] == json!("idle"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bind_overlay_reads_live_settings_under_overlay_bridge_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.jsonl");
+        let overlay_log = dir.path().join("overlay.jsonl");
+        let extra = format!(
+            r#"
+        if not hasattr(log_event, "_overlay_started"):
+            log_event._overlay_started = True
+            import threading
+            def watch_overlay():
+                try:
+                    with os.fdopen(os.dup(3), "r", buffering=1) as ov:
+                        for ov_line in ov:
+                            with open({overlay_log:?}, "a") as of:
+                                of.write(ov_line)
+                                of.flush()
+                            try:
+                                msg = json.loads(ov_line)
+                                seq = msg.get("seq", 0)
+                                if seq > 0:
+                                    os.write(3, (json.dumps({{"ack": seq, "ok": True}}) + "\n").encode())
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            threading.Thread(target=watch_overlay, daemon=True).start()
+"#,
+            overlay_log = overlay_log.display().to_string(),
+        );
+        let bundle_id = "si.goat.goat2.dev.computer-use";
+        let script = fake_mcp_driver_script(
+            super::super::pin::DRIVER_VERSION,
+            Some(bundle_id),
+            &log,
+            &extra,
+        );
+        let exe = write_fake_mcp_executable(dir.path(), "fake-helper-settings-race", &script);
+        let helper = super::super::driver::HelperApp {
+            app: dir.path().join("FakeHelper.app"),
+            executable: exe,
+            bundle_id: bundle_id.to_owned(),
+            source: super::super::helper::HelperSource::Bundled,
+        };
+        let launch = DriverLaunch::through(helper, dir.path().join("cua"));
+        let desk = Arc::new(Desk::default());
+        *desk.answer.lock().unwrap() = Some(AppAnswer::AlwaysAllow);
+        let engine = Arc::new(CuaAppEngine::new(Some(launch), None, desk));
+        let (settings_tx, settings_rx) =
+            tokio::sync::watch::channel(goat2_contracts::HostSettings {
+                show_agent_cursor: false,
+                cursor_window_border: true,
+                ..Default::default()
+            });
+        engine.attach_settings(settings_rx);
+
+        // Start helper via initial bind_app with border enabled.
+        let _ = wait_fake_driver_startup(
+            &log,
+            engine.call(
+                startup_ctx(),
+                AppMethod::BindApp,
+                json!({"bundle_id": "com.apple.TextEdit", "window_id": 7}),
+            ),
+        )
+        .await
+        .expect("initial bind_app");
+
+        let read_overlay_cmds = || -> Vec<Value> {
+            std::fs::read_to_string(&overlay_log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .map(|entry| entry["command"].clone())
+                .collect()
+        };
+        let count_before_race = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let cmds = read_overlay_cmds();
+                if cmds.iter().any(|c| c["op"] == json!("show")) {
+                    return cmds.len();
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("initial bind show landed");
+
+        // Force the exact race ordering:
+        // 1. Hold `overlay_bridge` lock while a concurrent bind/show starts on another thread
+        //    (so if `show_overlay_for_with_point` read settings before locking, it would capture
+        //    `cursor_window_border == true`).
+        // 2. While `overlay_bridge` is still held, turn off `cursor_window_border` in settings
+        //    and wait until `engine.cursor_config()` reflects `false`.
+        // 3. Release `overlay_bridge`: the parked bind/show MUST read the live disabled config
+        //    under the lock and NEVER enqueue a stale `show` with `showBorder: true`.
+        let bridge_guard = engine.overlay_bridge.lock().unwrap();
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_clone = entered.clone();
+        let engine_clone = engine.clone();
+        let show_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let inner = engine_clone.inner.lock().await;
+                let driver = inner.driver.as_ref().expect("live driver");
+                entered_clone.store(true, std::sync::atomic::Ordering::Release);
+                engine_clone.show_overlay_for_with_point(
+                    driver,
+                    Some(&ThreadId::new("t1")),
+                    Some("run-1"),
+                    7,
+                    42,
+                    "com.apple.TextEdit",
+                    "thinking",
+                    None,
+                    None,
+                    Some("TextEdit"),
+                );
+            });
+        });
+
+        let wait_enter = std::time::Instant::now();
+        while !entered.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(wait_enter.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Give the thread a brief slice to reach the `overlay_bridge.lock()` wait point.
+        std::thread::sleep(Duration::from_millis(20));
+
+        settings_tx
+            .send(goat2_contracts::HostSettings {
+                show_agent_cursor: false,
+                cursor_window_border: false,
+                ..Default::default()
+            })
+            .unwrap();
+        let wait_cfg = std::time::Instant::now();
+        while engine.cursor_config().cursor_window_border {
+            assert!(
+                wait_cfg.elapsed() < Duration::from_secs(5),
+                "cursor_config never observed border disable while bridge lock held"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        drop(bridge_guard);
+        show_thread.join().expect("show thread finished cleanly");
+
+        // Flush fd 3 via an acked barrier so all commands emitted by the thread + watcher land.
+        {
+            let inner = engine.inner.lock().await;
+            let driver = inner.driver.as_ref().expect("live driver");
+            let outcome = driver
+                .send_overlay_and_wait(json!({"op": "barrier"}), Duration::from_secs(5))
+                .await;
+            assert_eq!(outcome, OverlayHideOutcome::Confirmed);
+        }
+
+        let after_cmds = read_overlay_cmds();
+        let raced = &after_cmds[count_before_race..];
+        assert!(
+            !raced.iter().any(|c| c["op"] == json!("show")),
+            "bind/show parked on overlay_bridge must never emit a stale show after border disable: {raced:?}"
+        );
+        assert!(
+            raced.iter().any(|c| c["op"] == json!("hide")),
+            "disabling border must emit hide: {raced:?}"
         );
     }
 }
