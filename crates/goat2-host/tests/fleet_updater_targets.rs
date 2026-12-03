@@ -111,12 +111,14 @@ async fn naming_a_pen_host_never_selects_an_ssh_host_with_the_bare_name() {
         vec![pen_member("node-studio", "dev-studio", "macstudio")],
     );
 
-    let pen_name = ["pen-oracle".to_owned()];
-    assert!(backend.discover_targets(Some(&pen_name)).await.is_empty());
+    for pen_name in ["pen-oracle", "goat2-pen-oracle"] {
+        let pen_name = [pen_name.to_owned()];
+        assert!(backend.discover_targets(Some(&pen_name)).await.is_empty());
+    }
 
     let both = ["pen-macstudio".to_owned(), "oracle".to_owned()];
     let targets = backend.discover_targets(Some(&both)).await;
-    assert_eq!(hosts(&targets), ["pen-macstudio", "oracle"]);
+    assert_eq!(hosts(&targets), ["goat2-pen-macstudio", "oracle"]);
 }
 
 /// Pen 2 writes `goat2-pen-<name>` (Dev: `goat2-dev-pen-<name>`) SSH hosts; `pen-<name>` is v1 Pen's.
