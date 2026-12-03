@@ -119,7 +119,7 @@ function shell(card: ThreadCard, byId: ReadonlyMap<string, ThreadCard>, inbox: r
     modelSelection: { ...card.engine.modelSelection, options: card.engine.modelSelection.options ?? undefined },
     runtimeMode: card.engine.runtimeMode, interactionMode: "default",
     branch: card.workspace?.branch ?? null, worktreePath: card.workspace?.worktreePath ?? null,
-    ...(card.effectiveCwd ? { effectiveCwd: card.effectiveCwd } : {}),
+    ...(card.effectiveCwd?.trim() ? { effectiveCwd: card.effectiveCwd.trim() } : {}),
     ...(card.workspace?.mode ? { workspaceMode: card.workspace.mode } : {}),
     lineage: { parentThreadId: parent, relationshipToParent: card.parent ? "subagent" : card.forkedFrom ? "fork" : null, rootThreadId: root },
     ...(launchedBy !== undefined ? { launchedBy } : {}),

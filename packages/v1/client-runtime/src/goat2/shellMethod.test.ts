@@ -15,6 +15,12 @@ describe("GOAT 2 shell method", () => {
     expect(Schema.decodeUnknownSync(OrchestrationV2ThreadShellJson)(encoded)).toMatchObject({ effectiveCwd: "/actual", workspaceMode: "worktree" });
     expect(presentThreadShell(EnvironmentId.make("host"), shell!).source.effectiveCwd).toBe("/actual");
   });
+  it("keeps a thread whose host cwd is blank and leaves the cwd out", () => {
+    const blank = { ...card("blank"), effectiveCwd: "   " } as ThreadCard;
+    const [shell] = projectShellSnapshot([blank], [], "host").threads;
+    expect(shell?.id).toBe("blank");
+    expect(shell?.effectiveCwd).toBeUndefined();
+  });
   it("skips a card that v1 cannot decode", () => {
     const invalid = { ...card("invalid"), updatedAt: "not-a-date" };
     expect(projectShellSnapshot([invalid, card("valid")], [], "host").threads.map(t => t.id)).toEqual(["valid"]);
