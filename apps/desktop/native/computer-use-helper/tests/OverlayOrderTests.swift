@@ -755,6 +755,42 @@ struct OverlayOrderTests {
       check(
         "unscoped overlayOnly hide hides active scoped run A and allows same-sequence restore",
         unscopedDisableHide == .hide(reason: "idle") && restoredAOk)
+
+      // 11. After unscoped overlayOnly hide (both visuals off) and another run B ending,
+      //     Swift does not retain stale activeOwner A and accepts the next unscoped bind/launch show.
+      var disabledDiverge = OverlayCommandReducer()
+      _ = disabledDiverge.apply([
+        "op": "show",
+        "windowId": 10,
+        "phase": "acting",
+        "identity": runOwner("run-A", target: "win:10", gen: 1, seq: 1),
+        "point": ["fx": 0.2, "fy": 0.2],
+        "showCursor": true,
+        "showBorder": false,
+      ])
+      _ = disabledDiverge.apply([
+        "op": "hide",
+        "reason": "idle",
+        "overlayOnly": true,
+      ])
+      _ = disabledDiverge.apply([
+        "op": "hide",
+        "identity": runOwner("run-B", target: "win:20", gen: 1, seq: 2),
+        "phase": "hidden",
+        "reason": "idle",
+      ])
+      let nextUnscopedBind = disabledDiverge.apply([
+        "op": "show",
+        "windowId": 30,
+        "phase": "thinking",
+        "showCursor": true,
+        "showBorder": true,
+      ])
+      var nextBindOk = false
+      if case let .show(p) = nextUnscopedBind, p.windowId == 30 { nextBindOk = true }
+      check(
+        "overlayOnly hide clears activeOwner so a subsequent unscoped bind/launch show is accepted",
+        disabledDiverge.accepted == nil && nextBindOk)
     }
 
     // Layout & motion helpers (v1 Overlay.swift:85,286,290).

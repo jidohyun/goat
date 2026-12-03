@@ -3524,13 +3524,18 @@ impl CuaAppEngine {
                             .overlay_bridge
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        let _ = bridge.unbind_target(&ctx.thread, &target_id);
+                        let mut hide_cmd = bridge.unbind_target(&ctx.thread, &target_id);
                         let win_key = format!("window:{overlay_window_id}");
                         if win_key != target_id {
-                            let _ = bridge.unbind_target(&ctx.thread, &win_key);
+                            hide_cmd =
+                                hide_cmd.or_else(|| bridge.unbind_target(&ctx.thread, &win_key));
                         }
                         if key.1 != target_id && key.1 != win_key {
-                            let _ = bridge.unbind_target(&ctx.thread, &key.1);
+                            hide_cmd =
+                                hide_cmd.or_else(|| bridge.unbind_target(&ctx.thread, &key.1));
+                        }
+                        if let Some(cmd) = hide_cmd {
+                            self.send_active_overlay(cmd);
                         }
                     }
                     if capture_err.transport_lost

@@ -385,7 +385,7 @@ struct OverlayCommandReducer {
 
     if setActiveOnScreen {
       activeOwner = ownerKey
-    } else if hidden && activeOwner == ownerKey {
+    } else if activeOwner == ownerKey {
       activeOwner = nil
     }
 
@@ -546,6 +546,7 @@ struct OverlayCommandReducer {
         allowRestoreSameSequence = true
         return isCurrentlyShown ? .hide(reason: reason ?? "idle") : .ignore
       }
+      activeOwner = nil
       allowRestoreSameSequence = true
       return .hide(reason: reason ?? "idle")
     }
