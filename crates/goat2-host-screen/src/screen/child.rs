@@ -2802,6 +2802,7 @@ mod spawn_tests {
     async fn helper_starts_without_fork_in_its_own_group_at_lower_priority() {
         let helper = crate::screen::test_support::ensure_helper();
         // Opened close-on-exec by std, before the spawn: the child must not hold it.
+        #[cfg(target_os = "linux")]
         let held = tempfile::NamedTempFile::new().unwrap();
         // SAFETY: reads the priority of this thread, which the child inherits.
         let host = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
