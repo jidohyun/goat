@@ -17,3 +17,12 @@ success-output = "never"
 [profile.ci.junit]
 # target/nextest/ci/junit.xml: read for the job's step summary and uploaded as an artifact.
 path = "junit.xml"
+
+# Tests that must not share the machine with other tests. cargo test ran one binary at a time; nextest runs tests from
+# all binaries at once, so a test with a wall-clock deadline that the other tests' load can break runs alone here
+# (threads-required takes every test slot until it ends).
+[[profile.default.overrides]]
+# Starts the runner's real Chrome and waits at most 20 s for the page (browser_capture.rs:177); next to three other
+# tests it missed that on CI run 47229123764 (crates/goat2-host-assets/src/html_render/browser_capture.rs:932).
+filter = "package(goat2-host-assets) and test(=html_render::browser_capture::tests::real_browser_capture_when_configured)"
+threads-required = "num-test-threads"

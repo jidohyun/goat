@@ -7,6 +7,8 @@
 # parallel, each in its own process, where cargo test ran the binaries one after another (goat2 run 47222786865: the
 # core shard's 145 binaries took 168 s that way). nextest does not run doc tests, so the shards that ran them still
 # run them with cargo test --doc.
+# host-lib stays on cargo test: it is one binary, so nextest has no binaries to overlap and only adds a process start
+# per test (branch run 47229123764: 87 s under nextest against 62 s under cargo test on goat2 run 47222786865).
 #
 # usage: scripts/ci-rust-tests.sh <shard> [--print]
 #   core              goat2-contracts, goat2-memory, goat2-mesh, goat2-control, goat2-thread-store (all their
@@ -58,6 +60,7 @@ print("\n".join(picked))
 
 NEXTEST="cargo nextest run --locked --profile ci --no-fail-fast --no-tests=fail"
 DOCTEST="cargo test --locked --no-fail-fast --doc"
+USES_NEXTEST=1
 CMDS=()
 case "$SHARD" in
   core|host-crates)
@@ -73,7 +76,8 @@ case "$SHARD" in
     fi
     ;;
   host-lib)
-    CMDS+=("$NEXTEST -p goat2-host --lib")
+    CMDS+=("cargo test --locked --no-fail-fast -p goat2-host --lib")
+    USES_NEXTEST=
     ;;
   host-it-*-of-*)
     rest=${SHARD#host-it-}; i=${rest%%-of-*}; n=${rest#*-of-}
@@ -100,7 +104,7 @@ case "$SHARD" in
 esac
 
 JUNIT=target/nextest/ci/junit.xml
-if [ "$PRINT" != --print ]; then
+if [ "$PRINT" != --print ] && [ -n "$USES_NEXTEST" ]; then
   cargo nextest --version >/dev/null 2>&1 || {
     echo "cargo-nextest is not installed (https://nexte.st/docs/installation/pre-built-binaries/)" >&2
     exit 1
@@ -118,7 +122,7 @@ for cmd in "${CMDS[@]}"; do
 done
 
 # The job page's summary: counts, failing tests and the slowest tests of this shard's nextest run.
-if [ "$PRINT" != --print ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+if [ "$PRINT" != --print ] && [ -n "$USES_NEXTEST" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   python3 - "$JUNIT" "$SHARD" >>"$GITHUB_STEP_SUMMARY" <<'PY' || rc=1
 import os, sys, xml.etree.ElementTree as ET
 path, shard = sys.argv[1], sys.argv[2]
@@ -130,19 +134,16 @@ cases = []
 for suite in ET.parse(path).getroot().iter("testsuite"):
     for case in suite.iter("testcase"):
         failed = case.find("failure") is not None or case.find("error") is not None
-        skipped = case.find("skipped") is not None
-        cases.append((float(case.get("time") or 0), suite.get("name"), case.get("name"), failed, skipped))
-ran = [c for c in cases if not c[4]]
-failed = [c for c in ran if c[3]]
-print(f"{len(ran)} tests run, {len(failed)} failed, {len(cases) - len(ran)} skipped "
-      f"(nextest; doc tests are in the job log).\n")
+        cases.append((float(case.get("time") or 0), suite.get("name"), case.get("name"), failed))
+failed = [c for c in cases if c[3]]
+print(f"{len(cases)} tests run, {len(failed)} failed (nextest; ignored tests are not run, doc tests are in the job log).\n")
 if failed:
     print("Failed:\n")
-    for _, binary, name, _, _ in failed:
+    for _, binary, name, _ in failed:
         print(f"- {binary} {name}")
     print()
 print("| slowest tests | s |\n|---|---|")
-for t, binary, name, _, _ in sorted(ran, reverse=True)[:10]:
+for t, binary, name, _ in sorted(cases, reverse=True)[:10]:
     print(f"| {binary} {name} | {t:.1f} |")
 PY
 fi
