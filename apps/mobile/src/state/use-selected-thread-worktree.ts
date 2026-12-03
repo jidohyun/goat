@@ -25,8 +25,12 @@ export function useSelectedThreadWorktree() {
 
   return {
     selectedThreadWorktreePath,
-    selectedThreadCwd: remote
+    selectedThreadCwd: remote || !selectedThread
       ? null
-      : (selectedThreadWorktreePath ?? selectedThreadProject?.workspaceRoot ?? null),
+      : (selectedThread.source?.effectiveCwd?.trim() ||
+        selectedThread.worktreePath?.trim() ||
+        (selectedThread.source?.workspaceMode === "worktree"
+          ? null
+          : selectedThreadWorktreePath ?? selectedThreadProject?.workspaceRoot ?? null)),
   };
 }

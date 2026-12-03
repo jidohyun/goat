@@ -44,3 +44,15 @@ it("gives a remote machine's thread no cwd, so panels never read the paired host
     }),
   ).toEqual({ selectedThreadWorktreePath: null, selectedThreadCwd: null });
 });
+
+it("does not use the project root while a worktree is being prepared", () => {
+  expect(readWorktree({ id: "local", source: { workspaceMode: "worktree" }, worktreePath: null }).selectedThreadCwd).toBeNull();
+});
+
+it("prefers the host's effective cwd over the recorded worktree path", () => {
+  expect(readWorktree({ id: "local", source: { workspaceMode: "worktree", effectiveCwd: "/actual" }, worktreePath: "/old" }).selectedThreadCwd).toBe("/actual");
+});
+
+it("uses the project root for a non-worktree thread", () => {
+  expect(readWorktree({ id: "local", source: { workspaceMode: "local" }, worktreePath: null }).selectedThreadCwd).toBe("/Users/me/Developer/goat2_review");
+});
