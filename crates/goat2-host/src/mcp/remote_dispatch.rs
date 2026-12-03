@@ -43,14 +43,14 @@ use crate::api::{
 };
 use crate::core::Host;
 use crate::core::actor::{InputAck, Msg, NewInput};
-use crate::core::commands::{NewThread, ask, create_thread, start_runtime_mode};
+use crate::core::commands::{NewThread, ask, create_thread_with_workspace, start_runtime_mode};
 use crate::pen_links::PenLinks;
 use crate::remote_links::{HelloCheck, read_hello, ws_config};
 use crate::util::{new_id, now_rfc3339};
 use crate::ws::peer::{
     MESH_CAP_REMOTE_DISPATCH, MESH_CAP_REMOTE_DISPATCH_LINEAGE, MESH_CAP_REMOTE_SEND_MODE,
-    MESH_CAP_UI_NEW_THREAD_OPTIONS, MESH_CAP_UI_START_THREAD, MESH_CAP_UI_THREAD_CONTROL,
-    PEER_RPC_PATH, Peer, PeerAccess, PeerCapability, PeerIo,
+    MESH_CAP_UI_LIST_REFS, MESH_CAP_UI_NEW_THREAD_OPTIONS, MESH_CAP_UI_START_THREAD,
+    MESH_CAP_UI_THREAD_CONTROL, PEER_RPC_PATH, Peer, PeerAccess, PeerCapability, PeerIo,
 };
 
 /// Maximum UTF-16 code units permitted for an `origin.report` summary (v1 `origin.ts`).
@@ -347,6 +347,9 @@ pub struct PeerRpcRequest {
 )]
 pub enum PeerRpcBody {
     UiNewThreadOptions {},
+    UiListRefs {
+        request: UiListRefsRequest,
+    },
     UiStartThread {
         request: UiStartRequest,
     },
@@ -431,6 +434,23 @@ pub enum PeerRpcBody {
         #[serde(default)]
         idempotency_key: Option<String>,
     },
+}
+
+/// Closed person-origin ref listing payload (remote new-worktree base picker).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UiListRefsRequest {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u32>,
+    #[serde(default)]
+    pub include_matching_remote_refs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_kind: Option<goat2_contracts::VcsRefKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
 }
 
 /// Closed person-origin launch payload; it grants no agent-origin authority.
@@ -1306,6 +1326,7 @@ struct PeerRpcClient {
     supports_send_mode: bool,
     supports_ui_start: bool,
     supports_ui_new_thread_options: bool,
+    supports_ui_list_refs: bool,
     supports_ui_thread_control: bool,
     deadline: tokio::time::Instant,
 }
@@ -1425,6 +1446,11 @@ async fn open_and_handshake_peer_rpc(
         .capabilities
         .iter()
         .any(|c| c == MESH_CAP_UI_NEW_THREAD_OPTIONS);
+    let supports_ui_list_refs = hello
+        .hello
+        .capabilities
+        .iter()
+        .any(|c| c == MESH_CAP_UI_LIST_REFS);
     let supports_ui_thread_control = hello
         .hello
         .capabilities
@@ -1444,6 +1470,7 @@ async fn open_and_handshake_peer_rpc(
             .any(|c| c == MESH_CAP_REMOTE_SEND_MODE),
         supports_ui_start,
         supports_ui_new_thread_options,
+        supports_ui_list_refs,
         supports_ui_thread_control,
         deadline,
     })
@@ -1715,6 +1742,126 @@ pub(crate) async fn ui_new_thread_options(
             format!("{name} returned invalid new thread options"),
         )
     })
+}
+
+/// UI peer ref listing (`list_refs` with `machine`): lists a remote machine's Git refs through
+/// Pen 2 peer RPC (`ui_list_refs/1`), or runs locally when `machine` names this host.
+pub(crate) async fn ui_list_refs(
+    host: &Host,
+    machine: &MachineRef,
+    request: crate::vcs_refs::ListRefsRequest,
+) -> Result<goat2_contracts::VcsListRefsResult, goat2_contracts::CommandError> {
+    use crate::api::{Reason, command_error};
+    if local_device_id(host).await.as_deref() == Some(machine.node_id.as_str()) {
+        return tokio::task::spawn_blocking(move || crate::vcs_refs::list_refs(&request))
+            .await
+            .map_err(|error| {
+                command_error(Reason::Internal, format!("list_refs stopped: {error}"))
+            })?
+            .map_err(|error| crate::vcs_refs::error_reply(&error));
+    }
+    let name = if machine.name.trim().is_empty() {
+        &machine.node_id
+    } else {
+        &machine.name
+    };
+    let retryable_unavailable = |message: String| {
+        let mut err = command_error(Reason::NotAvailable, message);
+        err.retryable = true;
+        err
+    };
+    let svc = &host.inner.remote_dispatch;
+    let dialer = svc.current_dialer().ok_or_else(|| {
+        retryable_unavailable(format!(
+            "Cannot reach {name}: this machine is not connected to a Pen mesh"
+        ))
+    })?;
+    let node = dialer.resolve_ui_device(&machine.node_id).ok_or_else(|| {
+        retryable_unavailable(format!(
+            "{name} is not connected right now: it is offline, not running GOAT 2, or no longer in this Pen mesh"
+        ))
+    })?;
+    let client = open_and_handshake_peer_rpc(svc, &node)
+        .await
+        .map_err(|error| {
+            if let SurfaceResult::Error { error } = &error
+                && error.reason == "remote_outdated"
+            {
+                return command_error(
+                    Reason::NotAvailable,
+                    format!(
+                        "{name} runs an older GOAT 2 that cannot list branches for remote worktrees; update it from Fleet"
+                    ),
+                );
+            }
+            let detail = match error {
+                SurfaceResult::Error { error } => error.message,
+                _ => "no answer".to_owned(),
+            };
+            retryable_unavailable(format!("{name} is unreachable: {detail}"))
+        })?;
+    if client.peer_node_id != node || client.peer_device_id != machine.node_id {
+        return Err(command_error(
+            Reason::NotAvailable,
+            format!(
+                "{name} answered with a different machine identity; check Fleet for an identity alert"
+            ),
+        ));
+    }
+    if !client.supports_ui_list_refs {
+        return Err(command_error(
+            Reason::NotAvailable,
+            format!(
+                "{name} runs an older GOAT 2 that cannot list branches for remote worktrees; update it from Fleet"
+            ),
+        ));
+    }
+    let wire_request = UiListRefsRequest {
+        cwd: request.cwd,
+        query: request.query,
+        cursor: request.cursor,
+        include_matching_remote_refs: request.include_matching_remote_refs,
+        ref_kind: request.ref_kind,
+        limit: request.limit,
+    };
+    let (response, _, _) = send_peer_rpc(
+        client,
+        PeerRpcBody::UiListRefs {
+            request: wire_request,
+        },
+    )
+    .await
+    .map_err(|result| {
+        if let SurfaceResult::Error { error } = result
+            && (error.reason == "payload_too_large"
+                || (error.code == ErrorCode::Internal && error.reason == "internal"))
+        {
+            return goat2_contracts::CommandError {
+                code: error.code,
+                reason: error.reason,
+                message: error.message,
+                retryable: error.retryable,
+                details: error.details,
+            };
+        }
+        retryable_unavailable(format!("{name} is unreachable while loading branches"))
+    })?;
+    if !response.ok {
+        return Err(match response.error {
+            Some(error) => goat2_contracts::CommandError {
+                code: error.code,
+                reason: error.reason,
+                message: error.message,
+                retryable: error.retryable,
+                details: None,
+            },
+            None => retryable_unavailable(format!(
+                "Cannot load branches from {name}: missing response"
+            )),
+        });
+    }
+    serde_json::from_value(response.value.unwrap_or_default())
+        .map_err(|_| retryable_unavailable(format!("{name} returned an invalid branch list")))
 }
 
 pub(crate) async fn ui_start_remote(
@@ -2040,7 +2187,8 @@ pub async fn thread_launch(host: &Host, caller: &Caller, args: ThreadLaunchArgs)
             work_kind: None,
             run_id: ProjectText::parse(caller.run_id.as_str()).ok(),
         });
-    let card = match create_thread(
+    let workspace_root = std::path::PathBuf::from(&cwd);
+    let card = match create_thread_with_workspace(
         host,
         None,
         NewThread {
@@ -2059,6 +2207,8 @@ pub async fn thread_launch(host: &Host, caller: &Caller, args: ThreadLaunchArgs)
                 cwd,
             },
         },
+        args.workspace_strategy
+            .map(|s| (workspace_root.as_path(), s)),
     ) {
         Ok(card) => card,
         Err(e) => {
@@ -2070,16 +2220,6 @@ pub async fn thread_launch(host: &Host, caller: &Caller, args: ThreadLaunchArgs)
             );
         }
     };
-    if let Some(strategy) = args.workspace_strategy
-        && let Err(e) = crate::worktree::wiring::record_workspace(host, &card, strategy)
-    {
-        return SurfaceResult::err(
-            ErrorCode::Internal,
-            "internal",
-            format!("Failed to bind workspace strategy: {e}"),
-            false,
-        );
-    }
 
     // Bind local launcher relationship BEFORE starting the initial message so completion/reports
     // can never race ahead of the binding.
@@ -3971,6 +4111,65 @@ pub async fn handle_peer_rpc_with_access(
                 ),
             }
         }
+        PeerRpcBody::UiListRefs { request } => {
+            let cwd = request
+                .cwd
+                .trim_matches(goat2_contracts::is_ecmascript_whitespace);
+            let query = match request.query {
+                None => Ok(None),
+                Some(raw) => {
+                    let trimmed = raw.trim_matches(goat2_contracts::is_ecmascript_whitespace);
+                    if trimmed.is_empty() || trimmed.encode_utf16().count() > 256 {
+                        Err(())
+                    } else {
+                        Ok(Some(trimmed.to_owned()))
+                    }
+                }
+            };
+            if cwd.is_empty()
+                || request
+                    .limit
+                    .is_some_and(|l| !(1..=goat2_contracts::VCS_LIST_REFS_MAX_LIMIT).contains(&l))
+            {
+                SurfaceResult::err(
+                    ErrorCode::InvalidRequest,
+                    "invalid_request",
+                    "invalid list_refs request",
+                    false,
+                )
+            } else if let Ok(query) = query {
+                let req = crate::vcs_refs::ListRefsRequest {
+                    cwd: cwd.to_owned(),
+                    query,
+                    cursor: request.cursor,
+                    include_matching_remote_refs: request.include_matching_remote_refs,
+                    ref_kind: request.ref_kind,
+                    limit: request.limit,
+                };
+                match tokio::task::spawn_blocking(move || crate::vcs_refs::list_refs(&req)).await {
+                    Ok(Ok(list)) => {
+                        SurfaceResult::ok(serde_json::to_value(list).unwrap_or_default())
+                    }
+                    Ok(Err(error)) => {
+                        let err = crate::vcs_refs::error_reply(&error);
+                        SurfaceResult::err(err.code, err.reason, err.message, err.retryable)
+                    }
+                    Err(error) => SurfaceResult::err(
+                        ErrorCode::Internal,
+                        "internal",
+                        format!("list_refs stopped: {error}"),
+                        false,
+                    ),
+                }
+            } else {
+                SurfaceResult::err(
+                    ErrorCode::InvalidRequest,
+                    "invalid_request",
+                    "invalid list_refs request",
+                    false,
+                )
+            }
+        }
         PeerRpcBody::UiStartThread { request } => handle_ui_start(host, peer, request).await,
         PeerRpcBody::UiThreadControl { frame } => {
             let reply = WsHost::command(host, frame).await;
@@ -4807,7 +5006,8 @@ async fn execute_remote_launch(
             run_id: incoming_launched_by.as_ref().and_then(|l| l.run_id.clone()),
         });
 
-    let card = match create_thread(
+    let workspace_root = std::path::PathBuf::from(&resolved_cwd);
+    let card = match create_thread_with_workspace(
         host,
         None,
         NewThread {
@@ -4826,6 +5026,7 @@ async fn execute_remote_launch(
                 cwd: resolved_cwd,
             },
         },
+        workspace_strategy.map(|s| (workspace_root.as_path(), s)),
     ) {
         Ok(card) => card,
         Err(e) => {
@@ -4837,16 +5038,6 @@ async fn execute_remote_launch(
             );
         }
     };
-    if let Some(strategy) = workspace_strategy
-        && let Err(e) = crate::worktree::wiring::record_workspace(host, &card, strategy)
-    {
-        return SurfaceResult::err(
-            ErrorCode::Internal,
-            "internal",
-            format!("Failed to bind remote workspace strategy: {e}"),
-            false,
-        );
-    }
 
     let binding = RemoteOriginBinding {
         thread_id: card.id.clone(),

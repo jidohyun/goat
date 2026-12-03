@@ -3,6 +3,7 @@ import {
   OrchestrationV2DomainEvent,
   OrchestrationV2GetThreadProjectionError,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2GetThreadProjectionInput,
   type OrchestrationV2SubscribeThreadInput,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadStreamItem,
@@ -13,18 +14,24 @@ import { isKnownTurnItem, type LogLine, type ThreadCursor } from "@goat2/contrac
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import type { ThreadHistoryLoadEarlierResult } from "../state/threadHistoryController.ts";
 import type { FrameOf, HostFrame } from "./frames.ts";
-import { wireThread } from "./remoteThreadIdentity.ts";
+import { decodeRemoteMachineThreadId, wireThread } from "./remoteThreadIdentity.ts";
 import {
   getGoat2ProviderCapabilities,
   getGoat2ProviderHandoff,
+  getGoat2ProvidersState,
+  goat2ProviderSwitchKey,
+  onGoat2ProvidersStateChange,
 } from "./providersConfig.ts";
 import {
   clearGoat2OpenRequest,
+  getGoat2ChildCards,
+  onGoat2ChildCardsChange,
   recordGoat2AttachmentThread,
   recordGoat2CheckpointTurn,
   recordGoat2OpenRequest,
@@ -92,6 +99,12 @@ export interface Goat2ThreadCursorEntry {
   readonly cursor: ThreadCursor;
   readonly state: Goat2ThreadState;
   readonly lastSequence: number;
+  /**
+   * The providers state the last emitted snapshot was projected with (goat2ProviderSwitchKey).
+   * A resume without replay keeps the client's snapshot, so it is projected again when this
+   * differs from the current key. Absent: unknown.
+   */
+  readonly providerSwitchKey?: string;
 }
 
 export interface Goat2ThreadCursorStore {
@@ -136,6 +149,8 @@ export interface SubscribeGoat2ThreadOptions {
   readonly loadBaseline?: Goat2ThreadCursorPersistence["loadBaseline"];
   readonly saveBaseline?: Goat2ThreadCursorPersistence["saveBaseline"];
   readonly projectThread?: (state: Goat2ThreadState) => OrchestrationV2ThreadProjection;
+  /** One-shot read-only snapshot mode: does not register a controller or touch shared cursor storage. */
+  readonly ephemeral?: boolean;
 }
 
 export const THREAD_CURSOR_STORE_MAX_ENTRIES = 24;
@@ -195,6 +210,7 @@ const threadCursorEquals = (a: ThreadCursor | null, b: ThreadCursor | null): boo
 
 interface ActiveThreadController {
   readonly getState: () => Goat2ThreadState;
+  readonly getProjection: () => OrchestrationV2ThreadProjection;
   readonly isClosed: () => boolean;
   readonly isLive: () => boolean;
   readonly isInFlight: () => boolean;
@@ -387,12 +403,23 @@ export function subscribeGoat2Thread(
         const hello = yield* wire.hello;
         const envId = hello.environmentId;
         const target = wireThread(input.threadId, wire);
-        const cursorStore = options?.cursorStore ?? defaultThreadCursorStore;
+        const ephemeral = options?.ephemeral === true;
+        const cursorStore = ephemeral
+          ? createGoat2ThreadCursorStore(1)
+          : (options?.cursorStore ?? defaultThreadCursorStore);
         const batchMs = Math.max(0, options?.textAppendBatchMs ?? TEXT_APPEND_BATCH_MS);
-        const loadCursorHook = options?.loadCursor ?? defaultThreadCursorPersistence?.loadCursor;
-        const saveCursorHook = options?.saveCursor ?? defaultThreadCursorPersistence?.saveCursor;
-        const loadBaselineHook = options?.loadBaseline ?? defaultThreadCursorPersistence?.loadBaseline;
-        const saveBaselineHook = options?.saveBaseline ?? defaultThreadCursorPersistence?.saveBaseline;
+        const loadCursorHook = ephemeral
+          ? undefined
+          : (options?.loadCursor ?? defaultThreadCursorPersistence?.loadCursor);
+        const saveCursorHook = ephemeral
+          ? undefined
+          : (options?.saveCursor ?? defaultThreadCursorPersistence?.saveCursor);
+        const loadBaselineHook = ephemeral
+          ? undefined
+          : (options?.loadBaseline ?? defaultThreadCursorPersistence?.loadBaseline);
+        const saveBaselineHook = ephemeral
+          ? undefined
+          : (options?.saveBaseline ?? defaultThreadCursorPersistence?.saveBaseline);
         const projectThread =
           options?.projectThread ??
           ((nextState: Goat2ThreadState) =>
@@ -401,6 +428,9 @@ export function subscribeGoat2Thread(
               providerHandoff: getGoat2ProviderHandoff(wire),
               resolveProviderCapabilities: (instanceId) =>
                 getGoat2ProviderCapabilities(wire, instanceId),
+              childCards: getGoat2ChildCards(wire, input.threadId),
+              resolveProviderDriver: (instanceId) =>
+                getGoat2ProvidersState(wire)?.entriesByInstanceId.get(instanceId)?.driver,
             }));
 
         const saved =
@@ -464,13 +494,54 @@ export function subscribeGoat2Thread(
         const dirtyTextItemIds = new Set<string>();
         let textFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
-        // O(1) incremental active-item streaming cache (avoids O(M) projectGoat2Thread on live item updates).
+        const syncStateAttachments = (nextState: Goat2ThreadState) => {
+          for (const line of nextState.lines) {
+            if (line.type === "input.accepted" && line.attachments !== undefined) {
+              for (const att of line.attachments) {
+                recordGoat2AttachmentThread(wire, att.id, input.threadId);
+              }
+            } else if (
+              line.type === "item.completed" &&
+              isKnownTurnItem(line.item) &&
+              (line.item.type === "user_message" || line.item.type === "assistant_message") &&
+              line.item.attachments !== undefined
+            ) {
+              for (const att of line.item.attachments) {
+                recordGoat2AttachmentThread(wire, att.id, input.threadId);
+              }
+            }
+          }
+        };
+        if (state.lines.length > 0) {
+          syncStateAttachments(state);
+        }
         const streamCache = createIncrementalThreadStreamCache(input.threadId);
 
         const next = () => ++sequence;
         const emit = (item: OrchestrationV2ThreadStreamItem) => {
           if (!closed) Queue.offerUnsafe(queue, item);
         };
+        // The projection reads the host's provider handoff flag and capabilities when it is made.
+        // A thread opened before the providers frame arrived would keep a provider lock until the
+        // thread itself changes; project again when what the switch decision reads changes.
+        // A resumed stream keeps the client's retained snapshot, whose key the cursor entry holds.
+        let projectedSwitchKey = canResume
+          ? (saved.providerSwitchKey ?? "unknown")
+          : goat2ProviderSwitchKey(wire);
+        const stopProvidersListen = onGoat2ProvidersStateChange(wire, () => {
+          if (!live || closed) return;
+          if (goat2ProviderSwitchKey(wire) === projectedSwitchKey) return;
+          emit(emitSnapshot());
+          saveCursor();
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(stopProvidersListen));
+        const stopChildCardsListen = onGoat2ChildCardsChange(wire, input.threadId, () => {
+          if (!live || closed) return;
+          flushPendingText();
+          emit(emitSnapshot());
+          saveCursor();
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(stopChildCardsListen));
         const flushPendingReplayLines = () => {
           if (pendingReplayLines.length === 0) return;
           const batch = pendingReplayLines;
@@ -507,11 +578,13 @@ export function subscribeGoat2Thread(
           }
         };
         const saveCursor = () => {
+          if (ephemeral) return;
           if (state.cursor !== null) {
             cursorStore.set(envId, input.threadId, {
               cursor: state.cursor,
               state,
               lastSequence: sequence,
+              providerSwitchKey: projectedSwitchKey,
             });
             persistCursorIfChanged(state.cursor, state);
           }
@@ -567,6 +640,23 @@ export function subscribeGoat2Thread(
               }
             }
           }
+          const childCardsByRawId = new Map(
+            getGoat2ChildCards(wire, input.threadId).map((card) => [card.id, card]),
+          );
+          for (const sub of projection.subagents) {
+            const rawChildId = sub.childThreadId
+              ? (decodeRemoteMachineThreadId(sub.childThreadId)?.threadId ?? sub.childThreadId)
+              : null;
+            const childCard = rawChildId !== null ? childCardsByRawId.get(rawChildId) : undefined;
+            recordGoat2Subagent(wire, input.threadId, {
+              subagentId: sub.id,
+              origin: sub.origin,
+              driver: sub.driver,
+              childThreadId: sub.childThreadId,
+              runId: sub.runId,
+              ...(childCard !== undefined ? { childActiveRunId: childCard.activeRunId ?? null } : {}),
+            });
+          }
           recordGoat2ThreadQueue(wire, input.threadId, queuedIds);
           for (const cp of projection.checkpoints) {
             if (cp.appRunOrdinal !== null) {
@@ -585,6 +675,7 @@ export function subscribeGoat2Thread(
         };
         const emitSnapshot = (): OrchestrationV2ThreadStreamItem => {
           const more = hasEarlierThreadHistory(state);
+          projectedSwitchKey = goat2ProviderSwitchKey(wire);
           const projection = projectThread(state);
           syncProjectionCache(projection);
           return {
@@ -637,6 +728,7 @@ export function subscribeGoat2Thread(
 
         const controller: ActiveThreadController = {
           getState: () => state,
+          getProjection: () => projectThread(state),
           isClosed: () => closed,
           isLive: () => live,
           isInFlight: () => activeLoadId !== null,
@@ -660,14 +752,16 @@ export function subscribeGoat2Thread(
         };
 
         yield* Effect.acquireRelease(
-          Effect.sync(() => { registerActiveController(wire, input.threadId, controller); }),
+          Effect.sync(() => {
+            if (!ephemeral) registerActiveController(wire, input.threadId, controller);
+          }),
           () => Effect.sync(() => {
             closed = true;
             generation += 1;
             activeLoadId = null;
             pendingReplayLines = [];
             cancelTextFlush();
-            unregisterActiveController(wire, input.threadId, controller);
+            if (!ephemeral) unregisterActiveController(wire, input.threadId, controller);
           }),
         );
 
@@ -775,7 +869,17 @@ export function subscribeGoat2Thread(
 
                 if (resumed && !needsEmptyBackfill && !needsVisibleBackfill) {
                   live = true;
-                  if (replayChanged) emit(emitSnapshot());
+                  // Also when the providers state changed since the retained snapshot was made,
+                  // including a providers frame that arrived during the replay.
+                  const switchKey = goat2ProviderSwitchKey(wire);
+                  if (
+                    replayChanged ||
+                    (switchKey !== "unloaded" && switchKey !== projectedSwitchKey)
+                  ) {
+                    emit(emitSnapshot());
+                  } else {
+                    syncStateAttachments(state);
+                  }
                   emit({ kind: "synchronized" });
                   saveCursor();
                   return;
@@ -807,6 +911,11 @@ export function subscribeGoat2Thread(
                 if (state === prev) return;
                 if (!live) {
                   if (resumed) replayChanged = true;
+                  return;
+                }
+                if (isKnownTurnItem(frame.item) && frame.item.type === "subagent") {
+                  emit(emitSnapshot());
+                  saveCursor();
                   return;
                 }
                 if (options?.projectThread === undefined && streamCache.isInitialized()) {
@@ -885,7 +994,8 @@ export function subscribeGoat2Thread(
                   if (
                     line.item.type === "user_message" ||
                     line.item.type === "approval_request" ||
-                    line.item.type === "user_input_request"
+                    line.item.type === "user_input_request" ||
+                    line.item.type === "subagent"
                   ) {
                     emit(emitSnapshot());
                     saveCursor();
@@ -1002,4 +1112,38 @@ export function subscribeGoat2Thread(
       }),
     { bufferSize: Infinity },
   );
+}
+
+/**
+ * v1 `getThreadProjection` over GOAT 2: serves the live active thread controller's current
+ * projection immediately when subscribed, or takes one snapshot from `subscribeGoat2Thread`.
+ */
+export function getGoat2ThreadProjection(
+  wire: Goat2Wire,
+  input: OrchestrationV2GetThreadProjectionInput,
+): Effect.Effect<OrchestrationV2ThreadProjection, unknown> {
+  return Effect.suspend(() => {
+    const controller = activeThreadControllers.get(wire)?.get(input.threadId);
+    if (controller !== undefined && !controller.isClosed() && controller.isLive()) {
+      return Effect.sync(() => controller.getProjection());
+    }
+    return subscribeGoat2Thread(wire, { threadId: input.threadId }, { ephemeral: true }).pipe(
+      Stream.filter(
+        (item): item is Extract<OrchestrationV2ThreadStreamItem, { readonly kind: "snapshot" }> =>
+          item.kind === "snapshot",
+      ),
+      Stream.take(1),
+      Stream.runHead,
+      Effect.flatMap((head) =>
+        Option.isSome(head)
+          ? Effect.succeed(head.value.projection)
+          : Effect.fail(
+              new OrchestrationV2GetThreadProjectionError({
+                threadId: input.threadId,
+                message: "Thread projection stream ended before snapshot",
+              }),
+            ),
+      ),
+    );
+  });
 }

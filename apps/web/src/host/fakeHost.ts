@@ -1,4 +1,8 @@
-import { effectiveThreadCwd } from "./threadCwd.ts";
+import {
+  effectiveThreadCwd,
+  isWorktreeCardNotReady,
+  worktreeNotReadyReason,
+} from "./threadCwd.ts";
 // Fake host for verification and the public prototype only (?fake=<scene> or no host configured in the
 // browser prototype, marked "Demo" in the UI). It speaks the same frames as goat2-host
 // (crates/goat2-contracts subscribe.rs) and implements the commands per docs/structure/30_wire.md. It never
@@ -8,7 +12,7 @@ import { fakeWorktreeInventory, fakeRemoveWorktree } from "./fakeWorktreeInvento
 import type { ProjectCloneSnapshot, WorktreeInventory, PullRequestSummary, CommandError } from "@goat2/contracts-rs";
 import type { ConnectionState, Transport } from "./transport.ts";
 import { ATTACHMENT_UPLOAD_URL_TTL_MS, ATTACHMENT_IMAGE_MAX_BYTES, ATTACHMENT_FILE_MAX_BYTES, REPLAY_MAX_BYTES, isKnownTurnItem, type InheritedHistory, type InheritedHistoryCursor, type InheritedHistorySegment } from "@goat2/contracts-rs";
-import type { AgentCursorSnapshot, AttachmentUploadRequest, ChatAttachment, ClientAppearanceSettings, ComputerUsePermissions, EnvironmentThemeRecord, FleetSnapshot, ManagedSecretEntry, PhoneInvite, PhoneRow, Project, ThreadWorkspace, WorkspaceStrategy } from "@goat2/contracts-rs";
+import type { AgentCursorSnapshot, AttachmentUploadRequest, ChatAttachment, ClientAppearanceSettings, ComputerUsePermissions, EnvironmentThemeRecord, FleetSnapshot, MachineNewThreadOptions, ManagedSecretEntry, PhoneInvite, PhoneRow, Project, ThreadWorkspace, WorkspaceStrategy } from "@goat2/contracts-rs";
 import { installFakeUploadXhr } from "./fakeUploadXhr.ts";
 import type { FakeProviders } from "./fakeProviders.ts";
 import { FakeTerminals } from "./fakeTerminals.ts";
@@ -61,6 +65,10 @@ export interface FakeWorld {
   /** list_refs: repository folder (absolute) -> its refs. Any other folder answers isRepo: false, as the real host does
    * for a folder outside a repository. */
   refs?: Record<string, FakeRepo>;
+  /** Remote list_refs by peer nodeId -> repository folder (absolute) -> its refs (lane N7). */
+  remoteRefs?: Record<string, Record<string, FakeRepo>>;
+  /** Remote get_machine_new_thread_options by peer nodeId (lane N7). */
+  machineOptions?: Record<string, MachineNewThreadOptions>;
   /** W4-3 global skills directory shown by rescan_global_skills in demo/tests. */
   globalSkillsDir?: string;
   /** W4-3 initial global skills served by rescan_global_skills / remove_global_skill. */
@@ -1294,8 +1302,19 @@ export class FakeHost implements Transport {
       this.emit({ ...this.fail("thread_not_found", "No such thread."), reqId });
       return;
     }
-    const cwd = frame.cwd ?? effectiveThreadCwd(thread.card);
-    if (!cwd) { this.emit({ ...this.fail("invalid_request", "Thread has no working directory."), reqId }); return; }
+    const resolvedCwd = effectiveThreadCwd(thread.card);
+    if (!resolvedCwd) {
+      const reason = worktreeNotReadyReason(thread.card);
+      this.emit({
+        ...this.fail(
+          isWorktreeCardNotReady(thread.card) ? "not_available" : "invalid_request",
+          reason ?? "Thread has no working directory.",
+        ),
+        reqId,
+      });
+      return;
+    }
+    const cwd = frame.cwd ?? resolvedCwd;
     const args = JSON.stringify([threadId, cwd, shell ?? [], cols, rows]);
     const seen = this.terminalOpens.get(clientRequestId);
     if (seen) {
@@ -1794,9 +1813,10 @@ export class FakeHost implements Transport {
           : this.fail("invalid_request", `no terminal ${frame.terminalId}`);
       }
       case "list_refs": {
-        const { reqId: _reqId, clientRequestId: _clientRequestId, type: _type, ...input } = frame;
+        const { reqId: _reqId, clientRequestId: _clientRequestId, type: _type, machine, ...input } = frame;
         if (!frame.cwd.startsWith("/")) return this.fail("invalid_request", "cwd must be an absolute path");
-        return this.ok({ listRefs: listFakeRefs(this.world.refs?.[frame.cwd], input) });
+        const repo = machine ? this.world.remoteRefs?.[machine.nodeId]?.[frame.cwd] : this.world.refs?.[frame.cwd];
+        return this.ok({ listRefs: listFakeRefs(repo, input) });
       }
       case "search_threads": {
         // As goat2-host (search/ws.rs): v1's query bounds (2..=200 once trimmed) and limit 1..=50.
@@ -1815,7 +1835,9 @@ export class FakeHost implements Transport {
           // As P5-W's host (goat2 ef82434, core/commands.rs): only a thread's first message chooses its workspace.
           if (t.card.workspace || t.lines.some((l) => l.type === "input.accepted")) return this.fail("not_allowed", "The workspace is chosen with a thread's first message; this thread already has one.");
           t.card.workspace = demoWorkspace(t.card.engine.cwd, frame.workspaceStrategy, t.card.id);
-          t.card.effectiveCwd = t.card.workspace.worktreePath ?? t.card.workspace.root;
+          const resolved = effectiveThreadCwd({ ...t.card, effectiveCwd: undefined });
+          if (resolved) t.card.effectiveCwd = resolved;
+          else delete t.card.effectiveCwd;
         }
         const inputId = `in-${frame.clientRequestId}`;
         // As the host: with no active run and nothing older waiting the input is admitted to start the next run
@@ -2050,7 +2072,9 @@ export class FakeHost implements Transport {
         if (frame.workspaceStrategy !== undefined) {
           // Without a cwd the host prepares in the main thread's folder (side chat) or its default folder (commands.rs).
           card.workspace = demoWorkspace(card.engine.cwd, frame.workspaceStrategy, id);
-          card.effectiveCwd = card.workspace.worktreePath ?? card.workspace.root;
+          const resolved = effectiveThreadCwd({ ...card, effectiveCwd: undefined });
+          if (resolved) card.effectiveCwd = resolved;
+          else delete card.effectiveCwd;
         }
         const t: FakeThread = { card, lines: [] };
         this.world.threads[id] = t;
@@ -2413,7 +2437,12 @@ export class FakeHost implements Transport {
       case "answer_secret_request":
         // Refused in command() before the dedupe cache; never reached.
         return this.unavailable("not_available", "unavailable", "answer_secret_request is not available in the demo host.");
-      case "get_machine_new_thread_options": case "retry_thread":
+      case "get_machine_new_thread_options": {
+        const options = this.world.machineOptions?.[frame.machine.nodeId];
+        if (options) return this.ok({ machineNewThreadOptions: options });
+        return this.unavailable("not_available", "unavailable", `${frame.type} is not available in the demo host.`);
+      }
+      case "retry_thread":
         return this.unavailable("not_available", "unavailable", `${frame.type} is not available in the demo host.`);
       case "change_thread_workspace":
       case "handoff_worktree":

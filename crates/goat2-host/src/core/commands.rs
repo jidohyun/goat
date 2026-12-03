@@ -44,7 +44,6 @@ pub(crate) fn require_local_thread_for_command(
     let thread_id = match frame {
         Command::WorkspaceListEntries { thread_id, .. }
         | Command::WorkspaceReadFile { thread_id, .. }
-        | Command::WorkspaceWriteFile { thread_id, .. }
         | Command::WorkspaceAssetUrl { thread_id, .. }
         | Command::WorkspaceSearchEntries { thread_id, .. }
         | Command::WorkspaceSearchContents { thread_id, .. } => thread_id.as_ref(),
@@ -56,7 +55,8 @@ pub(crate) fn require_local_thread_for_command(
         | Command::RemoveWorktree { thread_id, .. }
         | Command::SubscribePullRequest { thread_id, .. }
         | Command::RescanGlobalSkills { thread_id, .. } => thread_id.as_ref(),
-        Command::TerminalOpen { thread_id, .. }
+        Command::WorkspaceWriteFile { thread_id, .. }
+        | Command::TerminalOpen { thread_id, .. }
         | Command::TerminalOpenTui { thread_id, .. }
         | Command::TerminalList { thread_id, .. }
         | Command::VcsDiff { thread_id, .. }
@@ -1005,12 +1005,32 @@ pub(crate) fn create_thread(
     id: Option<ThreadId>,
     t: NewThread,
 ) -> Result<ThreadCard, StoreError> {
+    create_thread_with_workspace(host, id, t, None)
+}
+
+/// Create a thread with an optional workspace strategy recorded atomically on its initial card.
+pub(crate) fn create_thread_with_workspace(
+    host: &Host,
+    id: Option<ThreadId>,
+    t: NewThread,
+    workspace: Option<(&std::path::Path, goat2_contracts::WorkspaceStrategy)>,
+) -> Result<ThreadCard, StoreError> {
     let id = id.unwrap_or_else(|| ThreadId::new(new_id("thr")));
     let follow_up_mode = match &t.kind {
         ThreadKind::Bot | ThreadKind::Unknown(_) => FollowUpMode::Followup,
         ThreadKind::Worker | ThreadKind::User => FollowUpMode::Steer,
     };
-    let appended = host.create(
+    let mut staged_launch = false;
+    let workspace = match workspace {
+        Some((root, strategy)) => {
+            let initial =
+                crate::worktree::wiring::stage_initial_workspace(host, &id, root, strategy)?;
+            staged_launch = initial.preparation.is_some();
+            Some(initial)
+        }
+        None => None,
+    };
+    let appended = match host.create(
         &id,
         ThreadCreated {
             kind: t.kind,
@@ -1022,13 +1042,21 @@ pub(crate) fn create_thread(
             side_chat_of: t.side_chat_of,
             forked_from: None,
             engine_ref: None,
-            workspace: None,
+            workspace,
             client_request_id: None,
             request_hash: None,
             engine: t.engine,
             follow_up_mode,
         },
-    )?;
+    ) {
+        Ok(appended) => appended,
+        Err(err) => {
+            if staged_launch && !matches!(err, StoreError::ThreadExists(_)) {
+                crate::worktree::wiring::rollback_staged_workspace(host, &id);
+            }
+            return Err(err);
+        }
+    };
     Ok(appended.card)
 }
 
@@ -4086,39 +4114,47 @@ async fn execute_0(host: &Host, frame: Command, arrived: tokio::time::Instant) -
         )
         .await
         .map(|id| thread_value(&id)),
-        // Lane P3-F: a Files tab save, on a blocking thread. Only into a workspace a thread here
-        // uses (v1 `knownWorkspaces.assertContains`, KnownWorkspaces.ts: a project, a managed
-        // worktree or a thread's worktree; GOAT 2 has no project registry yet, so a thread's root or
-        // worktree).
+        // A Files tab save resolves the named thread's workspace on this host. The client-supplied
+        // cwd cannot select a different checkout.
         Command::WorkspaceWriteFile {
-            cwd,
+            cwd: _,
+            thread_id,
             relative_path,
             contents,
             expected_version,
             text_format,
             ..
         } => {
-            // Every thread's existing resolved directory, gated to person-started threads or
-            // threads with a workspace (a bot without a workspace runs from the host's default
-            // folder, often home, and a worker's folder is an agent's choice: neither may open
-            // that folder to saves). Using `resolve_existing_thread_cwd` ensures a worktree thread
-            // (user or bot) authorizes only its live worktree — never the project's main checkout,
-            // and never after the worktree is removed or unreadable.
-            let known: Vec<std::path::PathBuf> = store
-                .cards()
-                .into_iter()
-                .filter(|card| {
-                    card.kind == goat2_contracts::ThreadKind::User || card.workspace.is_some()
-                })
-                .filter_map(|card| {
-                    crate::worktree::wiring::resolve_existing_thread_cwd(&card)
-                        .ok()
-                        .filter(|p| !p.trim().is_empty())
-                })
-                .map(std::path::PathBuf::from)
-                .collect();
+            let card = store
+                .card(&thread_id)
+                .ok_or_else(|| command_error(Reason::ThreadNotFound, "thread not found"))?;
+            if card.kind != ThreadKind::User && card.workspace.is_none() {
+                return Err(crate::files::file_io::FileFailure::WorkspacePathOutsideRoot
+                    .to_command_error()
+                    .into());
+            }
+            if card.workspace.as_ref().is_some_and(|workspace| {
+                workspace.preparation.is_some()
+                    && workspace.preparation != Some(goat2_contracts::WorktreePreparation::Ready)
+            }) {
+                return Err(Refused::passing(
+                    Reason::NotAvailable,
+                    "The thread workspace is not ready.",
+                ));
+            }
+            let cwd =
+                crate::worktree::wiring::resolve_existing_thread_cwd(&card).map_err(|_| {
+                    Refused::passing(Reason::NotAvailable, "The thread workspace is unavailable.")
+                })?;
+            if cwd.trim().is_empty() {
+                return Err(Refused::passing(
+                    Reason::NotAvailable,
+                    "The thread workspace is unavailable.",
+                ));
+            }
             let written = tokio::task::spawn_blocking(move || {
-                if !crate::files::file_io::known_workspace(cwd.as_str(), &known) {
+                if !crate::files::file_io::known_workspace(&cwd, &[std::path::PathBuf::from(&cwd)])
+                {
                     return Err(crate::files::file_io::FileFailure::WorkspacePathOutsideRoot);
                 }
                 let written = crate::files::file_io::write(
@@ -4438,6 +4474,7 @@ async fn execute_1(
                         |card| card.resolved_cwd().to_owned(),
                     )
                 });
+            let workspace_root = std::path::PathBuf::from(&cwd);
             let mut engine = match (model_selection, main.as_ref()) {
                 (Some(selection), _) => engine_config(&selection, DEFAULT_RUNTIME_MODE, cwd),
                 (None, Some(card)) => EngineConfig {
@@ -4556,20 +4593,30 @@ async fn execute_1(
                 project_id: project.as_ref().map(|(_, p)| p.id.clone()),
             };
             // In a project, created while the project is live, so it cannot interleave with that
-            // project's delete (projects/service.rs while_live).
+            // project's delete (projects/service.rs while_live). Stage the workspace strategy on
+            // the initial card so the first published card already carries `Preparing` (never
+            // advertising workspace.root as effective_cwd) and a failed launch save creates no
+            // orphan thread.
             let card = match &project {
-                None => create_thread(host, None, new_thread).map_err(store_error)?,
+                None => create_thread_with_workspace(
+                    host,
+                    None,
+                    new_thread,
+                    workspace_strategy.map(|s| (workspace_root.as_path(), s)),
+                )
+                .map_err(store_error)?,
                 Some((projects, p)) => projects
-                    .while_live(&p.id, |_| create_thread(host, None, new_thread))
+                    .while_live(&p.id, |_| {
+                        create_thread_with_workspace(
+                            host,
+                            None,
+                            new_thread,
+                            workspace_strategy.map(|s| (workspace_root.as_path(), s)),
+                        )
+                    })
                     .map_err(|e| Refused::from(crate::projects::frames::project_error(e)))?
                     .map_err(store_error)?,
             };
-            // P5-W: the workspace is recorded before the first input, so the actor prepares it
-            // before its first run.
-            if let Some(strategy) = workspace_strategy {
-                crate::worktree::wiring::record_workspace(host, &card, strategy)
-                    .map_err(store_error)?;
-            }
             if let Some(parent) = &parent_ref {
                 record_child_started(host, parent, &card.id, text.clone().unwrap_or_default())?;
             }
@@ -7668,6 +7715,13 @@ impl WsHost for Host {
     fn reconcile_remote_card_holds(&self, links: &Arc<crate::pen_links::PenLinks>) {
         self.inner.remote_dispatch.reconcile_card_holds(links);
     }
+    async fn remote_list_refs(
+        &self,
+        machine: &goat2_contracts::MachineRef,
+        request: crate::vcs_refs::ListRefsRequest,
+    ) -> Result<goat2_contracts::VcsListRefsResult, CommandError> {
+        crate::mcp::remote_dispatch::ui_list_refs(self, machine, request).await
+    }
     fn ui_token(&self) -> String {
         self.inner.opts.ui_token.clone()
     }
@@ -8410,7 +8464,11 @@ impl Host {
     /// Live computer-use activity and safety state snapshot.
     pub fn cua_activity_state(&self) -> crate::screen::app_port::CuaActivityState {
         if let Some(engine) = self.inner.opts.app_engine.as_ref() {
-            return engine.cua_activity_state();
+            let mut state = engine.cua_activity_state();
+            if state.audit_error.is_none() {
+                state.audit_error = self.cua_desk().and_then(|desk| desk.audit_error_code());
+            }
+            return state;
         }
         let emergency_stopped = self.inner.computer_use_state.borrow().emergency_stopped;
         crate::screen::app_port::CuaActivityState {
@@ -8418,6 +8476,7 @@ impl Host {
             emergency_stopped,
             session_locked: false,
             escape_tap_available: crate::cua::permissions::input_monitoring_granted(),
+            audit_error: self.cua_desk().and_then(|desk| desk.audit_error_code()),
         }
     }
 
@@ -8439,6 +8498,11 @@ impl Host {
         let busy = crate::cua::driver::is_helper_busy();
         let (launch, diagnostic) =
             crate::cua::status::resolve_launch_for(&self.inner.opts.data_dir, busy).await;
+        let audit_diagnostic = self.cua_desk().and_then(|desk| desk.audit_diagnostic());
+        let diagnostic = match (audit_diagnostic, diagnostic) {
+            (Some(audit), Some(helper)) => Some(format!("{audit}; {helper}")),
+            (a, b) => a.or(b),
+        };
         let has_helper = launch.as_ref().is_some_and(|l| l.helper.is_some());
         let probed =
             crate::cua::status::read_with_meta_and_input_monitoring(launch, enabled, diagnostic)
@@ -9147,10 +9211,11 @@ mod dedupe_tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"local-write");
-        host.command(save("project-write", None, None))
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(), b"project-write");
+        let missing_thread = serde_json::json!({"type":"workspace_write_file", "reqId":"r",
+            "clientRequestId":"project-write", "cwd":repo.to_str().unwrap(),
+            "relativePath":"file.txt", "contents":"project-write"});
+        assert!(serde_json::from_value::<Command>(missing_thread).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"local-write");
         std::fs::write(&file, b"changed\n").unwrap();
         let frame = |key: &str, thread: Option<&str>| {
             let mut value = serde_json::json!({
@@ -10308,7 +10373,7 @@ mod dedupe_tests {
         assert!(!format!("{cached:?}").contains("PATH-SENTINEL"));
         let retry: Command =
             serde_json::from_value(serde_json::json!({"type":"workspace_write_file",
-            "reqId":"r","clientRequestId":"k","cwd":"/w","relativePath":"notes/./PATH-SENTINEL.md",
+            "reqId":"r","clientRequestId":"k","cwd":"/w","threadId":"t","relativePath":"notes/./PATH-SENTINEL.md",
             "contents":"x"}))
             .unwrap();
         let replayed = with_saved_path(cached, &retry).unwrap();
@@ -10324,7 +10389,7 @@ mod dedupe_tests {
         let save = |contents: &str| -> Command {
             serde_json::from_value(
                 serde_json::json!({"type":"workspace_write_file","reqId":"r",
-                "clientRequestId":"k","cwd":"/w","relativePath":"a.txt","contents":contents}),
+                "clientRequestId":"k","cwd":"/w","threadId":"t","relativePath":"a.txt","contents":contents}),
             )
             .unwrap()
         };
