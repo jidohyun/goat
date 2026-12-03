@@ -50,8 +50,8 @@ struct PeerPolicy {
 /// and local host [DrainState]. Notifies all subscribed peer streams immediately when policy or
 /// membership changes.
 pub struct PeerAccess {
-    pub self_id: String,
-    pub members: Arc<watch::Sender<BTreeSet<String>>>,
+    self_id: String,
+    members: Arc<watch::Sender<BTreeSet<String>>>,
     policy: Mutex<PeerPolicy>,
 }
 
@@ -88,6 +88,18 @@ impl PeerAccess {
         };
         drop(previous);
         self.members.send_modify(|_| {});
+    }
+
+    /// This host's own node id (never a peer of itself).
+    pub fn self_id(&self) -> &str {
+        &self.self_id
+    }
+
+    /// A receiver woken on every membership or policy change, for an open peer stream to
+    /// re-check [Self::peer_may]. Read-only: only this gate's own methods change membership, and
+    /// they always wake subscribers.
+    pub fn subscribe_members(&self) -> watch::Receiver<BTreeSet<String>> {
+        self.members.subscribe()
     }
 
     /// The mesh's members now (from the Pen snapshot); open streams of a node that left close at once.

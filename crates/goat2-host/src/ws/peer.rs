@@ -251,7 +251,7 @@ async fn upgrade_memory(
     let Some(machine) = app.host.this_machine() else {
         return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let members = app.access.members.subscribe();
+    let members = app.access.subscribe_members();
     let access = app.access.clone();
     let expected_device_id = app.host.peer_device_id(&peer.node_id);
     ws.max_message_size(goat2_contracts::limits::HOST_FRAME_MAX_BYTES)
@@ -325,7 +325,7 @@ async fn host_status_connection(
     peer: Arc<Peer>,
     machine: goat2_contracts::MachineRef,
 ) {
-    let mut members = app.access.members.subscribe();
+    let mut members = app.access.subscribe_members();
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(goat2_contracts::limits::MESH_HELLO_WAIT_SECS);
     let hello = HostFrame::MeshHello {
@@ -461,7 +461,7 @@ async fn usage_connection(
     machine: goat2_contracts::MachineRef,
     refresh: bool,
 ) {
-    let mut members = app.access.members.subscribe();
+    let mut members = app.access.subscribe_members();
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_secs(goat2_contracts::limits::MESH_HELLO_WAIT_SECS);
     let hello = HostFrame::MeshHello {
@@ -800,7 +800,7 @@ async fn panel_stream_connection(
     peer: Arc<Peer>,
     device_id: String,
 ) {
-    let mut members = app.access.members.subscribe();
+    let mut members = app.access.subscribe_members();
     let (mut sink, mut stream) = socket.split();
     if !panel_peer_allowed(&app, &peer, &device_id) {
         let _ = sink.close().await;
@@ -833,7 +833,7 @@ async fn panel_stream_connection(
         app.clone(),
         peer.clone(),
         device_id.clone(),
-        app.access.members.subscribe(),
+        app.access.subscribe_members(),
         terminal_ctrl_tx.clone(),
     )));
     let mut verified_terminals: HashMap<String, goat2_contracts::ThreadId> = HashMap::new();
@@ -1149,7 +1149,7 @@ async fn thread_peer_connection(
     device_id: String,
 ) {
     // Subscribe before the check, so a revocation between upgrade and connection is observed.
-    let mut members = app.access.members.subscribe();
+    let mut members = app.access.subscribe_members();
     let (mut sink, mut stream) = socket.split();
     if !thread_peer_allowed(&app, &peer, &device_id) {
         let _ = sink.close().await;
@@ -1309,7 +1309,7 @@ async fn peer_connection(socket: WebSocket, app: PeerApp, peer: Arc<Peer>) {
         },
     );
     let mut subs: HashMap<String, super::Sub> = HashMap::new();
-    let mut members = app.access.members.subscribe();
+    let mut members = app.access.subscribe_members();
     let mut last_seen = Instant::now();
     let mut timer = tokio::time::interval_at(
         tokio::time::Instant::now() + app.options.ping_interval,
@@ -1414,7 +1414,7 @@ async fn rpc_connection(socket: WebSocket, app: PeerApp, peer: Arc<Peer>) {
     use crate::mcp::remote_dispatch::{PeerRpcRequest, PeerRpcResponse};
     let (mut sink, mut stream) = socket.split();
     // Subscribe BEFORE checking membership so a revocation between upgrade and hello cannot be missed.
-    let mut members = app.access.members.subscribe();
+    let mut members = app.access.subscribe_members();
     if !app
         .access
         .peer_may(&peer.node_id, PeerCapability::RemoteDispatch)
@@ -1649,7 +1649,7 @@ async fn remote_update_connection(
 
     let (mut sink, mut stream) = socket.split();
     // Subscribe before re-checking membership so revocation racing with upgrade cannot be missed.
-    let mut members = app.access.members.subscribe();
+    let mut members = app.access.subscribe_members();
     if !app
         .access
         .peer_may(&peer.node_id, PeerCapability::RemoteUpdate)
@@ -1694,7 +1694,7 @@ async fn remote_update_connection(
                             continue;
                         }
                         let has_cap = app.access.peer_may(&peer.node_id, PeerCapability::RemoteUpdate);
-                        let is_self = peer.node_id == app.access.self_id;
+                        let is_self = peer.node_id == app.access.self_id();
                         let revoked = !has_cap && !is_self;
                         let caller = RemoteUpdateCaller::mesh_peer(
                             peer.node_id.clone(),
@@ -1797,7 +1797,7 @@ async fn mux_connection(
 ) {
     let (mut sink, mut stream) = socket.split();
     // Subscribe BEFORE checking membership so a revocation between upgrade and hello cannot be missed.
-    let mut members = app.access.members.subscribe();
+    let mut members = app.access.subscribe_members();
     if !app
         .access
         .peer_may(&peer.node_id, PeerCapability::ReadHostStatus)
@@ -2020,7 +2020,7 @@ async fn search_connection(
 ) {
     use crate::search::federated::{PeerSearchRequest, PeerSearchResponse};
 
-    let mut members = app.access.members.subscribe();
+    let mut members = app.access.subscribe_members();
     if !app
         .access
         .peer_may(&peer.node_id, PeerCapability::SearchThreads)
