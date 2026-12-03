@@ -54,7 +54,7 @@ use super::desktop::target_points::apply_desktop_pointer_args;
 use super::desktop::windows::{listing_proves_absent, match_bind_window};
 use super::driver::{
     CuaDriver, DriverCallbacks, DriverKillHandle, DriverLaunch, EnvelopeReply, OverlayHideOutcome,
-    is_driver_connection_lost,
+    PendingOverlayWait, is_driver_connection_lost,
 };
 use super::leases::{
     APP_LEASE_IDLE_MS, AppLeases, AppNeed, EMERGENCY_STOP_ESC_REASON, EmergencyStopState, Refusal,
@@ -1029,44 +1029,64 @@ impl Drop for InFlightGuard {
 }
 
 /// RAII guard that holds `NativeOverlayBridge::capturing > 0` across a screenshot capture
-/// so no concurrent `CursorPhaseEvent` can send a `show` between the capture hide and completion.
+/// so no concurrent `CursorPhaseEvent` or settings redraw can overtake the capture hide on fd 3.
 struct CaptureOverlayGuard {
     bridge: Arc<std::sync::Mutex<NativeOverlayBridge>>,
     finished: bool,
+    hide_confirmed: bool,
 }
 
 impl CaptureOverlayGuard {
-    fn enter(bridge: Arc<std::sync::Mutex<NativeOverlayBridge>>) -> (Self, Value) {
-        let hide_cmd = bridge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .begin_capture();
+    fn enter_and_enqueue(
+        bridge: Arc<std::sync::Mutex<NativeOverlayBridge>>,
+        driver: &CuaDriver,
+    ) -> (Self, PendingOverlayWait, Value) {
+        let mut guard = bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let (hide_cmd, _was_visible) = guard.begin_capture();
+        let wait = driver.enqueue_overlay_wait(hide_cmd.clone());
+        drop(guard);
         (
             Self {
                 bridge,
                 finished: false,
+                hide_confirmed: false,
             },
+            wait,
             hide_cmd,
         )
     }
 
-    fn finish(mut self, config: &HostCursorConfig) -> Option<Value> {
+    fn mark_hide_confirmed(&mut self) {
+        self.hide_confirmed = true;
+    }
+
+    fn abort_hide_unconfirmed(mut self) {
         self.finished = true;
         self.bridge
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .end_capture(config)
+            .cancel_capture(true);
+    }
+
+    fn finish_and_send(mut self, config: &HostCursorConfig, driver: &CuaDriver) -> bool {
+        self.finished = true;
+        let mut guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cmd) = guard.end_capture(config) {
+            driver.send_overlay(cmd);
+            true
+        } else {
+            false
+        }
     }
 }
 
 impl Drop for CaptureOverlayGuard {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self
-                .bridge
+            self.bridge
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .end_capture(&HostCursorConfig::default());
+                .cancel_capture(!self.hide_confirmed);
         }
     }
 }
@@ -1475,11 +1495,14 @@ impl CuaAppEngine {
         self.session_locked
             .store(locked, std::sync::atomic::Ordering::SeqCst);
         if locked {
-            self.overlay_bridge
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear_active_for_suppression();
-            hide_active_overlay_with_reason(&self.active_kill, "screen_locked");
+            {
+                let mut bridge = self
+                    .overlay_bridge
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                bridge.clear_active_for_suppression();
+                hide_active_overlay_with_reason(&self.active_kill, "screen_locked");
+            }
             self.pause_all_cursors(CursorHideReason::Ended);
             self.activity_handle().clear_all();
             if let Some(mut kill) = self
@@ -1624,7 +1647,8 @@ impl CuaAppEngine {
     }
 
     /// Translates a host `CursorPhaseEvent` into a native fd 3 helper overlay command when the
-    /// target belongs to a bound desktop window.
+    /// target belongs to a bound desktop window. Holds `overlay_bridge` across fd 3 enqueue so
+    /// no concurrent `CaptureOverlayGuard::enter_and_enqueue` can race ahead of or behind it.
     pub fn handle_cursor_phase_event(&self, event: &CursorPhaseEvent) {
         let suppressed = self.current_overlay_suppression();
         if suppressed.is_some()
@@ -1636,28 +1660,39 @@ impl CuaAppEngine {
             return;
         }
         let cfg = self.cursor_config();
-        let cmd = self
+        let mut bridge = self
             .overlay_bridge
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_cursor_event(event, &cfg);
-        if let Some(cmd) = cmd {
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cmd) = bridge.on_cursor_event(event, &cfg) {
             self.send_active_overlay(cmd);
         }
     }
 
     /// Re-evaluates the active native fd 3 overlay after a host cursor setting or badge change.
+    /// Holds `overlay_bridge` across fd 3 enqueue so a redraw can never overtake a capture hide.
     fn sync_overlay_settings(&self) {
         if self.current_overlay_suppression().is_some() {
             return;
         }
         let cfg = self.cursor_config();
-        let cmd = self
+        let mut bridge = self
             .overlay_bridge
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .on_settings_changed(&cfg);
-        if let Some(cmd) = cmd {
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cmd) = bridge.on_settings_changed(&cfg) {
+            self.send_active_overlay(cmd);
+        }
+    }
+
+    /// Clears any residual native helper overlay belonging to `run_id` when a run finishes
+    /// (covering bind-only, launch-only, and post-screenshot targets without an active phase).
+    pub fn finish_cursor_run(&self, run_id: &str) {
+        let mut bridge = self
+            .overlay_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cmd) = bridge.unbind_run(run_id) {
             self.send_active_overlay(cmd);
         }
     }
@@ -1818,7 +1853,12 @@ impl CuaAppEngine {
         let Some(target) = Self::app_cursor_target(ctx, bound) else {
             return;
         };
-        for (point, acting) in cua_action_points(tool, forwarded, window_point, bound) {
+        let last_point = self
+            .overlay_bridge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_point_for(&ctx.thread, &target.id);
+        for (point, acting) in cua_action_points(tool, forwarded, window_point, bound, last_point) {
             phases.pointed(&target, point, acting);
         }
     }
@@ -2018,6 +2058,7 @@ impl CuaAppEngine {
 
     /// Shows (or hides when both `showAgentCursor` and `cursorWindowBorder` are disabled) the
     /// native cursor + window border on the helper's fd 3 overlay channel for `window_id` / `pid`.
+    #[allow(dead_code)]
     fn show_overlay_for(
         &self,
         driver: &CuaDriver,
@@ -2028,7 +2069,7 @@ impl CuaAppEngine {
         tool: Option<&str>,
     ) {
         self.show_overlay_for_with_point(
-            driver, None, window_id, pid, app, phase, tool, None, None,
+            driver, None, None, window_id, pid, app, phase, tool, None, None,
         );
     }
 
@@ -2037,6 +2078,7 @@ impl CuaAppEngine {
         &self,
         driver: &CuaDriver,
         thread_id: Option<&ThreadId>,
+        run_id: Option<&str>,
         window_id: u64,
         pid: u64,
         app: &str,
@@ -2077,14 +2119,22 @@ impl CuaAppEngine {
             "hidden" => AgentCursorPhase::Hidden,
             _ => AgentCursorPhase::Resting,
         };
-        let cmd = self
+        let mut bridge = self
             .overlay_bridge
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .show_direct(thread_id, binding, phase_enum, point, tool, &cursor_cfg);
+            .unwrap_or_else(|e| e.into_inner());
+        let cmd = bridge.show_direct(
+            thread_id,
+            run_id,
+            binding,
+            phase_enum,
+            point,
+            tool,
+            &cursor_cfg,
+        );
         if let Some(cmd) = cmd {
             driver.send_overlay(cmd);
-        } else {
+        } else if !bridge.is_capturing() {
             driver.send_overlay(json!({"op": "hide", "reason": "idle", "overlayOnly": true}));
         }
     }
@@ -2583,10 +2633,8 @@ impl CuaAppEngine {
                     &active_cursor_targets_hi,
                     CursorHideReason::HumanInput,
                 );
-                overlay_bridge_hi
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear_active_for_suppression();
+                let mut bridge = overlay_bridge_hi.lock().unwrap_or_else(|e| e.into_inner());
+                bridge.clear_active_for_suppression();
                 hide_active_overlay_with_reason(&active_kill_hi, "human_input");
             }
         });
@@ -3253,6 +3301,7 @@ impl CuaAppEngine {
             self.show_overlay_for_with_point(
                 driver,
                 Some(&ctx.thread),
+                Some(ctx.run_id.as_str()),
                 requested,
                 pid,
                 &app_id,
@@ -3357,13 +3406,13 @@ impl CuaAppEngine {
         let observe_result = if capture {
             let target_id =
                 self.bind_overlay_target(ctx, overlay_window_id, overlay_pid, &app, Some(&*bound));
-            // Confirm the native agent cursor is hidden BEFORE every screenshot (fail-closed if
-            // unconfirmed), hide any native window border overlay and cursor phase (awaiting the
-            // helper's fd 3 ack up to 250ms, degrading gracefully with a warning if unconfirmed
-            // since Overlay.swift also sets `sharingType = .none`), and restore native cursor
-            // visibility and the floating overlay/status pill after capture completes.
+            // Confirm BOTH the native helper fd 3 overlay (v1 ComputerUseCaptureHide.ts:8-31;
+            // ScreenCaptureKit ignores window sharing flags) and the driver cursor are hidden
+            // BEFORE every screenshot. Enqueue the fd 3 capture hide while holding
+            // `overlay_bridge` so no concurrent settings redraw or phase event can overtake it.
+            let (mut capture_guard, hide_wait, hide_cmd) =
+                CaptureOverlayGuard::enter_and_enqueue(self.overlay_bridge.clone(), driver);
             self.pause_cursor_target_by_key(&key, CursorHideReason::Capture);
-            let (capture_guard, hide_cmd) = CaptureOverlayGuard::enter(self.overlay_bridge.clone());
             let configured_hide_timeout = *self
                 .overlay_hide_ack_timeout
                 .read()
@@ -3372,16 +3421,42 @@ impl CuaAppEngine {
                 ctx.deadline
                     .saturating_duration_since(tokio::time::Instant::now()),
             );
-            match driver.send_overlay_and_wait(hide_cmd, hide_timeout).await {
-                OverlayHideOutcome::NoChannel | OverlayHideOutcome::Confirmed => {}
-                outcome => {
+            let mut hide_outcome = hide_wait.wait(hide_timeout).await;
+            if !matches!(
+                hide_outcome,
+                OverlayHideOutcome::NoChannel | OverlayHideOutcome::Confirmed
+            ) {
+                if !matches!(hide_outcome, OverlayHideOutcome::ChannelClosed) {
+                    let retry_timeout = configured_hide_timeout.min(
+                        ctx.deadline
+                            .saturating_duration_since(tokio::time::Instant::now()),
+                    );
+                    if !retry_timeout.is_zero() {
+                        hide_outcome = driver.send_overlay_and_wait(hide_cmd, retry_timeout).await;
+                    }
+                }
+                if !matches!(
+                    hide_outcome,
+                    OverlayHideOutcome::NoChannel | OverlayHideOutcome::Confirmed
+                ) {
+                    capture_guard.abort_hide_unconfirmed();
                     tracing::warn!(
                         target: "goat2_host::cua::engine",
-                        ?outcome,
-                        "overlay hide was not confirmed before screenshot capture; continuing"
+                        outcome = ?hide_outcome,
+                        "refusing screenshot capture: native helper overlay hide was not confirmed"
                     );
+                    if matches!(hide_outcome, OverlayHideOutcome::ChannelClosed)
+                        || inner
+                            .driver
+                            .as_ref()
+                            .is_some_and(CuaDriver::is_connection_lost)
+                    {
+                        self.handle_driver_drop_locked(inner).await;
+                    }
+                    return Err(super::cursor_sync::cursor_hide_unconfirmed_error());
                 }
             }
+            capture_guard.mark_hide_confirmed();
             let mut evict_bound = false;
             let captured =
                 capture_with_hidden_cursor(driver, restore_cursor, ctx.deadline, || async {
@@ -3414,19 +3489,23 @@ impl CuaAppEngine {
                         && !self.is_session_locked()
                         && let Some(live_driver) = inner.driver.as_ref()
                     {
-                        let restored = capture_guard.finish(&self.cursor_config());
-                        if let Some(cmd) = restored {
-                            live_driver.send_overlay(cmd);
-                        } else if !self
-                            .overlay_hub_wired
-                            .load(std::sync::atomic::Ordering::Acquire)
+                        let restored =
+                            capture_guard.finish_and_send(&self.cursor_config(), live_driver);
+                        if !restored
+                            && !self
+                                .overlay_hub_wired
+                                .load(std::sync::atomic::Ordering::Acquire)
                         {
-                            self.show_overlay_for(
+                            self.show_overlay_for_with_point(
                                 live_driver,
+                                Some(&ctx.thread),
+                                Some(ctx.run_id.as_str()),
                                 overlay_window_id,
                                 overlay_pid,
                                 &app,
                                 "thinking",
+                                None,
+                                None,
                                 None,
                             );
                         }
@@ -3468,19 +3547,23 @@ impl CuaAppEngine {
                         && !self.is_session_locked()
                         && let Some(live_driver) = inner.driver.as_ref()
                     {
-                        let restored = capture_guard.finish(&self.cursor_config());
-                        if let Some(cmd) = restored {
-                            live_driver.send_overlay(cmd);
-                        } else if !self
-                            .overlay_hub_wired
-                            .load(std::sync::atomic::Ordering::Acquire)
+                        let restored =
+                            capture_guard.finish_and_send(&self.cursor_config(), live_driver);
+                        if !restored
+                            && !self
+                                .overlay_hub_wired
+                                .load(std::sync::atomic::Ordering::Acquire)
                         {
-                            self.show_overlay_for(
+                            self.show_overlay_for_with_point(
                                 live_driver,
+                                Some(&ctx.thread),
+                                Some(ctx.run_id.as_str()),
                                 overlay_window_id,
                                 overlay_pid,
                                 &app,
                                 "thinking",
+                                None,
+                                None,
                                 None,
                             );
                         }
@@ -3497,12 +3580,16 @@ impl CuaAppEngine {
                 .overlay_hub_wired
                 .load(std::sync::atomic::Ordering::Acquire)
             {
-                self.show_overlay_for(
+                self.show_overlay_for_with_point(
                     driver,
+                    Some(&ctx.thread),
+                    Some(ctx.run_id.as_str()),
                     overlay_window_id,
                     overlay_pid,
                     &app,
                     "thinking",
+                    None,
+                    None,
                     None,
                 );
             }
@@ -3516,26 +3603,21 @@ impl CuaAppEngine {
                             .evict_target(&key.1);
                         inner.bound.remove(&key);
                         self.hide_cursor_target_by_key(&key, CursorHideReason::Ended);
-                        let hide_cmd = {
-                            let mut bridge = self
-                                .overlay_bridge
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let mut cmd = bridge.unbind_target(&ctx.thread, &target_id);
-                            let win_key = format!("window:{overlay_window_id}");
-                            if win_key != target_id {
-                                cmd = cmd.or_else(|| bridge.unbind_target(&ctx.thread, &win_key));
-                            }
-                            if key.1 != target_id && key.1 != win_key {
-                                cmd = cmd.or_else(|| bridge.unbind_target(&ctx.thread, &key.1));
-                            }
-                            cmd
-                        };
-                        if let Some(cmd) = hide_cmd
-                            && !self
-                                .overlay_hub_wired
-                                .load(std::sync::atomic::Ordering::Acquire)
-                        {
+                        let mut bridge = self
+                            .overlay_bridge
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let mut hide_cmd = bridge.unbind_target(&ctx.thread, &target_id);
+                        let win_key = format!("window:{overlay_window_id}");
+                        if win_key != target_id {
+                            hide_cmd =
+                                hide_cmd.or_else(|| bridge.unbind_target(&ctx.thread, &win_key));
+                        }
+                        if key.1 != target_id && key.1 != win_key {
+                            hide_cmd =
+                                hide_cmd.or_else(|| bridge.unbind_target(&ctx.thread, &key.1));
+                        }
+                        if let Some(cmd) = hide_cmd {
                             self.send_active_overlay(cmd);
                         }
                     }
@@ -3897,6 +3979,7 @@ impl CuaAppEngine {
                 self.show_overlay_for_with_point(
                     driver,
                     Some(&ctx.thread),
+                    Some(ctx.run_id.as_str()),
                     overlay_window_id,
                     overlay_pid,
                     &overlay_app,
@@ -4187,13 +4270,15 @@ impl CuaAppEngine {
         }
         self.refresh_cursor_badge_locked(inner, ctx.deadline).await;
         self.pause_all_cursors(CursorHideReason::HumanInput);
-        self.overlay_bridge
+        let mut bridge = self
+            .overlay_bridge
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear_active_for_suppression();
+            .unwrap_or_else(|e| e.into_inner());
+        bridge.clear_active_for_suppression();
         if let Some(driver) = inner.driver.as_ref() {
             driver.send_overlay(json!({"op": "hide", "reason": "human_input"}));
         }
+        drop(bridge);
         Err(Self::screen_paused_error())
     }
 
@@ -4268,12 +4353,15 @@ impl CuaAppEngine {
                 }
                 self.refresh_cursor_badge_locked(inner, ctx.deadline).await;
                 self.pause_all_cursors(CursorHideReason::HumanInput);
-                self.overlay_bridge
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear_active_for_suppression();
-                if let Some(driver) = inner.driver.as_ref() {
-                    driver.send_overlay(json!({"op": "hide", "reason": "human_input"}));
+                {
+                    let mut bridge = self
+                        .overlay_bridge
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    bridge.clear_active_for_suppression();
+                    if let Some(driver) = inner.driver.as_ref() {
+                        driver.send_overlay(json!({"op": "hide", "reason": "human_input"}));
+                    }
                 }
                 return Err(paused());
             }
@@ -4318,10 +4406,8 @@ impl CuaAppEngine {
                     at,
                     kind,
                 ) {
-                    overlay_bridge
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clear_active_for_suppression();
+                    let mut bridge = overlay_bridge.lock().unwrap_or_else(|e| e.into_inner());
+                    bridge.clear_active_for_suppression();
                     hide_active_overlay_with_reason(&active_kill, "human_input");
                 }
             });
@@ -4395,8 +4481,14 @@ impl CuaAppEngine {
             .overlay_hub_wired
             .load(std::sync::atomic::Ordering::Acquire);
         let fallback_last_point = if !hub_wired {
+            let prior_point = _overlay_tool_guard.as_ref().and_then(|g| {
+                self.overlay_bridge
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_point_for(&ctx.thread, &g.target_id)
+            });
             forwarded.as_object().and_then(|map| {
-                cua_action_points(tool, map, window_point, inner.bound.get(key))
+                cua_action_points(tool, map, window_point, inner.bound.get(key), prior_point)
                     .into_iter()
                     .last()
                     .map(|(pt, _)| pt)
@@ -4442,6 +4534,7 @@ impl CuaAppEngine {
             self.show_overlay_for_with_point(
                 driver,
                 Some(&ctx.thread),
+                Some(ctx.run_id.as_str()),
                 window_id,
                 pid,
                 app,
@@ -4502,6 +4595,7 @@ impl CuaAppEngine {
                         self.show_overlay_for_with_point(
                             live_driver,
                             Some(&ctx.thread),
+                            Some(ctx.run_id.as_str()),
                             window_id,
                             pid,
                             app,
@@ -4931,6 +5025,7 @@ fn cua_action_points(
     forwarded: &Map<String, Value>,
     window_point: Option<(f64, f64)>,
     bound: Option<&BoundWindow>,
+    fallback_point: Option<AgentCursorPoint>,
 ) -> Vec<(AgentCursorPoint, bool)> {
     let is_window_points =
         forwarded.get("coordinate_space").and_then(Value::as_str) == Some("window_points");
@@ -4994,6 +5089,7 @@ fn cua_action_points(
         .or_else(|| cua_pair(forwarded.get("window_point")).and_then(normalize_window))
         .or_else(|| token_point("element_token").or_else(|| token_point("element")))
         .or_else(|| pixel_point("x", "y"))
+        .or(fallback_point)
         .unwrap_or(AgentCursorPoint { fx: 0.5, fy: 0.5 });
     let acting = tool != "move_cursor";
     vec![(resolved, acting)]
@@ -5210,17 +5306,14 @@ impl CuaAppEngine {
             if let Some(target) = cursor_target.as_ref() {
                 self.hide_cursor_target(target, CursorHideReason::Ended);
             }
-            let unbind_cmd = self
-                .overlay_bridge
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .unbind_thread(&ctx.thread);
-            if let Some(cmd) = unbind_cmd
-                && !self
-                    .overlay_hub_wired
-                    .load(std::sync::atomic::Ordering::Acquire)
             {
-                self.send_active_overlay(cmd);
+                let mut bridge = self
+                    .overlay_bridge
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(cmd) = bridge.unbind_thread(&ctx.thread) {
+                    self.send_active_overlay(cmd);
+                }
             }
             self.activity_handle().clear_thread(&ctx.thread);
             return Ok(AppReply {
@@ -5488,20 +5581,21 @@ impl AppEngine for CuaAppEngine {
         CuaAppEngine::attach_cursor_hub(&self, hub, phases);
     }
 
+    fn finish_cursor_run(&self, run_id: &str) {
+        CuaAppEngine::finish_cursor_run(self, run_id);
+    }
+
     fn clear_thread_cursors(&self, thread_id: &str) {
         let tid = ThreadId(thread_id.to_owned());
         self.hide_thread_cursors(&tid, CursorHideReason::Ended);
-        let unbind_cmd = self
-            .overlay_bridge
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .unbind_thread(&tid);
-        if let Some(cmd) = unbind_cmd
-            && !self
-                .overlay_hub_wired
-                .load(std::sync::atomic::Ordering::Acquire)
         {
-            self.send_active_overlay(cmd);
+            let mut bridge = self
+                .overlay_bridge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cmd) = bridge.unbind_thread(&tid) {
+                self.send_active_overlay(cmd);
+            }
         }
         self.activity_handle().clear_thread(&tid);
     }
@@ -8700,7 +8794,13 @@ for raw in sys.stdin:
         bound.frames = Some(frames);
 
         // Window point (250, 125) on 1000x500 -> (0.25, 0.25), acting = true.
-        let click_pts = cua_action_points("click", &Map::new(), Some((250.0, 125.0)), Some(&bound));
+        let click_pts = cua_action_points(
+            "click",
+            &Map::new(),
+            Some((250.0, 125.0)),
+            Some(&bound),
+            None,
+        );
         assert_eq!(click_pts.len(), 1);
         assert!(click_pts[0].1);
         assert!((click_pts[0].0.fx - 0.25).abs() < 1e-6);
@@ -8709,7 +8809,7 @@ for raw in sys.stdin:
         // Element token center: (300 + 50 - 100)/1000 = 0.25, (300 + 25 - 200)/500 = 0.25.
         let mut el_args = Map::new();
         el_args.insert("element_token".into(), json!("el_1"));
-        let el_pts = cua_action_points("click", &el_args, None, Some(&bound));
+        let el_pts = cua_action_points("click", &el_args, None, Some(&bound), None);
         assert_eq!(el_pts.len(), 1);
         assert!((el_pts[0].0.fx - 0.25).abs() < 1e-6);
         assert!((el_pts[0].0.fy - 0.25).abs() < 1e-6);
@@ -8718,7 +8818,7 @@ for raw in sys.stdin:
         let mut drag_args = Map::new();
         drag_args.insert("from_point".into(), json!([100.0, 100.0]));
         drag_args.insert("to_point".into(), json!([500.0, 250.0]));
-        let drag_pts = cua_action_points("drag", &drag_args, None, Some(&bound));
+        let drag_pts = cua_action_points("drag", &drag_args, None, Some(&bound), None);
         assert_eq!(drag_pts.len(), 2);
         assert!(!drag_pts[0].1);
         assert!((drag_pts[0].0.fx - 0.1).abs() < 1e-6 && (drag_pts[0].0.fy - 0.2).abs() < 1e-6);
@@ -8731,6 +8831,7 @@ for raw in sys.stdin:
             &Map::new(),
             Some((500.0, 250.0)),
             Some(&bound),
+            None,
         );
         assert_eq!(move_pts.len(), 1);
         assert!(!move_pts[0].1);
@@ -9158,6 +9259,13 @@ for raw in sys.stdin:
                             with open(per_pid_log, "a") as of:
                                 of.write(ov_line)
                                 of.flush()
+                            try:
+                                msg = json.loads(ov_line)
+                                seq = msg.get("seq", 0)
+                                if seq > 0:
+                                    os.write(3, (json.dumps({{"ack": seq, "ok": True}}) + "\n").encode())
+                            except Exception:
+                                pass
                 except Exception:
                     pass
             threading.Thread(target=watch_overlay, daemon=True).start()
@@ -9459,6 +9567,13 @@ for raw in sys.stdin:
                             with open(per_pid_log, "a") as of:
                                 of.write(ov_line)
                                 of.flush()
+                            try:
+                                msg = json.loads(ov_line)
+                                seq = msg.get("seq", 0)
+                                if seq > 0:
+                                    os.write(3, (json.dumps({{"ack": seq, "ok": True}}) + "\n").encode())
+                            except Exception:
+                                pass
                 except Exception:
                     pass
             threading.Thread(target=watch_overlay, daemon=True).start()
@@ -9684,6 +9799,7 @@ for raw in sys.stdin:
                         with open({ready_file:?}, "w") as rf:
                             rf.write("ready\n")
                             rf.flush()
+                        fail_once_done = False
                         for ov_line in ov:
                             msg = json.loads(ov_line)
                             seq = msg.get("seq", 0)
@@ -9696,6 +9812,15 @@ for raw in sys.stdin:
                                         ef.write(json.dumps({{"event": "ack_sent", "seq": seq, "t": time.monotonic()}}) + "\n")
                                         ef.flush()
                                     os.write(3, (json.dumps({{"ack": seq, "ok": True}}) + "\n").encode())
+                                elif mode == "fail_once":
+                                    if not fail_once_done:
+                                        fail_once_done = True
+                                        os.write(3, (json.dumps({{"ack": seq, "ok": False}}) + "\n").encode())
+                                    else:
+                                        with open({events_log:?}, "a") as ef:
+                                            ef.write(json.dumps({{"event": "retry_ack_sent", "seq": seq, "t": time.monotonic()}}) + "\n")
+                                            ef.flush()
+                                        os.write(3, (json.dumps({{"ack": seq, "ok": True}}) + "\n").encode())
                 except Exception:
                     pass
             threading.Thread(target=watch_overlay_ack, daemon=True).start()
@@ -9793,20 +9918,55 @@ for raw in sys.stdin:
             "get_window_state must wait for overlay hide ack before capturing: {events:?}"
         );
 
-        // Now disable ack replies with a short bounded timeout (120ms): screenshot must degrade
-        // gracefully without hanging.
-        *engine.overlay_hide_ack_timeout.write().unwrap() = Duration::from_millis(120);
-        std::fs::write(&ack_mode, "silent\n").unwrap();
-        let started = std::time::Instant::now();
+        // 2. A negative ack (`ok: false`) triggers one retry before capturing (v1 parity).
+        std::fs::write(&ack_mode, "fail_once\n").unwrap();
         let _ = engine
             .call(bound_ctx(), AppMethod::Screenshot, json!({}))
             .await
-            .expect("screenshot degrades gracefully when ack times out");
+            .expect("screenshot succeeds when capture hide retry confirms");
+        let events_after_retry: Vec<Value> = std::fs::read_to_string(&events_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert!(
-            started.elapsed() >= Duration::from_millis(100)
+            events_after_retry
+                .iter()
+                .any(|e| e["event"] == "retry_ack_sent"),
+            "retry_ack_sent must be recorded before second capture: {events_after_retry:?}"
+        );
+        let shot_count_before_silent = events_after_retry
+            .iter()
+            .filter(|e| e["event"] == "get_window_state")
+            .count();
+
+        // 3. If both the initial hide and its single retry fail to confirm (silent timeout),
+        //    screenshot MUST fail closed (`cursor_hide_unconfirmed`, Effect::NotSent) without
+        //    ever calling `get_window_state` (v1 ComputerUseCaptureHide.ts:8-31).
+        *engine.overlay_hide_ack_timeout.write().unwrap() = Duration::from_millis(80);
+        std::fs::write(&ack_mode, "silent\n").unwrap();
+        let started = std::time::Instant::now();
+        let err = engine
+            .call(bound_ctx(), AppMethod::Screenshot, json!({}))
+            .await
+            .expect_err("screenshot must fail closed when fd 3 hide ack times out");
+        assert_eq!(err.code(), "cursor_hide_unconfirmed");
+        assert_eq!(err.effect(), Effect::NotSent);
+        assert!(
+            started.elapsed() >= Duration::from_millis(120)
                 && started.elapsed() < Duration::from_secs(5),
-            "expected bounded 120ms hide wait, elapsed {:?}",
+            "expected bounded initial+retry hide wait (~160ms), elapsed {:?}",
             started.elapsed()
+        );
+        let shot_count_after_silent = std::fs::read_to_string(&events_log)
+            .unwrap()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|e| e["event"] == "get_window_state")
+            .count();
+        assert_eq!(
+            shot_count_after_silent, shot_count_before_silent,
+            "get_window_state must NEVER be called when fd 3 hide confirmation fails"
         );
     }
 
@@ -10233,7 +10393,7 @@ for raw in sys.stdin:
             .expect("apply_desktop_pointer_args");
         assert_eq!(forwarded["coordinate_space"], json!("window_points"));
         assert_eq!(ptr.window_point, Some((600.0, 450.0)));
-        let pts = cua_action_points("drag", &forwarded, ptr.window_point, Some(&bound));
+        let pts = cua_action_points("drag", &forwarded, ptr.window_point, Some(&bound), None);
         assert_eq!(pts.len(), 2);
         assert!(!pts[0].1);
         assert!(
@@ -10259,7 +10419,7 @@ for raw in sys.stdin:
         let mut wp_forwarded = wp_args.clone();
         let wp_ptr = apply_desktop_pointer_args("drag", &wp_args, &mut wp_forwarded, &state)
             .expect("window_points drag");
-        let wp_pts = cua_action_points("drag", &wp_forwarded, wp_ptr.window_point, None);
+        let wp_pts = cua_action_points("drag", &wp_forwarded, wp_ptr.window_point, None, None);
         assert!((wp_pts[0].0.fx - 0.25).abs() < 1e-6 && (wp_pts[0].0.fy - 0.25).abs() < 1e-6);
         assert!((wp_pts[1].0.fx - 0.75).abs() < 1e-6 && (wp_pts[1].0.fy - 0.75).abs() < 1e-6);
     }
@@ -10287,6 +10447,13 @@ for raw in sys.stdin:
                             with open(per_pid_log, "a") as of:
                                 of.write(ov_line)
                                 of.flush()
+                            try:
+                                msg = json.loads(ov_line)
+                                seq = msg.get("seq", 0)
+                                if seq > 0:
+                                    os.write(3, (json.dumps({{"ack": seq, "ok": True}}) + "\n").encode())
+                            except Exception:
+                                pass
                 except Exception:
                     pass
             threading.Thread(target=watch_overlay, daemon=True).start()
@@ -10821,6 +10988,20 @@ for raw in sys.stdin:
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("calls.jsonl");
         let extra = r#"
+        if not hasattr(log_event, "_overlay_ack_started"):
+            log_event._overlay_ack_started = True
+            import threading
+            def watch_overlay_ack():
+                try:
+                    with os.fdopen(os.dup(3), "r", buffering=1) as ov:
+                        for ov_line in ov:
+                            msg = json.loads(ov_line)
+                            seq = msg.get("seq", 0)
+                            if seq > 0:
+                                os.write(3, (json.dumps({"ack": seq, "ok": True}) + "\n").encode())
+                except Exception:
+                    pass
+            threading.Thread(target=watch_overlay_ack, daemon=True).start()
         if name in ("set_agent_cursor_theme", "set_agent_cursor_motion", "set_agent_cursor_badge", "set_agent_cursor_enabled"):
             send({"jsonrpc": "2.0", "id": req_id, "result": err_result({
                 "status": "refused",
@@ -11124,5 +11305,187 @@ for raw in sys.stdin:
             .expect("scoped run hide");
         assert_eq!(run_hide["reason"], json!("idle"));
         assert_eq!(run_hide["phase"], json!("hidden"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_only_and_post_screenshot_cleanup_hide_fd3_when_cursor_hub_wired() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.jsonl");
+        let overlay_log = dir.path().join("overlay.jsonl");
+        let extra = format!(
+            r#"
+        if not hasattr(log_event, "_overlay_started"):
+            log_event._overlay_started = True
+            import threading
+            def watch_overlay():
+                try:
+                    with os.fdopen(os.dup(3), "r", buffering=1) as ov:
+                        for ov_line in ov:
+                            with open({overlay_log:?}, "a") as of:
+                                of.write(ov_line)
+                                of.flush()
+                            try:
+                                msg = json.loads(ov_line)
+                                seq = msg.get("seq", 0)
+                                if seq > 0:
+                                    os.write(3, (json.dumps({{"ack": seq, "ok": True}}) + "\n").encode())
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+            threading.Thread(target=watch_overlay, daemon=True).start()
+        if name == "get_window_state":
+            png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            send({{"jsonrpc": "2.0", "id": req_id, "result": {{
+                "content": [
+                    {{"type": "text", "text": "window"}},
+                    {{"type": "image", "data": png_b64, "mimeType": "image/png"}}
+                ],
+                "structuredContent": {{
+                    "pid": 42,
+                    "window_id": 7,
+                    "window_title": "Doc",
+                    "snapshot_id": "snap-1",
+                    "window_bounds": {{"x": 0, "y": 0, "width": 400, "height": 200}},
+                    "screenshot_width": 1,
+                    "screenshot_height": 1,
+                    "tree_markdown": "- [0] AXWindow \"Doc\"",
+                    "elements_complete": True
+                }},
+                "isError": False
+            }}}})
+            handled = True
+"#,
+            overlay_log = overlay_log.display().to_string(),
+        );
+        let bundle_id = "si.goat.goat2.dev.computer-use";
+        let script = fake_mcp_driver_script(
+            super::super::pin::DRIVER_VERSION,
+            Some(bundle_id),
+            &log,
+            &extra,
+        );
+        let exe = write_fake_mcp_executable(dir.path(), "fake-helper-bind-cleanup", &script);
+        let helper = super::super::driver::HelperApp {
+            app: dir.path().join("FakeHelper.app"),
+            executable: exe,
+            bundle_id: bundle_id.to_owned(),
+            source: super::super::helper::HelperSource::Bundled,
+        };
+        let launch = DriverLaunch::through(helper, dir.path().join("cua"));
+        let desk = Arc::new(Desk::default());
+        *desk.answer.lock().unwrap() = Some(AppAnswer::AlwaysAllow);
+        let engine = Arc::new(CuaAppEngine::new(Some(launch), None, desk));
+        let hub = crate::cursor::CursorHub::new();
+        let phases = hub.phases();
+        CuaAppEngine::attach_cursor_hub(&engine, &hub, phases.clone());
+
+        let read_overlay_cmds = || -> Vec<Value> {
+            std::fs::read_to_string(&overlay_log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .map(|entry| entry["command"].clone())
+                .collect()
+        };
+
+        // Case A: Bind-only (no click/observe) -> finish_cursor_run("run-1") MUST emit idle hide.
+        let _ = wait_fake_driver_startup(
+            &log,
+            engine.call(
+                startup_ctx(),
+                AppMethod::BindApp,
+                json!({"bundle_id": "com.apple.TextEdit", "window_id": 7}),
+            ),
+        )
+        .await
+        .expect("bind_app");
+        let count_before_run_end = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let cmds = read_overlay_cmds();
+                if cmds.iter().any(|c| c["op"] == json!("show")) {
+                    return cmds.len();
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("bind_app show landed on fd 3");
+
+        phases.finish_run("run-1");
+        engine.finish_cursor_run("run-1");
+
+        let cmds_a = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let cmds = read_overlay_cmds();
+                if cmds.len() > count_before_run_end
+                    && cmds[count_before_run_end..]
+                        .iter()
+                        .any(|c| c["op"] == json!("hide") && c["reason"] == json!("idle"))
+                {
+                    return cmds;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("bind-only finish_cursor_run emitted idle hide");
+        assert!(
+            cmds_a[count_before_run_end..]
+                .iter()
+                .any(|c| c["op"] == json!("hide") && c["reason"] == json!("idle"))
+        );
+
+        // Case B: Bind + Screenshot (which pauses phase & restores panel) -> EndForeground MUST emit idle hide.
+        let _ = engine
+            .call(
+                startup_ctx(),
+                AppMethod::BindApp,
+                json!({"bundle_id": "com.apple.TextEdit", "window_id": 7}),
+            )
+            .await
+            .expect("second bind_app");
+        let _ = engine
+            .call(bound_ctx(), AppMethod::Screenshot, json!({}))
+            .await
+            .expect("screenshot");
+        let count_before_end_fg = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let cmds = read_overlay_cmds();
+                if cmds.last().is_some_and(|c| c["op"] == json!("show")) {
+                    return cmds.len();
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("post-screenshot restore show landed on fd 3");
+
+        let _ = engine
+            .call(bound_ctx(), AppMethod::EndForeground, json!({}))
+            .await
+            .expect("end_foreground");
+
+        let cmds_b = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let cmds = read_overlay_cmds();
+                if cmds.len() > count_before_end_fg
+                    && cmds[count_before_end_fg..]
+                        .iter()
+                        .any(|c| c["op"] == json!("hide") && c["reason"] == json!("idle"))
+                {
+                    return cmds;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("post-screenshot EndForeground emitted idle hide");
+        assert!(
+            cmds_b[count_before_end_fg..]
+                .iter()
+                .any(|c| c["op"] == json!("hide") && c["reason"] == json!("idle"))
+        );
     }
 }

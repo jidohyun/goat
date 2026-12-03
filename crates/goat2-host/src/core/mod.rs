@@ -3774,6 +3774,7 @@ impl Host {
     /// publication or the thread fence lock).
     pub fn finish_cursor_run(&self, run_id: &str) {
         self.inner.cursor_phases.finish_run(run_id);
+        self.inner.screen.finish_cursor_run(run_id);
         let host = self.clone();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {

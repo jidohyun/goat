@@ -604,6 +604,93 @@ struct OverlayOrderTests {
       var reShownOk = false
       if case .show = reShownAfterIdle { reShownOk = true }
       check("markIdleHidden allows same-sequence re-show after 2s resting timeout", reShownOk)
+
+      // 8. Concurrent independent runs (both starting at generation 1) never suppress each other,
+      //    hiding Run A does not hide active Run B, and Run A's tombstone survives after Run B hides.
+      var multiRunReducer = OverlayCommandReducer()
+      func runOwner(_ runId: String, target: String, gen: Int, seq: Int) -> [String: Any] {
+        [
+          "environmentId": "local",
+          "runId": runId,
+          "turnId": "turn-1",
+          "targetId": target,
+          "generation": gen,
+          "sequence": seq,
+        ]
+      }
+      let runAShow = multiRunReducer.apply([
+        "op": "show",
+        "windowId": 10,
+        "phase": "acting",
+        "identity": runOwner("run-A", target: "win:10", gen: 1, seq: 1),
+        "point": ["fx": 0.2, "fy": 0.2],
+      ])
+      let runBShow = multiRunReducer.apply([
+        "op": "show",
+        "windowId": 20,
+        "phase": "acting",
+        "identity": runOwner("run-B", target: "win:20", gen: 1, seq: 1),
+        "point": ["fx": 0.8, "fy": 0.8],
+      ])
+      let runAHideWhileBActive = multiRunReducer.apply([
+        "op": "hide",
+        "identity": runOwner("run-A", target: "win:10", gen: 1, seq: 2),
+        "phase": "hidden",
+        "reason": "idle",
+      ])
+      let runBHide = multiRunReducer.apply([
+        "op": "hide",
+        "identity": runOwner("run-B", target: "win:20", gen: 1, seq: 2),
+        "phase": "hidden",
+        "reason": "idle",
+      ])
+      let delayedRunARevive = multiRunReducer.apply([
+        "op": "show",
+        "windowId": 10,
+        "phase": "acting",
+        "identity": runOwner("run-A", target: "win:10", gen: 1, seq: 3),
+        "point": ["fx": 0.3, "fy": 0.3],
+      ])
+      var runAOk = false
+      var runBOk = false
+      if case let .show(p) = runAShow, p.windowId == 10 { runAOk = true }
+      if case let .show(p) = runBShow, p.windowId == 20 { runBOk = true }
+      check(
+        "concurrent runs at generation 1 do not suppress each other and tombstones survive across runs",
+        runAOk
+          && runBOk
+          && runAHideWhileBActive == .ignore
+          && runBHide == .hide(reason: "idle")
+          && delayedRunARevive == .ignore)
+
+      // 9. Same-turn target switch A (gen 1) -> B (gen 2) still drops late gen-1 report for A.
+      var sameTurnReducer = OverlayCommandReducer()
+      _ = sameTurnReducer.apply([
+        "op": "show",
+        "windowId": 10,
+        "phase": "acting",
+        "identity": runOwner("run-X", target: "win:10", gen: 1, seq: 1),
+        "point": ["fx": 0.2, "fy": 0.2],
+      ])
+      let switchedToB = sameTurnReducer.apply([
+        "op": "show",
+        "windowId": 20,
+        "phase": "acting",
+        "identity": runOwner("run-X", target: "win:20", gen: 2, seq: 1),
+        "point": ["fx": 0.7, "fy": 0.7],
+      ])
+      let lateSameTurnA = sameTurnReducer.apply([
+        "op": "show",
+        "windowId": 10,
+        "phase": "acting",
+        "identity": runOwner("run-X", target: "win:10", gen: 1, seq: 2),
+        "point": ["fx": 0.4, "fy": 0.4],
+      ])
+      var switchedOk = false
+      if case let .show(p) = switchedToB, p.windowId == 20 { switchedOk = true }
+      check(
+        "same-turn target switch A(gen 1) -> B(gen 2) drops late gen-1 reports for A",
+        switchedOk && lateSameTurnA == .ignore)
     }
 
     // Layout & motion helpers (v1 Overlay.swift:85,286,290).

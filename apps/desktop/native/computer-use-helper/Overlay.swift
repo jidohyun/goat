@@ -333,7 +333,8 @@ final class AgentOverlay {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     cursorLayer.fillColor = accentColor.cgColor
-    cursorLayer.opacity = plan.phase == "resting" && !plan.needsYou ? 0.78 : 1.0
+    // Keep GOAT 1's full-opacity cursor arrow in all visible phases (v1 Overlay.swift:138-147,300-305).
+    cursorLayer.opacity = 1.0
     thinkLayer.strokeColor = accentColor.withAlphaComponent(0.55).cgColor
     cursorLabelLayer.backgroundColor =
       plan.needsYou

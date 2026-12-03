@@ -68,6 +68,21 @@ struct OverlayCursorPoint: Equatable {
   }
 }
 
+/// Key uniquely identifying one cursor owner stream `(environmentId, runId, turnId, targetId)`.
+struct OverlayCursorOwnerKey: Hashable {
+  let environmentId: String
+  let runId: String
+  let turnId: String
+  let targetId: String
+}
+
+/// Key uniquely identifying one turn `(environmentId, runId, turnId)` across target switches.
+struct OverlayCursorTurnKey: Hashable {
+  let environmentId: String
+  let runId: String
+  let turnId: String
+}
+
 /// Host-owned cursor identity with monotonic `generation` and `sequence`.
 /// Lifted from GOAT v1 `packages/contracts/src/computerUseOverlay.ts:51-59` @ 916b5ccc1b2.
 struct OverlayCursorOwner: Equatable {
@@ -77,6 +92,15 @@ struct OverlayCursorOwner: Equatable {
   let targetId: String
   let generation: Int64
   let sequence: Int64
+
+  var ownerKey: OverlayCursorOwnerKey {
+    OverlayCursorOwnerKey(
+      environmentId: environmentId, runId: runId, turnId: turnId, targetId: targetId)
+  }
+
+  var turnKey: OverlayCursorTurnKey {
+    OverlayCursorTurnKey(environmentId: environmentId, runId: runId, turnId: turnId)
+  }
 
   static func parse(_ raw: Any?) -> OverlayCursorOwner? {
     guard let dict = raw as? [String: Any],
@@ -277,15 +301,35 @@ enum OverlayApplyPlan: Equatable {
   case show(OverlayShowPlan)
 }
 
-/// Pure command reducer for fd 3 overlay JSON messages: enforces `AgentCursorOwner` monotonic
-/// ordering, capture-hide preservation, overlay-only redraws, and independent `showCursor`,
+/// Pure command reducer for fd 3 overlay JSON messages: enforces per-owner and per-turn
+/// `AgentCursorOwner` monotonic ordering (with preserved tombstones across concurrent runs),
+/// capture-hide preservation, overlay-only redraws, and independent `showCursor`,
 /// `showNameLabel`, and `showBorder` settings.
 struct OverlayCommandReducer {
-  private(set) var accepted: OverlayCursorOrdering.AcceptedState?
+  private static let maxTrackedOwners = 64
+
+  private struct TurnRecord: Equatable {
+    let targetId: String
+    let generation: Int64
+    let hidden: Bool
+  }
+
+  private var owners: [OverlayCursorOwnerKey: OverlayCursorOrdering.AcceptedState] = [:]
+  private var ownerOrder: [OverlayCursorOwnerKey] = []
+  private var turnActive: [OverlayCursorTurnKey: TurnRecord] = [:]
+  private var activeOwner: OverlayCursorOwnerKey?
   private var allowRestoreSameSequence = false
 
+  /// Most recently active scoped owner's state (nil if no scoped owner is currently active).
+  var accepted: OverlayCursorOrdering.AcceptedState? {
+    activeOwner.flatMap { owners[$0] }
+  }
+
   mutating func reset() {
-    accepted = nil
+    owners.removeAll()
+    ownerOrder.removeAll()
+    turnActive.removeAll()
+    activeOwner = nil
     allowRestoreSameSequence = false
   }
 
@@ -293,6 +337,68 @@ struct OverlayCommandReducer {
   /// sequence can redraw cleanly without appearing stale.
   mutating func markIdleHidden() {
     allowRestoreSameSequence = true
+  }
+
+  private func acceptsScoped(
+    identity: OverlayCursorOwner,
+    phase: String,
+    allowSameSequence: Bool
+  ) -> Bool {
+    let ownerKey = identity.ownerKey
+    if let prevOwner = owners[ownerKey] {
+      guard
+        OverlayCursorOrdering.accepts(
+          previous: prevOwner, identity: identity, phase: phase,
+          allowSameSequence: allowSameSequence)
+      else {
+        return false
+      }
+    }
+    let turnKey = identity.turnKey
+    if let turn = turnActive[turnKey], turn.targetId != identity.targetId {
+      // Different target within the SAME turn (A -> B -> A): only take over if the prior target
+      // is down or this target has a strictly higher generation.
+      guard turn.hidden || identity.generation > turn.generation else {
+        return false
+      }
+    }
+    return true
+  }
+
+  private mutating func recordOwner(
+    _ identity: OverlayCursorOwner,
+    hidden: Bool,
+    setActiveOnScreen: Bool
+  ) {
+    let ownerKey = identity.ownerKey
+    owners[ownerKey] = OverlayCursorOrdering.AcceptedState(identity: identity, hidden: hidden)
+    if let idx = ownerOrder.firstIndex(of: ownerKey) {
+      ownerOrder.remove(at: idx)
+    }
+    ownerOrder.append(ownerKey)
+    while ownerOrder.count > Self.maxTrackedOwners {
+      let evicted = ownerOrder.removeFirst()
+      if evicted != activeOwner {
+        owners.removeValue(forKey: evicted)
+      }
+    }
+
+    let turnKey = identity.turnKey
+    let prevTurn = turnActive[turnKey]
+    if prevTurn == nil
+      || prevTurn!.targetId == identity.targetId
+      || prevTurn!.hidden
+      || identity.generation > prevTurn!.generation
+    {
+      turnActive[turnKey] = TurnRecord(
+        targetId: identity.targetId, generation: identity.generation, hidden: hidden)
+    }
+
+    if setActiveOnScreen {
+      activeOwner = ownerKey
+    } else if hidden && activeOwner == ownerKey {
+      activeOwner = nil
+    }
   }
 
   mutating func apply(_ command: [String: Any]) -> OverlayApplyPlan {
@@ -336,28 +442,37 @@ struct OverlayCommandReducer {
 
     if let identity {
       let allowSame = overlayOnly || allowRestoreSameSequence
-      guard
-        OverlayCursorOrdering.accepts(
-          previous: accepted, identity: identity, phase: phase, allowSameSequence: allowSame)
-      else {
+      guard acceptsScoped(identity: identity, phase: phase, allowSameSequence: allowSame) else {
         return .ignore
       }
-      accepted = OverlayCursorOrdering.AcceptedState(identity: identity, hidden: false)
+      let showCursor = (command["showCursor"] as? Bool) ?? true
+      let showBorder =
+        (command["showBorder"] as? Bool) ?? (command["showsBorder"] as? Bool) ?? true
+      if !showCursor && !showBorder {
+        recordOwner(identity, hidden: false, setActiveOnScreen: false)
+        allowRestoreSameSequence = true
+        return .hide(reason: "idle")
+      }
+      recordOwner(identity, hidden: false, setActiveOnScreen: true)
       allowRestoreSameSequence = false
-    } else if let accepted, !accepted.hidden {
-      // v1 CursorStateOrdering.ts:60-70 (`acceptsLegacyPointer`): an unscoped show must never
-      // overwrite or clobber an active scoped owner.
-      return .ignore
+    } else {
+      if let activeOwner, let state = owners[activeOwner], !state.hidden {
+        // v1 CursorStateOrdering.ts:60-70 (`acceptsLegacyPointer`): an unscoped show must never
+        // overwrite or clobber an active scoped owner.
+        return .ignore
+      }
+      let showCursor = (command["showCursor"] as? Bool) ?? true
+      let showBorder =
+        (command["showBorder"] as? Bool) ?? (command["showsBorder"] as? Bool) ?? true
+      if !showCursor && !showBorder {
+        allowRestoreSameSequence = true
+        return .hide(reason: "idle")
+      }
     }
 
     let showCursor = (command["showCursor"] as? Bool) ?? true
     let showBorder =
       (command["showBorder"] as? Bool) ?? (command["showsBorder"] as? Bool) ?? true
-    if !showCursor && !showBorder {
-      allowRestoreSameSequence = true
-      return .hide(reason: "idle")
-    }
-
     let point = OverlayCursorPoint.parse(command["point"])
     let needsYou =
       (command["needsYou"] as? Bool == true) || OverlayBorderStyle.isWaitingPhase(phase)
@@ -401,13 +516,13 @@ struct OverlayCommandReducer {
     }
     if overlayOnly {
       if let identity {
-        guard
-          OverlayCursorOrdering.accepts(
-            previous: accepted, identity: identity, phase: "hidden", allowSameSequence: true)
-        else {
+        guard acceptsScoped(identity: identity, phase: "hidden", allowSameSequence: true) else {
           return .ignore
         }
-        accepted = OverlayCursorOrdering.AcceptedState(identity: identity, hidden: false)
+        let isCurrentlyShown = activeOwner == nil || activeOwner == identity.ownerKey
+        recordOwner(identity, hidden: false, setActiveOnScreen: false)
+        allowRestoreSameSequence = true
+        return isCurrentlyShown ? .hide(reason: reason ?? "idle") : .ignore
       }
       allowRestoreSameSequence = true
       return .hide(reason: reason ?? "idle")
@@ -419,17 +534,25 @@ struct OverlayCommandReducer {
       } else {
         phase = reason == "takeover" ? "yielded" : "hidden"
       }
-      guard
-        OverlayCursorOrdering.accepts(
-          previous: accepted, identity: identity, phase: phase, allowSameSequence: false)
-      else {
+      guard acceptsScoped(identity: identity, phase: phase, allowSameSequence: false) else {
         return .ignore
       }
-      accepted = OverlayCursorOrdering.AcceptedState(identity: identity, hidden: true)
-      allowRestoreSameSequence = false
-      return .hide(reason: reason)
+      let isCurrentlyShown = activeOwner == nil || activeOwner == identity.ownerKey
+      recordOwner(identity, hidden: true, setActiveOnScreen: false)
+      if isCurrentlyShown {
+        allowRestoreSameSequence = false
+        return .hide(reason: reason)
+      }
+      // Another live run owns the visible panel: record this owner's tombstone without hiding it.
+      return .ignore
     }
-    accepted = nil
+    // Unscoped host hide (e.g. emergency stop, human_input, screen_locked, or bind-only cleanup):
+    // hide the panel immediately and mark active turns down so a resumed target draws cleanly
+    // while preserving per-owner tombstones.
+    for (k, rec) in turnActive {
+      turnActive[k] = TurnRecord(targetId: rec.targetId, generation: rec.generation, hidden: true)
+    }
+    activeOwner = nil
     allowRestoreSameSequence = false
     return .hide(reason: reason)
   }

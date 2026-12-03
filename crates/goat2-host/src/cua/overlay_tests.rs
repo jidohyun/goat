@@ -254,7 +254,8 @@ fn capture_suppresses_concurrent_shows_and_restores_on_end() {
         &cfg,
     );
 
-    let hide = bridge.begin_capture();
+    let (hide, was_visible) = bridge.begin_capture();
+    assert!(was_visible);
     assert_eq!(hide, json!({"op": "hide", "reason": "capture"}));
 
     // Events arriving mid-capture update state but emit nothing to fd 3.
@@ -1030,4 +1031,175 @@ fn e2e_settings_matrix_produces_exact_overlay_order_json_fields() {
     assert_eq!(hidden[0]["reason"], json!("idle"));
     assert_eq!(hidden[0]["overlayOnly"], json!(true));
     assert_eq!(hidden[0]["identity"], expected_identity);
+}
+
+#[test]
+fn concurrent_runs_at_gen1_do_not_suppress_each_other_and_preserve_tombstones() {
+    let mut bridge = NativeOverlayBridge::new();
+    let cfg = HostCursorConfig::default();
+    bridge.bind_target(
+        ThreadId::new("t1"),
+        "win:7",
+        binding(7, "com.apple.TextEdit", "TextEdit"),
+    );
+    bridge.bind_target(
+        ThreadId::new("t2"),
+        "win:8",
+        OverlayTargetBinding {
+            window_id: 8,
+            pid: 43,
+            app: "com.apple.Notes".into(),
+            cursor_label: "Notes".into(),
+        },
+    );
+
+    let make = |thread: &str,
+                run: &str,
+                target: &str,
+                generation: u64,
+                sequence: u64,
+                phase: AgentCursorPhase,
+                point: Option<(f64, f64)>| CursorPhaseEvent {
+        thread_id: ThreadId::new(thread),
+        snapshot: AgentCursorSnapshot {
+            identity: AgentCursorOwner {
+                environment_id: thread.into(),
+                run_id: RunId::new(run),
+                turn_id: "turn-1".into(),
+                target_id: target.into(),
+                generation,
+                sequence,
+            },
+            phase,
+            point: point.map(|(fx, fy)| AgentCursorPoint { fx, fy }),
+            label: None,
+            needs_you: None,
+        },
+        hide_reason: None,
+        overlay_enabled: true,
+        overlay_only: false,
+    };
+
+    // Run A shows at gen=1, seq=1.
+    let show_a = bridge
+        .on_cursor_event(
+            &make(
+                "t1",
+                "run-a",
+                "win:7",
+                1,
+                1,
+                AgentCursorPhase::Acting,
+                Some((0.2, 0.3)),
+            ),
+            &cfg,
+        )
+        .expect("Run A show accepted");
+    assert_eq!(show_a["windowId"], json!(7));
+
+    // Concurrent Run B ALSO starts at gen=1, seq=1: must NOT be suppressed by Run A.
+    let show_b = bridge
+        .on_cursor_event(
+            &make(
+                "t2",
+                "run-b",
+                "win:8",
+                1,
+                1,
+                AgentCursorPhase::Acting,
+                Some((0.7, 0.8)),
+            ),
+            &cfg,
+        )
+        .expect("Run B show accepted alongside live Run A");
+    assert_eq!(show_b["windowId"], json!(8));
+
+    // Run A hides while Run B is active on screen: records Run A's tombstone WITHOUT hiding Run B.
+    let hide_a = bridge.on_cursor_event(
+        &make("t1", "run-a", "win:7", 1, 2, AgentCursorPhase::Hidden, None),
+        &cfg,
+    );
+    assert!(
+        hide_a.is_none(),
+        "hiding background Run A must not hide active Run B"
+    );
+
+    // Run B now hides -> actually emits scoped hide.
+    let hide_b = bridge
+        .on_cursor_event(
+            &make("t2", "run-b", "win:8", 1, 2, AgentCursorPhase::Hidden, None),
+            &cfg,
+        )
+        .expect("Run B hide emitted");
+    assert_eq!(hide_b["op"], json!("hide"));
+    assert_eq!(hide_b["reason"], json!("idle"));
+
+    // Delayed show from Run A's already-hidden gen=1 MUST still be rejected by Run A's tombstone.
+    assert!(
+        bridge
+            .on_cursor_event(
+                &make(
+                    "t1",
+                    "run-a",
+                    "win:7",
+                    1,
+                    3,
+                    AgentCursorPhase::Acting,
+                    Some((0.4, 0.5))
+                ),
+                &cfg,
+            )
+            .is_none(),
+        "late Run A gen=1 show must be rejected after Run A tombstone"
+    );
+}
+
+#[test]
+fn show_direct_visuals_off_redraws_when_border_enabled_and_unbind_run_hides() {
+    let mut bridge = NativeOverlayBridge::new();
+    let off = HostCursorConfig {
+        show_agent_cursor: false,
+        cursor_window_border: false,
+        ..HostCursorConfig::default()
+    };
+
+    // Starting with both visuals off returns None, but STILL saves active target + run_id.
+    assert!(
+        bridge
+            .show_direct(
+                Some(&ThreadId::new("t1")),
+                Some("run-bind"),
+                binding(7, "com.apple.TextEdit", "TextEdit"),
+                AgentCursorPhase::Thinking,
+                None,
+                None,
+                &off,
+            )
+            .is_none()
+    );
+
+    // Turning border ON later immediately redraws without needing another app call.
+    let border_on = HostCursorConfig {
+        show_agent_cursor: false,
+        cursor_window_border: true,
+        ..HostCursorConfig::default()
+    };
+    let redraw = bridge
+        .on_settings_changed(&border_on)
+        .expect("border enable immediately redraws direct bind target");
+    assert_eq!(redraw["op"], json!("show"));
+    assert_eq!(redraw["windowId"], json!(7));
+    assert_eq!(redraw["showCursor"], json!(false));
+    assert_eq!(redraw["showBorder"], json!(true));
+    assert_eq!(redraw["overlayOnly"], json!(true));
+
+    // Unrelated run finishing does not hide it.
+    assert!(bridge.unbind_run("other-run").is_none());
+
+    // Owning run finishing emits non-fatal idle hide and clears active state.
+    let hide = bridge
+        .unbind_run("run-bind")
+        .expect("unbind_run emits hide for bind-only run");
+    assert_eq!(hide, json!({"op": "hide", "reason": "idle"}));
+    assert!(bridge.unbind_run("run-bind").is_none());
 }

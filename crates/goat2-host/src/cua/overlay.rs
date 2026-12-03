@@ -13,7 +13,7 @@
 //! `HostCursorConfig` (`showAgentCursor`, `cursorNameLabel`, `cursorWindowBorder`, multi-bot /
 //! `waiting_for_user` badge, and agent `screen.cursor.setEnabled`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use goat2_contracts::{AgentCursorOwner, AgentCursorPhase, AgentCursorPoint, ThreadId};
 use serde_json::{Value, json};
@@ -49,15 +49,61 @@ impl OverlaySuppression {
     }
 }
 
+const MAX_TRACKED_OWNERS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct OwnerKey {
+    environment_id: String,
+    run_id: String,
+    turn_id: String,
+    target_id: String,
+}
+
+impl OwnerKey {
+    fn from_owner(id: &AgentCursorOwner) -> Self {
+        Self {
+            environment_id: id.environment_id.clone(),
+            run_id: id.run_id.as_str().to_owned(),
+            turn_id: id.turn_id.clone(),
+            target_id: id.target_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TurnKey {
+    environment_id: String,
+    run_id: String,
+    turn_id: String,
+}
+
+impl TurnKey {
+    fn from_owner(id: &AgentCursorOwner) -> Self {
+        Self {
+            environment_id: id.environment_id.clone(),
+            run_id: id.run_id.as_str().to_owned(),
+            turn_id: id.turn_id.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AcceptedOwner {
     identity: AgentCursorOwner,
     hidden: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TurnRecord {
+    target_id: String,
+    generation: u64,
+    hidden: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ActiveOverlay {
     thread_id: ThreadId,
+    run_id: Option<String>,
     target_id: String,
     binding: OverlayTargetBinding,
     identity: Option<AgentCursorOwner>,
@@ -76,8 +122,13 @@ pub struct NativeOverlayBridge {
     bindings: HashMap<(ThreadId, String), OverlayTargetBinding>,
     /// Active input tool name per `(thread, target)` for concise border status copy.
     active_tools: HashMap<(ThreadId, String), String>,
-    /// Last accepted scoped cursor owner (enforces v1 `CursorStateOrdering` monotonic rules).
-    accepted: Option<AcceptedOwner>,
+    /// Per-owner accepted state & tombstones (bounded LRU) so concurrent runs never suppress
+    /// each other and earlier tombstones are never lost when another run takes over.
+    owners: HashMap<OwnerKey, AcceptedOwner>,
+    owner_order: VecDeque<OwnerKey>,
+    /// Per-turn active target/generation so same-turn A -> B -> A switches still drop stale
+    /// generation reports from an earlier target.
+    turn_active: HashMap<TurnKey, TurnRecord>,
     /// Last active desktop overlay state (for settings toggles and post-capture restore).
     active: Option<ActiveOverlay>,
     /// Number of in-flight captures requiring the overlay to remain off-screen.
@@ -111,7 +162,6 @@ impl NativeOverlayBridge {
         }
     }
 
-    /// Removes a desktop target binding. If that target is currently shown, returns a `hide`.
     /// Removes a desktop target binding. If that target is currently shown, returns a non-fatal
     /// `hide` (`reason: "idle"`, per v1 `ComputerUseOverlay.ts:184-186` so the shared macOS helper
     /// never interrupts its `McpNativeSession`).
@@ -174,12 +224,96 @@ impl NativeOverlayBridge {
         }
     }
 
+    /// Clears any residual active overlay belonging to a finished `run_id` (including bind-only,
+    /// launch-only, or post-screenshot overlays with no active phase entry). Uses `reason: "idle"`
+    /// so the shared macOS helper does not terminate its `McpNativeSession`.
+    pub fn unbind_run(&mut self, run_id: &str) -> Option<Value> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.run_id.as_deref() == Some(run_id))
+        {
+            self.active = None;
+            self.visible_on_helper = false;
+            return Some(json!({"op": "hide", "reason": "idle"}));
+        }
+        None
+    }
+
     /// Resets transient helper state after a driver restart (a fresh helper draws nothing yet).
     pub fn reset_for_new_driver(&mut self) {
-        self.accepted = None;
+        self.owners.clear();
+        self.owner_order.clear();
+        self.turn_active.clear();
         self.active = None;
         self.capturing = 0;
         self.visible_on_helper = false;
+    }
+
+    fn accepts_scoped(
+        &self,
+        identity: &AgentCursorOwner,
+        phase: &AgentCursorPhase,
+        allow_same_sequence: bool,
+    ) -> bool {
+        let owner_key = OwnerKey::from_owner(identity);
+        if let Some(prev) = self.owners.get(&owner_key)
+            && !accepts_same_owner(prev, identity, phase, allow_same_sequence)
+        {
+            return false;
+        }
+        let turn_key = TurnKey::from_owner(identity);
+        if let Some(turn) = self.turn_active.get(&turn_key)
+            && turn.target_id != identity.target_id
+            && !turn.hidden
+            && identity.generation <= turn.generation
+        {
+            return false;
+        }
+        true
+    }
+
+    fn record_scoped(&mut self, identity: &AgentCursorOwner, hidden: bool) {
+        let owner_key = OwnerKey::from_owner(identity);
+        self.owners.insert(
+            owner_key.clone(),
+            AcceptedOwner {
+                identity: identity.clone(),
+                hidden,
+            },
+        );
+        if let Some(pos) = self.owner_order.iter().position(|k| k == &owner_key) {
+            self.owner_order.remove(pos);
+        }
+        self.owner_order.push_back(owner_key);
+        let active_key = self
+            .active
+            .as_ref()
+            .and_then(|a| a.identity.as_ref())
+            .map(OwnerKey::from_owner);
+        while self.owner_order.len() > MAX_TRACKED_OWNERS {
+            if let Some(evicted) = self.owner_order.pop_front()
+                && active_key.as_ref() != Some(&evicted)
+            {
+                self.owners.remove(&evicted);
+            }
+        }
+        let turn_key = TurnKey::from_owner(identity);
+        let update_turn = self.turn_active.get(&turn_key).is_none_or(|prev| {
+            prev.target_id == identity.target_id
+                || prev.hidden
+                || identity.generation > prev.generation
+        });
+        if update_turn {
+            self.turn_active.insert(
+                turn_key,
+                TurnRecord {
+                    target_id: identity.target_id.clone(),
+                    generation: identity.generation,
+                    hidden,
+                },
+            );
+        }
     }
 
     /// Translates one host `CursorPhaseEvent` into a native fd 3 command, if applicable to a
@@ -202,35 +336,43 @@ impl NativeOverlayBridge {
         let identity = &event.snapshot.identity;
         let phase = &event.snapshot.phase;
 
-        if !accepts_owner(self.accepted.as_ref(), identity, phase, event.overlay_only) {
+        if !self.accepts_scoped(identity, phase, event.overlay_only) {
             return None;
         }
 
         if is_hidden_phase(phase) {
             if event.hide_reason == Some(CursorHideReason::Capture) {
                 // Capture hides are temporary: keep `self.active` (including its last point) and
-                // do not poison `accepted.hidden` so `end_capture` restores cleanly.
+                // do not poison the owner's tombstone so `end_capture` restores cleanly. When
+                // `begin_capture` is already active, the capture path has already enqueued its
+                // acknowledged capture hide, so avoid sending a duplicate unacked frame.
+                if self.capturing > 0 {
+                    return None;
+                }
                 self.visible_on_helper = false;
                 return Some(json!({"op": "hide", "reason": "capture"}));
             }
-            self.accepted = Some(AcceptedOwner {
-                identity: identity.clone(),
-                hidden: true,
+            let is_currently_shown = self.active.as_ref().is_none_or(|a| {
+                a.thread_id == event.thread_id
+                    && a.target_id == *target_id
+                    && a.identity
+                        .as_ref()
+                        .is_none_or(|active_id| same_owner(active_id, identity))
             });
-            if self
-                .active
-                .as_ref()
-                .is_some_and(|a| a.thread_id == event.thread_id && a.target_id == *target_id)
-            {
+            self.record_scoped(identity, true);
+            if is_currently_shown {
                 self.active = None;
+                self.visible_on_helper = false;
+                return Some(build_scoped_hide_command(
+                    identity,
+                    phase,
+                    event.hide_reason,
+                    event.overlay_only,
+                ));
             }
-            self.visible_on_helper = false;
-            return Some(build_scoped_hide_command(
-                identity,
-                phase,
-                event.hide_reason,
-                event.overlay_only,
-            ));
+            // Another concurrent live run owns the visible panel: record this owner's tombstone
+            // without hiding the active run's overlay.
+            return None;
         }
 
         // Preserve the last point of the same authority across positionless phases (v1 R12).
@@ -252,12 +394,10 @@ impl NativeOverlayBridge {
             _ => None,
         };
 
-        self.accepted = Some(AcceptedOwner {
-            identity: identity.clone(),
-            hidden: false,
-        });
+        self.record_scoped(identity, false);
         self.active = Some(ActiveOverlay {
             thread_id: event.thread_id.clone(),
+            run_id: Some(identity.run_id.as_str().to_owned()),
             target_id: target_id.clone(),
             binding,
             identity: Some(identity.clone()),
@@ -290,12 +430,43 @@ impl NativeOverlayBridge {
         self.render_active(config, true)
     }
 
-    /// Enters a screenshot capture window: returns the `hide` (`reason: "capture"`) command to
-    /// send and await on fd 3, and suppresses any concurrent `show` until `end_capture`.
-    pub fn begin_capture(&mut self) -> Value {
+    /// Enters a screenshot capture window: returns `(hide_cmd, was_visible)` where `hide_cmd` is
+    /// `{"op": "hide", "reason": "capture"}` to enqueue and await on fd 3, and `was_visible`
+    /// records whether the helper panel may have been on screen before the hide. Suppresses any
+    /// concurrent `show` until `end_capture`.
+    pub fn begin_capture(&mut self) -> (Value, bool) {
+        let was_visible = self.visible_on_helper;
         self.capturing += 1;
         self.visible_on_helper = false;
-        json!({"op": "hide", "reason": "capture"})
+        (json!({"op": "hide", "reason": "capture"}), was_visible)
+    }
+
+    /// Returns whether a screenshot capture hide window is currently active.
+    pub fn is_capturing(&self) -> bool {
+        self.capturing > 0
+    }
+
+    /// Returns the last known cursor point for `(thread_id, target_id)` if currently active.
+    pub fn active_point_for(
+        &self,
+        thread_id: &ThreadId,
+        target_id: &str,
+    ) -> Option<AgentCursorPoint> {
+        self.active
+            .as_ref()
+            .filter(|a| &a.thread_id == thread_id && a.target_id == target_id)
+            .and_then(|a| a.point)
+    }
+
+    /// Leaves a screenshot capture window without redrawing (used when a capture hide failed
+    /// confirmation, the driver dropped, the target was evicted, or the capture future was
+    /// cancelled). When `hide_unconfirmed` is true, marks `visible_on_helper = true` so subsequent
+    /// captures still know the panel may be visible on screen.
+    pub fn cancel_capture(&mut self, hide_unconfirmed: bool) {
+        self.capturing = self.capturing.saturating_sub(1);
+        if hide_unconfirmed {
+            self.visible_on_helper = true;
+        }
     }
 
     /// Exits a screenshot capture window. When no capture remains in flight and the overlay is not
@@ -313,7 +484,9 @@ impl NativeOverlayBridge {
     /// the bridge (the engine gates `show` dynamically against its live atomic/pause flags).
     pub fn clear_active_for_suppression(&mut self) {
         self.active = None;
-        self.accepted = None;
+        for turn in self.turn_active.values_mut() {
+            turn.hidden = true;
+        }
         self.visible_on_helper = false;
     }
 
@@ -323,7 +496,9 @@ impl NativeOverlayBridge {
         self.suppressed = suppression;
         if let Some(sup) = suppression {
             self.active = None;
-            self.accepted = None;
+            for turn in self.turn_active.values_mut() {
+                turn.hidden = true;
+            }
             self.visible_on_helper = false;
             return Some(json!({"op": "hide", "reason": sup.hide_reason()}));
         }
@@ -334,9 +509,11 @@ impl NativeOverlayBridge {
     /// not attached (e.g. standalone unit tests or initial `bind_app` border before the first
     /// tracked call), while still honoring `showAgentCursor`, `cursorNameLabel`, and
     /// `cursorWindowBorder`.
+    #[allow(clippy::too_many_arguments)]
     pub fn show_direct(
         &mut self,
         thread_id: Option<&ThreadId>,
+        run_id: Option<&str>,
         binding: OverlayTargetBinding,
         phase: AgentCursorPhase,
         point: Option<AgentCursorPoint>,
@@ -346,17 +523,19 @@ impl NativeOverlayBridge {
         if self.capturing > 0 || self.suppressed.is_some() {
             return None;
         }
-        let show_cursor = config.effective_enabled();
-        let show_border = config.cursor_window_border;
-        if !show_cursor && !show_border {
-            self.visible_on_helper = false;
-            return None;
-        }
-        // Only record direct state when no scoped owner is currently driving the overlay,
-        // so an unscoped bind/observe fallback never erases a live scoped cursor point.
-        if self.active.as_ref().is_none_or(|a| a.identity.is_none()) {
+        // Record direct target state BEFORE checking whether visuals are currently enabled so
+        // toggling `showAgentCursor` or `cursorWindowBorder` ON later redraws immediately without
+        // waiting for another app call (v1 agentCursorReports.ts:172-180,209-215).
+        let replace_active = self.active.as_ref().is_none_or(|a| {
+            a.identity.is_none()
+                || a.binding.window_id != binding.window_id
+                || thread_id.is_some_and(|t| a.thread_id != *t)
+                || run_id.is_some_and(|r| a.run_id.as_deref() != Some(r))
+        });
+        if replace_active {
             self.active = Some(ActiveOverlay {
                 thread_id: thread_id.cloned().unwrap_or_else(|| ThreadId::new("")),
+                run_id: run_id.map(str::to_owned),
                 target_id: format!("window:{}", binding.window_id),
                 binding: binding.clone(),
                 identity: None,
@@ -367,6 +546,12 @@ impl NativeOverlayBridge {
                 overlay_enabled: config.agent_cursor_enabled,
                 tool: tool.map(str::to_owned),
             });
+        }
+        let show_cursor = config.effective_enabled();
+        let show_border = config.cursor_window_border;
+        if !show_cursor && !show_border {
+            self.visible_on_helper = false;
+            return None;
         }
         let cmd = build_show_command(
             &binding,
@@ -550,31 +735,25 @@ fn is_hidden_phase(phase: &AgentCursorPhase) -> bool {
     matches!(phase, AgentCursorPhase::Hidden | AgentCursorPhase::Yielded)
 }
 
-fn accepts_owner(
-    previous: Option<&AcceptedOwner>,
+fn accepts_same_owner(
+    prev: &AcceptedOwner,
     incoming: &AgentCursorOwner,
     phase: &AgentCursorPhase,
     allow_same_sequence: bool,
 ) -> bool {
-    let Some(prev) = previous else {
-        return true;
-    };
-    if same_owner(&prev.identity, incoming) {
-        if incoming.generation != prev.identity.generation {
-            return incoming.generation > prev.identity.generation;
-        }
-        if prev.hidden {
-            // v1 CursorStateOrdering.ts:29-33: never revive a hidden/yielded cursor in the same
-            // generation, but still accept a newer-sequence terminal hide/yield.
-            return is_hidden_phase(phase) && incoming.sequence > prev.identity.sequence;
-        }
-        return if allow_same_sequence {
-            incoming.sequence >= prev.identity.sequence
-        } else {
-            incoming.sequence > prev.identity.sequence
-        };
+    if incoming.generation != prev.identity.generation {
+        return incoming.generation > prev.identity.generation;
     }
-    prev.hidden || incoming.generation > prev.identity.generation
+    if prev.hidden {
+        // v1 CursorStateOrdering.ts:29-33: never revive a hidden/yielded cursor in the same
+        // generation, but still accept a newer-sequence terminal hide/yield.
+        return is_hidden_phase(phase) && incoming.sequence > prev.identity.sequence;
+    }
+    if allow_same_sequence {
+        incoming.sequence >= prev.identity.sequence
+    } else {
+        incoming.sequence > prev.identity.sequence
+    }
 }
 
 pub fn phase_str(phase: &AgentCursorPhase) -> &'static str {
