@@ -179,8 +179,12 @@ async fn unreachable_remotes_dial_four_at_a_time_and_back_off() {
     assert!(gate.max_in_flight() <= 4, "{}", gate.max_in_flight());
     for (_, stats, _, _) in &links {
         let s = stats.lock().unwrap().clone();
+        // The newest dial may still be opening at the 120 s mark (each fake open takes 300 ms), so it has no
+        // failed_ms yet; every earlier dial has failed and none ever connected.
+        let (newest, earlier) = s.history.split_last().expect("at least one dial");
+        assert!(newest.connected_ms.is_none());
         assert!(
-            s.history
+            earlier
                 .iter()
                 .all(|d| d.connected_ms.is_none() && d.failed_ms.is_some())
         );
