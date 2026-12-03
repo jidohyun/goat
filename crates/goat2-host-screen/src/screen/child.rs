@@ -919,19 +919,7 @@ impl ScreenChild {
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
             #[cfg(unix)]
-            {
-                command.process_group(0);
-                // SAFETY: setpriority is async-signal-safe and touches only the child process.
-                unsafe {
-                    command.pre_exec(|| {
-                        let current = libc::getpriority(libc::PRIO_PROCESS, 0);
-                        if libc::setpriority(libc::PRIO_PROCESS, 0, (current + 10).min(19)) == -1 {
-                            return Err(io::Error::last_os_error());
-                        }
-                        Ok(())
-                    });
-                }
-            }
+            command.process_group(0);
             // A freshly installed executable can briefly be held open by another fork. Match the
             // host's Git spawn retry; every error other than ETXTBSY is returned immediately.
             let mut child = tokio::select! {
@@ -952,6 +940,11 @@ impl ScreenChild {
                 output,
             }
         };
+        #[cfg(unix)]
+        if let Err(error) = session.lower_priority() {
+            session.kill().await;
+            return Err(error.into());
+        }
         #[cfg(windows)]
         let mut session = {
             if cancel.as_ref().is_some_and(|c| *c.borrow()) {
@@ -1001,6 +994,42 @@ impl ScreenChild {
                 Err(ChildError::Deadline)
             }
         }
+    }
+
+    /// Lowers the child 10 nice levels below the spawning thread (capped at 19); the processes it
+    /// starts later inherit that. Done from the host right after the spawn: a `pre_exec` hook
+    /// would make std fork and exec instead of `posix_spawn`, and on macOS a fork while another
+    /// host thread is inside a libSystem once-initializer (libnotify, reached through
+    /// `getpwuid_r` and name lookups) aborts the forked child in `_notify_fork_child` before
+    /// exec (docs/backlog/P1.md; the engine crates' `process.rs` made the same change).
+    ///
+    /// Not atomic with the spawn: macOS applies the value to the whole process, but on Linux the
+    /// nice value is per thread, so a thread the child creates in the microseconds before this
+    /// call keeps the host's priority. Accepted, as in the engine crates. A child that already
+    /// exited (ESRCH) has nothing to lower; the handshake reports it. Any other failure ends the
+    /// child and fails the spawn, as the hook did.
+    #[cfg(unix)]
+    fn lower_priority(&self) -> io::Result<()> {
+        let Some(pid) = self.child.id() else {
+            return Ok(());
+        };
+        // SAFETY: plain syscalls; getpriority reads this thread's priority (the child inherited
+        // it), setpriority lowers our own just-spawned child, which is always permitted.
+        let lowered = unsafe {
+            let current = libc::getpriority(libc::PRIO_PROCESS, 0);
+            libc::setpriority(
+                libc::PRIO_PROCESS,
+                pid as libc::id_t,
+                (current + 10).min(19),
+            )
+        };
+        if lowered == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub async fn kill(&mut self) {
@@ -2733,6 +2762,91 @@ mod receipt_tests {
     }
 }
 
+/// How the screen child is started, on every Unix (the `tests` module below runs on Linux only).
+#[cfg(all(test, unix))]
+mod spawn_tests {
+    use super::ScreenChild;
+    use std::cell::Cell;
+    use std::sync::Once;
+
+    thread_local! {
+        static FORKS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    extern "C" fn count_fork() {
+        FORKS.with(|forks| forks.set(forks.get() + 1));
+    }
+
+    /// How many times this thread has called `fork` since the counter was installed.
+    /// `pthread_atfork`'s prepare handler runs in the thread that forks, before the fork;
+    /// `posix_spawn` runs no handler (macOS: one syscall; glibc: a `CLONE_VFORK` clone that
+    /// skips them). std forks instead of using `posix_spawn` when a `pre_exec` hook is set.
+    fn forks_on_this_thread() -> u64 {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            let prepare: unsafe extern "C" fn() = count_fork;
+            // SAFETY: the handler only bumps a const-initialized thread local without a destructor.
+            assert_eq!(
+                unsafe { libc::pthread_atfork(Some(prepare), None, None) },
+                0
+            );
+        });
+        FORKS.with(Cell::get)
+    }
+
+    /// std starts the helper with `posix_spawn` (no `pre_exec` hook: one forces fork+exec, and
+    /// on macOS a fork can abort the child in `_notify_fork_child`; docs/backlog/P1.md), and the
+    /// helper still leads its own process group, runs 10 nice levels below the host and gets
+    /// piped stdin/stdout, /dev/null stderr and none of the host's close-on-exec files.
+    #[tokio::test]
+    async fn helper_starts_without_fork_in_its_own_group_at_lower_priority() {
+        let helper = crate::screen::test_support::ensure_helper();
+        // Opened close-on-exec by std, before the spawn: the child must not hold it.
+        let held = tempfile::NamedTempFile::new().unwrap();
+        // SAFETY: reads the priority of this thread, which the child inherits.
+        let host = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let forks_before = forks_on_this_thread();
+        let mut child = ScreenChild::spawn(&helper).await.unwrap();
+        let forks = forks_on_this_thread() - forks_before;
+        let pid = child.child.id().unwrap() as libc::pid_t;
+        // SAFETY: querying the live child does not change process state.
+        let (group, priority) = unsafe {
+            (
+                libc::getpgid(pid),
+                libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t),
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let (stdio, open) = {
+            let target = |entry: std::path::PathBuf| {
+                std::fs::read_link(entry).map_or_else(
+                    |error| format!("unreadable: {error}"),
+                    |path| path.to_string_lossy().into_owned(),
+                )
+            };
+            let fds = std::path::PathBuf::from(format!("/proc/{pid}/fd"));
+            let stdio = ["0", "1", "2"].map(|fd| target(fds.join(fd)));
+            let open: Vec<String> = std::fs::read_dir(&fds)
+                .unwrap()
+                .map(|entry| target(entry.unwrap().path()))
+                .collect();
+            (stdio, open)
+        };
+        child.kill().await;
+        assert_eq!(forks, 0, "std forked to start the screen child");
+        assert_eq!(group, pid, "the child leads its own process group");
+        assert_eq!(priority, (host + 10).min(19), "host priority was {host}");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(stdio[0].starts_with("pipe:"), "stdin: {}", stdio[0]);
+            assert!(stdio[1].starts_with("pipe:"), "stdout: {}", stdio[1]);
+            assert_eq!(stdio[2], "/dev/null", "stderr");
+            let held = held.path().to_string_lossy().into_owned();
+            assert!(!open.contains(&held), "the child inherited a host file");
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -3081,24 +3195,6 @@ read reply
             result["value"],
             json!({"code":"computer_use_unavailable", "nextStep":"Computer use is not available on this device yet", "nothingSent":true})
         );
-    }
-
-    #[tokio::test]
-    async fn helper_has_own_process_group_and_lower_priority() {
-        let mut child = ScreenChild::spawn(&crate::screen::test_support::ensure_helper())
-            .await
-            .unwrap();
-        let pid = child.child.id().unwrap() as libc::pid_t;
-        // SAFETY: querying the live child does not change process state.
-        let (group, priority) = unsafe {
-            (
-                libc::getpgid(pid),
-                libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t),
-            )
-        };
-        child.kill().await;
-        assert_eq!(group, pid);
-        assert!(priority >= 10, "priority was {priority}");
     }
 
     /// The engine sees the cell's lowered limits, and a reply larger than the return limit is
