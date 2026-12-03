@@ -5,6 +5,8 @@ on:
     branches:
       - goat2
       - main
+      # TEMPORARY (lane goat2_speed_ci_nextest): branch CI runs for the nextest measurement; removed before READY.
+      - goat2_speed_ci_nextest
   pull_request:
     branches:
       - goat2
@@ -85,6 +87,12 @@ jobs:
       - name: Remove toolchains other than the pinned 1.95
         run: rustup toolchain list | awk '{print $1}' | grep -v '^1\.95' | xargs -r -n1 rustup toolchain uninstall
 
+      # cargo-nextest runs the shard's tests (scripts/ci-rust-tests.sh). install-action downloads the release binary
+      # and checks it against the SHA-256 in its own manifest; action pinned by commit, nextest by version.
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest@0.9.152
+
       # One dependency cache per shard: each shard builds a different set of test targets.
       - uses: Swatinem/rust-cache@v2
         with:
@@ -113,9 +121,19 @@ jobs:
       - name: Build screen-cell helper for host tests
         run: cargo build --locked -p goat2-screen-cell
 
-      # --no-fail-fast inside: every failing test binary shows up in one run (any failure still fails the job).
+      # nextest with --no-fail-fast, then cargo test --doc where doc tests ran before: every failure shows up in one
+      # run, and any failing test or doc test fails the job. The step summary lists failures and the slowest tests.
       - name: Run Rust tests (${{ matrix.shard }})
         run: scripts/ci-rust-tests.sh "${{ matrix.shard }}"
+
+      - name: Upload JUnit report (${{ matrix.shard }})
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-junit-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
 
   rust:
     name: Rust

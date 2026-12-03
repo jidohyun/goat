@@ -1,0 +1,19 @@
+# cargo-nextest settings (https://nexte.st/docs/configuration/). Local runs use the default profile; CI's Rust test
+# shards run `cargo nextest run --profile ci` through scripts/ci-rust-tests.sh. nextest runs every test in its own
+# process and the tests of all selected binaries in parallel; it does not run doc tests (the script runs
+# `cargo test --doc` for those).
+
+[profile.ci]
+# Every failing test shows up in one run. No retries: a flaky test stays red, as it was under cargo test.
+fail-fast = false
+retries = 0
+# The log lists failing and slow tests (>= 60 s), not every passing one; failures print when they happen and again
+# in the final summary.
+status-level = "slow"
+final-status-level = "slow"
+failure-output = "immediate-final"
+success-output = "never"
+
+[profile.ci.junit]
+# target/nextest/ci/junit.xml: read for the job's step summary and uploaded as an artifact.
+path = "junit.xml"
