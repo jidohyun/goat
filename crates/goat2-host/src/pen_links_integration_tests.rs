@@ -412,6 +412,7 @@ async fn remote_ui_start_holds_cards_and_restores_and_expires_hold() {
             mode: None,
             workspace_strategy: None,
             project_id: None,
+            context_records: None,
         })
         .await
         .expect("remote UI start succeeds");
