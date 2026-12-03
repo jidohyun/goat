@@ -1155,7 +1155,9 @@ impl Host {
         // a duplicate/racy async `set_agent_cursor_enabled` task from the `overlay_only` sink.
         let cursor_phases = cursor.phases();
         if let Some(engine) = &app_engine {
-            engine.set_cursor_phases(cursor_phases.clone());
+            engine
+                .clone()
+                .attach_cursor_hub(&cursor, cursor_phases.clone());
         }
         let checkpoints = crate::checkpoint::CheckpointService::new(opts.data_dir.clone());
         let forge = crate::forge::host::ForgeHost::open(

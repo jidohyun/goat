@@ -26,6 +26,7 @@ pub mod js;
 pub mod lease_messages;
 pub mod leases;
 pub mod manifest;
+pub mod overlay;
 pub mod permissions;
 pub mod pin;
 pub mod private_mode;
