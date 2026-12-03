@@ -686,7 +686,10 @@ async fn e2e_set_enabled_toggles_overlay_only_while_ws_subscriber_keeps_normal_p
     assert_eq!(off_no_border[0]["op"], json!("hide"));
     assert_eq!(off_no_border[0]["reason"], json!("idle"));
     assert_eq!(off_no_border[0]["overlayOnly"], json!(true));
-    assert_eq!(off_no_border[0]["identity"]["sequence"], json!(3));
+    assert!(
+        off_no_border[0].get("identity").is_none(),
+        "visuals-off overlayOnly hide must be unscoped (v1 agentCursorReports.ts:174,209)"
+    );
 
     h.phases
         .pointed(&target, AgentCursorPoint { fx: 0.25, fy: 0.85 }, true);
@@ -1020,7 +1023,7 @@ fn e2e_settings_matrix_produces_exact_overlay_order_json_fields() {
         assert_eq!(cmd["overlayOnly"], json!(true));
     }
 
-    // Both showAgentCursor=false and cursorWindowBorder=false -> emits overlayOnly hide.
+    // Both showAgentCursor=false and cursorWindowBorder=false -> emits unscoped overlayOnly hide.
     h.update_config(|c| {
         c.show_agent_cursor = false;
         c.cursor_window_border = false;
@@ -1030,7 +1033,7 @@ fn e2e_settings_matrix_produces_exact_overlay_order_json_fields() {
     assert_eq!(hidden[0]["op"], json!("hide"));
     assert_eq!(hidden[0]["reason"], json!("idle"));
     assert_eq!(hidden[0]["overlayOnly"], json!(true));
-    assert_eq!(hidden[0]["identity"], expected_identity);
+    assert!(hidden[0].get("identity").is_none());
 }
 
 #[test]
@@ -1202,4 +1205,242 @@ fn show_direct_visuals_off_redraws_when_border_enabled_and_unbind_run_hides() {
         .expect("unbind_run emits hide for bind-only run");
     assert_eq!(hide, json!({"op": "hide", "reason": "idle"}));
     assert!(bridge.unbind_run("run-bind").is_none());
+}
+
+#[test]
+fn cross_run_disable_unscoped_hide_and_bind_never_desyncs_scoped_owner() {
+    let mut bridge = NativeOverlayBridge::new();
+    let cfg_no_border = HostCursorConfig {
+        show_agent_cursor: true,
+        cursor_window_border: false,
+        ..HostCursorConfig::default()
+    };
+    bridge.bind_target(
+        ThreadId::new("t1"),
+        "win:7",
+        binding(7, "com.apple.TextEdit", "TextEdit"),
+    );
+    bridge.bind_target(
+        ThreadId::new("t2"),
+        "win:8",
+        binding(8, "com.apple.Notes", "Notes"),
+    );
+
+    let make = |thread: &str,
+                run: &str,
+                target: &str,
+                generation: u64,
+                sequence: u64,
+                phase: AgentCursorPhase,
+                point: Option<(f64, f64)>,
+                overlay_enabled: bool,
+                overlay_only: bool| CursorPhaseEvent {
+        thread_id: ThreadId::new(thread),
+        snapshot: AgentCursorSnapshot {
+            identity: AgentCursorOwner {
+                environment_id: thread.into(),
+                run_id: RunId::new(run),
+                turn_id: "turn-1".into(),
+                target_id: target.into(),
+                generation,
+                sequence,
+            },
+            phase,
+            point: point.map(|(fx, fy)| AgentCursorPoint { fx, fy }),
+            label: None,
+            needs_you: None,
+        },
+        hide_reason: None,
+        overlay_enabled,
+        overlay_only,
+    };
+
+    // 1. Run A is shown with cursorWindowBorder=false.
+    let show_a = bridge
+        .on_cursor_event(
+            &make(
+                "t1",
+                "run-a",
+                "win:7",
+                1,
+                1,
+                AgentCursorPhase::Acting,
+                Some((0.3, 0.4)),
+                true,
+                false,
+            ),
+            &cfg_no_border,
+        )
+        .expect("Run A show");
+    assert_eq!(show_a["windowId"], json!(7));
+
+    // 2. Run B toggles setEnabled(false): MUST emit unscoped overlayOnly idle hide (not a
+    //    B-scoped hide that Swift would ignore while displaying A) and keep A as active owner.
+    let hide_from_b = bridge
+        .on_cursor_event(
+            &make(
+                "t2",
+                "run-b",
+                "win:8",
+                1,
+                1,
+                AgentCursorPhase::Acting,
+                Some((0.7, 0.8)),
+                false,
+                true,
+            ),
+            &cfg_no_border,
+        )
+        .expect("unscoped overlayOnly hide");
+    assert_eq!(
+        hide_from_b,
+        json!({"op": "hide", "reason": "idle", "overlayOnly": true})
+    );
+
+    // 3. Re-enabling restores Run A (still active owner) cleanly.
+    let restored_a = bridge
+        .on_cursor_event(
+            &make(
+                "t2",
+                "run-b",
+                "win:8",
+                1,
+                1,
+                AgentCursorPhase::Acting,
+                Some((0.7, 0.8)),
+                true,
+                true,
+            ),
+            &cfg_no_border,
+        )
+        .expect("Run A restored");
+    assert_eq!(restored_a["op"], json!("show"));
+    assert_eq!(restored_a["windowId"], json!(7));
+    assert_eq!(restored_a["identity"]["runId"], json!("run-a"));
+
+    // 4. Unscoped show_direct from Run B bind_app while scoped Run A is active MUST NOT overwrite
+    //    Run A or emit an unscoped show that Swift would reject.
+    assert!(
+        bridge
+            .show_direct(
+                Some(&ThreadId::new("t2")),
+                Some("run-b"),
+                binding(8, "com.apple.Notes", "Notes"),
+                AgentCursorPhase::Thinking,
+                None,
+                None,
+                &HostCursorConfig::default(),
+            )
+            .is_none()
+    );
+    assert!(bridge.has_scoped_active());
+
+    // 5. Finishing Run A still emits scoped hide for Run A cleanly.
+    let hide_a = bridge
+        .on_cursor_event(
+            &make(
+                "t1",
+                "run-a",
+                "win:7",
+                1,
+                2,
+                AgentCursorPhase::Hidden,
+                None,
+                true,
+                false,
+            ),
+            &cfg_no_border,
+        )
+        .expect("Run A scoped hide still emitted");
+    assert_eq!(hide_a["op"], json!("hide"));
+    assert_eq!(hide_a["identity"]["runId"], json!("run-a"));
+    assert!(!bridge.has_scoped_active());
+}
+
+#[test]
+fn ending_newer_target_in_same_turn_does_not_reopen_gate_for_older_target() {
+    let mut bridge = NativeOverlayBridge::new();
+    let cfg = HostCursorConfig::default();
+    bridge.bind_target(
+        ThreadId::new("t1"),
+        "win:7",
+        binding(7, "com.apple.TextEdit", "TextEdit"),
+    );
+    bridge.bind_target(
+        ThreadId::new("t1"),
+        "win:8",
+        binding(8, "com.apple.Notes", "Notes"),
+    );
+
+    // Same turn: A (gen 1) -> B (gen 2) -> terminal hide B (gen 2).
+    assert!(
+        bridge
+            .on_cursor_event(
+                &event(
+                    "t1",
+                    "win:7",
+                    1,
+                    1,
+                    AgentCursorPhase::Acting,
+                    Some((0.2, 0.2))
+                ),
+                &cfg,
+            )
+            .is_some()
+    );
+    assert!(
+        bridge
+            .on_cursor_event(
+                &event(
+                    "t1",
+                    "win:8",
+                    2,
+                    1,
+                    AgentCursorPhase::Acting,
+                    Some((0.8, 0.8))
+                ),
+                &cfg,
+            )
+            .is_some()
+    );
+    assert!(
+        bridge
+            .on_cursor_event(
+                &event("t1", "win:8", 2, 2, AgentCursorPhase::Hidden, None),
+                &cfg,
+            )
+            .is_some()
+    );
+
+    // Replayed same-sequence overlayOnly event for A (gen 1) MUST be rejected.
+    let mut replay_a = event(
+        "t1",
+        "win:7",
+        1,
+        1,
+        AgentCursorPhase::Acting,
+        Some((0.2, 0.2)),
+    );
+    replay_a.overlay_only = true;
+    assert!(
+        bridge.on_cursor_event(&replay_a, &cfg).is_none(),
+        "ending B (gen 2) must not reopen same-turn gate for stale A (gen 1) replay"
+    );
+
+    // Fresh switch back to A at gen 3 MUST succeed.
+    let fresh_a = bridge
+        .on_cursor_event(
+            &event(
+                "t1",
+                "win:7",
+                3,
+                1,
+                AgentCursorPhase::Acting,
+                Some((0.5, 0.5)),
+            ),
+            &cfg,
+        )
+        .expect("fresh A at gen 3 accepted");
+    assert_eq!(fresh_a["windowId"], json!(7));
+    assert_eq!(fresh_a["identity"]["generation"], json!(3));
 }

@@ -317,6 +317,7 @@ struct OverlayCommandReducer {
   private var owners: [OverlayCursorOwnerKey: OverlayCursorOrdering.AcceptedState] = [:]
   private var ownerOrder: [OverlayCursorOwnerKey] = []
   private var turnActive: [OverlayCursorTurnKey: TurnRecord] = [:]
+  private var turnOrder: [OverlayCursorTurnKey] = []
   private var activeOwner: OverlayCursorOwnerKey?
   private var allowRestoreSameSequence = false
 
@@ -329,6 +330,7 @@ struct OverlayCommandReducer {
     owners.removeAll()
     ownerOrder.removeAll()
     turnActive.removeAll()
+    turnOrder.removeAll()
     activeOwner = nil
     allowRestoreSameSequence = false
   }
@@ -356,9 +358,13 @@ struct OverlayCommandReducer {
     }
     let turnKey = identity.turnKey
     if let turn = turnActive[turnKey], turn.targetId != identity.targetId {
-      // Different target within the SAME turn (A -> B -> A): only take over if the prior target
-      // is down or this target has a strictly higher generation.
-      guard turn.hidden || identity.generation > turn.generation else {
+      // Different target within the SAME turn (A -> B -> A): any strictly older generation
+      // (< turn.generation) is always stale even after the newer target ends (e.g. a replayed
+      // overlayOnly event for A after B is evicted). Equal generation cannot overtake a live target.
+      guard
+        identity.generation > turn.generation
+          || (identity.generation == turn.generation && turn.hidden)
+      else {
         return false
       }
     }
@@ -376,10 +382,19 @@ struct OverlayCommandReducer {
       ownerOrder.remove(at: idx)
     }
     ownerOrder.append(ownerKey)
+
+    if setActiveOnScreen {
+      activeOwner = ownerKey
+    } else if hidden && activeOwner == ownerKey {
+      activeOwner = nil
+    }
+
     while ownerOrder.count > Self.maxTrackedOwners {
-      let evicted = ownerOrder.removeFirst()
-      if evicted != activeOwner {
+      if let idx = ownerOrder.firstIndex(where: { $0 != activeOwner }) {
+        let evicted = ownerOrder.remove(at: idx)
         owners.removeValue(forKey: evicted)
+      } else {
+        break
       }
     }
 
@@ -387,17 +402,24 @@ struct OverlayCommandReducer {
     let prevTurn = turnActive[turnKey]
     if prevTurn == nil
       || prevTurn!.targetId == identity.targetId
-      || prevTurn!.hidden
       || identity.generation > prevTurn!.generation
+      || (identity.generation == prevTurn!.generation && prevTurn!.hidden)
     {
       turnActive[turnKey] = TurnRecord(
         targetId: identity.targetId, generation: identity.generation, hidden: hidden)
-    }
-
-    if setActiveOnScreen {
-      activeOwner = ownerKey
-    } else if hidden && activeOwner == ownerKey {
-      activeOwner = nil
+      if let idx = turnOrder.firstIndex(of: turnKey) {
+        turnOrder.remove(at: idx)
+      }
+      turnOrder.append(turnKey)
+      let activeTurnKey = activeOwner.flatMap { owners[$0]?.identity.turnKey }
+      while turnOrder.count > Self.maxTrackedOwners {
+        if let idx = turnOrder.firstIndex(where: { $0 != activeTurnKey }) {
+          let evicted = turnOrder.remove(at: idx)
+          turnActive.removeValue(forKey: evicted)
+        } else {
+          break
+        }
+      }
     }
   }
 
@@ -546,11 +568,13 @@ struct OverlayCommandReducer {
       // Another live run owns the visible panel: record this owner's tombstone without hiding it.
       return .ignore
     }
-    // Unscoped host hide (e.g. emergency stop, human_input, screen_locked, or bind-only cleanup):
-    // hide the panel immediately and mark active turns down so a resumed target draws cleanly
-    // while preserving per-owner tombstones.
-    for (k, rec) in turnActive {
-      turnActive[k] = TurnRecord(targetId: rec.targetId, generation: rec.generation, hidden: true)
+    // Unscoped host hide:
+    // - Safety hides (`human_input`, `screen_locked`, or `nil` emergency stop) reset turn gates
+    //   so a resumed session draws cleanly while preserving per-owner tombstones.
+    // - Bind-only/cleanup `idle` hides clear `activeOwner` without reopening superseded turn gates.
+    if reason == nil || reason == "human_input" || reason == "screen_locked" {
+      turnActive.removeAll()
+      turnOrder.removeAll()
     }
     activeOwner = nil
     allowRestoreSameSequence = false

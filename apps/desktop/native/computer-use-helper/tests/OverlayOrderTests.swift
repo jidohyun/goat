@@ -686,11 +686,75 @@ struct OverlayOrderTests {
         "identity": runOwner("run-X", target: "win:10", gen: 1, seq: 2),
         "point": ["fx": 0.4, "fy": 0.4],
       ])
+      // Terminal hide for B (gen 2) MUST NOT reopen the turn gate for stale A (gen 1), even on
+      // a same-sequence overlayOnly replay; only a new target switch at gen 3 may draw A again.
+      let endB = sameTurnReducer.apply([
+        "op": "hide",
+        "identity": runOwner("run-X", target: "win:20", gen: 2, seq: 2),
+        "phase": "hidden",
+        "reason": "idle",
+      ])
+      let staleReplayAAfterBEnded = sameTurnReducer.apply([
+        "op": "show",
+        "windowId": 10,
+        "phase": "acting",
+        "identity": runOwner("run-X", target: "win:10", gen: 1, seq: 1),
+        "point": ["fx": 0.2, "fy": 0.2],
+        "overlayOnly": true,
+      ])
+      let freshSwitchBackToA = sameTurnReducer.apply([
+        "op": "show",
+        "windowId": 10,
+        "phase": "acting",
+        "identity": runOwner("run-X", target: "win:10", gen: 3, seq: 1),
+        "point": ["fx": 0.5, "fy": 0.5],
+      ])
       var switchedOk = false
+      var freshAOk = false
       if case let .show(p) = switchedToB, p.windowId == 20 { switchedOk = true }
+      if case let .show(p) = freshSwitchBackToA, p.windowId == 10 { freshAOk = true }
       check(
-        "same-turn target switch A(gen 1) -> B(gen 2) drops late gen-1 reports for A",
-        switchedOk && lateSameTurnA == .ignore)
+        "same-turn target switch A (gen 1) -> B (gen 2) -> end B keeps rejecting stale A (gen 1) overlayOnly replay and accepts fresh A (gen 3)",
+        switchedOk
+          && lateSameTurnA == .ignore
+          && endB == .hide(reason: "idle")
+          && staleReplayAAfterBEnded == .ignore
+          && freshAOk)
+
+      // 10. Unscoped overlayOnly hide (from shared setEnabled(false) when border is off) hides
+      //     whichever scoped run is visible without poisoning its tombstone, and restores cleanly.
+      var crossRunDisable = OverlayCommandReducer()
+      _ = crossRunDisable.apply([
+        "op": "show",
+        "windowId": 10,
+        "phase": "acting",
+        "identity": runOwner("run-A", target: "win:10", gen: 1, seq: 1),
+        "point": ["fx": 0.2, "fy": 0.2],
+        "showCursor": true,
+        "showBorder": false,
+      ])
+      let unscopedDisableHide = crossRunDisable.apply([
+        "op": "hide",
+        "reason": "idle",
+        "overlayOnly": true,
+      ])
+      let restoreRunAAfterDisable = crossRunDisable.apply([
+        "op": "show",
+        "windowId": 10,
+        "phase": "acting",
+        "identity": runOwner("run-A", target: "win:10", gen: 1, seq: 1),
+        "point": ["fx": 0.2, "fy": 0.2],
+        "showCursor": true,
+        "showBorder": false,
+        "overlayOnly": true,
+      ])
+      var restoredAOk = false
+      if case let .show(p) = restoreRunAAfterDisable, p.windowId == 10, p.cursorVisible {
+        restoredAOk = true
+      }
+      check(
+        "unscoped overlayOnly hide hides active scoped run A and allows same-sequence restore",
+        unscopedDisableHide == .hide(reason: "idle") && restoredAOk)
     }
 
     // Layout & motion helpers (v1 Overlay.swift:85,286,290).

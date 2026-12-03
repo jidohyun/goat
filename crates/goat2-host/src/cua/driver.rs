@@ -586,20 +586,29 @@ pub struct PendingOverlayWait {
 impl PendingOverlayWait {
     pub async fn wait(mut self, timeout: Duration) -> OverlayHideOutcome {
         if let Some(outcome) = self.immediate.take() {
+            self.seq = 0;
             return outcome;
         }
         let Some(rx) = self.rx.take() else {
+            self.seq = 0;
             return OverlayHideOutcome::NoChannel;
         };
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(OverlayAck { ok: true, .. })) => OverlayHideOutcome::Confirmed,
-            Ok(Ok(OverlayAck { ok: false, reason })) => OverlayHideOutcome::Unconfirmed(reason),
-            Ok(Err(_)) => OverlayHideOutcome::ChannelClosed,
+            Ok(Ok(OverlayAck { ok: true, .. })) => {
+                self.seq = 0;
+                OverlayHideOutcome::Confirmed
+            }
+            Ok(Ok(OverlayAck { ok: false, reason })) => {
+                self.seq = 0;
+                OverlayHideOutcome::Unconfirmed(reason)
+            }
+            Ok(Err(_)) => {
+                self.seq = 0;
+                OverlayHideOutcome::ChannelClosed
+            }
             Err(_) => {
-                self.acks
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&self.seq);
+                // Drop removes `self.seq` from `self.acks` both on timeout and if `wait()` is
+                // cancelled mid-await.
                 OverlayHideOutcome::TimedOut
             }
         }
@@ -608,7 +617,7 @@ impl PendingOverlayWait {
 
 impl Drop for PendingOverlayWait {
     fn drop(&mut self) {
-        if self.rx.is_some() && self.seq > 0 {
+        if self.seq > 0 {
             self.acks
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

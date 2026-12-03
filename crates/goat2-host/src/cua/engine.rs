@@ -2134,7 +2134,7 @@ impl CuaAppEngine {
         );
         if let Some(cmd) = cmd {
             driver.send_overlay(cmd);
-        } else if !bridge.is_capturing() {
+        } else if !bridge.is_capturing() && !bridge.has_scoped_active() {
             driver.send_overlay(json!({"op": "hide", "reason": "idle", "overlayOnly": true}));
         }
     }

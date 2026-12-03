@@ -126,9 +126,10 @@ pub struct NativeOverlayBridge {
     /// each other and earlier tombstones are never lost when another run takes over.
     owners: HashMap<OwnerKey, AcceptedOwner>,
     owner_order: VecDeque<OwnerKey>,
-    /// Per-turn active target/generation so same-turn A -> B -> A switches still drop stale
-    /// generation reports from an earlier target.
+    /// Per-turn active target/generation (bounded LRU) so same-turn A -> B -> A switches still
+    /// drop stale generation reports from an earlier target even after the newer target ends.
     turn_active: HashMap<TurnKey, TurnRecord>,
+    turn_order: VecDeque<TurnKey>,
     /// Last active desktop overlay state (for settings toggles and post-capture restore).
     active: Option<ActiveOverlay>,
     /// Number of in-flight captures requiring the overlay to remain off-screen.
@@ -245,6 +246,7 @@ impl NativeOverlayBridge {
         self.owners.clear();
         self.owner_order.clear();
         self.turn_active.clear();
+        self.turn_order.clear();
         self.active = None;
         self.capturing = 0;
         self.visible_on_helper = false;
@@ -265,10 +267,16 @@ impl NativeOverlayBridge {
         let turn_key = TurnKey::from_owner(identity);
         if let Some(turn) = self.turn_active.get(&turn_key)
             && turn.target_id != identity.target_id
-            && !turn.hidden
-            && identity.generation <= turn.generation
         {
-            return false;
+            // Different target within the SAME turn (A -> B -> A): any strictly older generation
+            // (< turn.generation) is always stale even after the newer target ends (e.g. a
+            // replayed same-sequence overlayOnly event for A after B is evicted). Equal generation
+            // cannot overtake a live target.
+            let allowed = identity.generation > turn.generation
+                || (identity.generation == turn.generation && turn.hidden);
+            if !allowed {
+                return false;
+            }
         }
         true
     }
@@ -292,27 +300,55 @@ impl NativeOverlayBridge {
             .and_then(|a| a.identity.as_ref())
             .map(OwnerKey::from_owner);
         while self.owner_order.len() > MAX_TRACKED_OWNERS {
-            if let Some(evicted) = self.owner_order.pop_front()
-                && active_key.as_ref() != Some(&evicted)
+            if let Some(pos) = self
+                .owner_order
+                .iter()
+                .position(|k| active_key.as_ref() != Some(k))
             {
-                self.owners.remove(&evicted);
+                if let Some(evicted) = self.owner_order.remove(pos) {
+                    self.owners.remove(&evicted);
+                }
+            } else {
+                break;
             }
         }
         let turn_key = TurnKey::from_owner(identity);
         let update_turn = self.turn_active.get(&turn_key).is_none_or(|prev| {
             prev.target_id == identity.target_id
-                || prev.hidden
                 || identity.generation > prev.generation
+                || (identity.generation == prev.generation && prev.hidden)
         });
         if update_turn {
             self.turn_active.insert(
-                turn_key,
+                turn_key.clone(),
                 TurnRecord {
                     target_id: identity.target_id.clone(),
                     generation: identity.generation,
                     hidden,
                 },
             );
+            if let Some(pos) = self.turn_order.iter().position(|k| k == &turn_key) {
+                self.turn_order.remove(pos);
+            }
+            self.turn_order.push_back(turn_key);
+            let active_turn_key = self
+                .active
+                .as_ref()
+                .and_then(|a| a.identity.as_ref())
+                .map(TurnKey::from_owner);
+            while self.turn_order.len() > MAX_TRACKED_OWNERS {
+                if let Some(pos) = self
+                    .turn_order
+                    .iter()
+                    .position(|k| active_turn_key.as_ref() != Some(k))
+                {
+                    if let Some(evicted) = self.turn_order.remove(pos) {
+                        self.turn_active.remove(&evicted);
+                    }
+                } else {
+                    break;
+                }
+            }
         }
     }
 
@@ -394,20 +430,36 @@ impl NativeOverlayBridge {
             _ => None,
         };
 
+        // When another run toggles `screen.cursor.setEnabled(false|true)` (`overlay_only: true`),
+        // update the currently visible owner's shared `overlay_enabled` flag without switching the
+        // displayed window/owner away from the active run, so hiding/restoring targets the panel
+        // actually on screen (v1 agentCursorReports.ts:174-175,209-214).
+        let is_other_run_overlay_toggle = event.overlay_only
+            && self.active.as_ref().is_some_and(|a| {
+                a.identity
+                    .as_ref()
+                    .is_some_and(|active_id| !same_owner(active_id, identity))
+            });
         self.record_scoped(identity, false);
-        self.active = Some(ActiveOverlay {
-            thread_id: event.thread_id.clone(),
-            run_id: Some(identity.run_id.as_str().to_owned()),
-            target_id: target_id.clone(),
-            binding,
-            identity: Some(identity.clone()),
-            phase: phase.clone(),
-            point: carried_point,
-            label: event.snapshot.label.clone(),
-            needs_you: event.snapshot.needs_you == Some(true),
-            overlay_enabled: event.overlay_enabled,
-            tool,
-        });
+        if is_other_run_overlay_toggle {
+            if let Some(active) = self.active.as_mut() {
+                active.overlay_enabled = event.overlay_enabled;
+            }
+        } else {
+            self.active = Some(ActiveOverlay {
+                thread_id: event.thread_id.clone(),
+                run_id: Some(identity.run_id.as_str().to_owned()),
+                target_id: target_id.clone(),
+                binding,
+                identity: Some(identity.clone()),
+                phase: phase.clone(),
+                point: carried_point,
+                label: event.snapshot.label.clone(),
+                needs_you: event.snapshot.needs_you == Some(true),
+                overlay_enabled: event.overlay_enabled,
+                tool,
+            });
+        }
 
         if self.capturing > 0 || self.suppressed.is_some() {
             return None;
@@ -484,9 +536,8 @@ impl NativeOverlayBridge {
     /// the bridge (the engine gates `show` dynamically against its live atomic/pause flags).
     pub fn clear_active_for_suppression(&mut self) {
         self.active = None;
-        for turn in self.turn_active.values_mut() {
-            turn.hidden = true;
-        }
+        self.turn_active.clear();
+        self.turn_order.clear();
         self.visible_on_helper = false;
     }
 
@@ -496,9 +547,8 @@ impl NativeOverlayBridge {
         self.suppressed = suppression;
         if let Some(sup) = suppression {
             self.active = None;
-            for turn in self.turn_active.values_mut() {
-                turn.hidden = true;
-            }
+            self.turn_active.clear();
+            self.turn_order.clear();
             self.visible_on_helper = false;
             return Some(json!({"op": "hide", "reason": sup.hide_reason()}));
         }
@@ -509,6 +559,9 @@ impl NativeOverlayBridge {
     /// not attached (e.g. standalone unit tests or initial `bind_app` border before the first
     /// tracked call), while still honoring `showAgentCursor`, `cursorNameLabel`, and
     /// `cursorWindowBorder`.
+    ///
+    /// Never overwrites or emits an unscoped `show` while a scoped owner is live, keeping Rust and
+    /// Swift `OverlayOrder` ownership invariants identical (v1 `CursorStateOrdering.ts:60-70`).
     #[allow(clippy::too_many_arguments)]
     pub fn show_direct(
         &mut self,
@@ -520,33 +573,25 @@ impl NativeOverlayBridge {
         tool: Option<&str>,
         config: &HostCursorConfig,
     ) -> Option<Value> {
-        if self.capturing > 0 || self.suppressed.is_some() {
+        if self.capturing > 0 || self.suppressed.is_some() || self.has_scoped_active() {
             return None;
         }
         // Record direct target state BEFORE checking whether visuals are currently enabled so
         // toggling `showAgentCursor` or `cursorWindowBorder` ON later redraws immediately without
         // waiting for another app call (v1 agentCursorReports.ts:172-180,209-215).
-        let replace_active = self.active.as_ref().is_none_or(|a| {
-            a.identity.is_none()
-                || a.binding.window_id != binding.window_id
-                || thread_id.is_some_and(|t| a.thread_id != *t)
-                || run_id.is_some_and(|r| a.run_id.as_deref() != Some(r))
+        self.active = Some(ActiveOverlay {
+            thread_id: thread_id.cloned().unwrap_or_else(|| ThreadId::new("")),
+            run_id: run_id.map(str::to_owned),
+            target_id: format!("window:{}", binding.window_id),
+            binding: binding.clone(),
+            identity: None,
+            phase: phase.clone(),
+            point,
+            label: None,
+            needs_you: false,
+            overlay_enabled: config.agent_cursor_enabled,
+            tool: tool.map(str::to_owned),
         });
-        if replace_active {
-            self.active = Some(ActiveOverlay {
-                thread_id: thread_id.cloned().unwrap_or_else(|| ThreadId::new("")),
-                run_id: run_id.map(str::to_owned),
-                target_id: format!("window:{}", binding.window_id),
-                binding: binding.clone(),
-                identity: None,
-                phase: phase.clone(),
-                point,
-                label: None,
-                needs_you: false,
-                overlay_enabled: config.agent_cursor_enabled,
-                tool: tool.map(str::to_owned),
-            });
-        }
         let show_cursor = config.effective_enabled();
         let show_border = config.cursor_window_border;
         if !show_cursor && !show_border {
@@ -597,15 +642,14 @@ impl NativeOverlayBridge {
                 let was_visible = self.visible_on_helper;
                 self.visible_on_helper = false;
                 if was_visible || overlay_only {
-                    let mut hide = json!({
+                    // Emit an unscoped `overlayOnly` idle hide (v1 agentCursorReports.ts:174-175,
+                    // 209-214) so disabling the shared overlay always hides whichever run's panel
+                    // is currently visible on the helper without poisoning any owner tombstone.
+                    Some(json!({
                         "op": "hide",
                         "reason": "idle",
                         "overlayOnly": true,
-                    });
-                    if let Some(id) = active.identity.as_ref() {
-                        hide["identity"] = owner_json(id);
-                    }
-                    Some(hide)
+                    }))
                 } else {
                     None
                 }
