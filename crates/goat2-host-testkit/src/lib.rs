@@ -80,15 +80,28 @@ fn write_test_git_config() -> std::io::Result<std::path::PathBuf> {
 /// system config (`GIT_CONFIG_NOSYSTEM=1`), including git that product code under test runs (checkpoint
 /// `commit-tree`, worktree snapshots) and child processes such as the `goat2-host` binary.
 ///
+/// First it removes every inherited `GIT_*` variable, as GOAT 1's test setup does
+/// (packages/v1/shared/src/testing/gitEnv.setup.ts): a test run started from a git hook, `git rebase
+/// --exec` or `git bisect run` inherits `GIT_DIR`, `GIT_INDEX_FILE` and friends, which make fixture git act
+/// on the invoking checkout, and `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS` (command scope) would override
+/// the test config, signing included. Tests that need a `GIT_*` variable set it on their own command.
+///
 /// It already ran before `main` in every test binary that links this crate (see
 /// `ISOLATE_GIT_BEFORE_MAIN`), so tests need not call it; calling it again changes nothing.
 pub fn isolate_git_config() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let path = test_git_config();
+        let inherited: Vec<std::ffi::OsString> = std::env::vars_os()
+            .map(|(name, _)| name)
+            .filter(|name| name.as_encoded_bytes().starts_with(b"GIT_"))
+            .collect();
         // SAFETY: the first call runs before main (ISOLATE_GIT_BEFORE_MAIN), while the process has one
         // thread and nothing reads the environment concurrently. Later calls do nothing.
         unsafe {
+            for name in inherited {
+                std::env::remove_var(name);
+            }
             std::env::set_var("GIT_CONFIG_GLOBAL", path);
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         }

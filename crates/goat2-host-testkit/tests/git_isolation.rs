@@ -16,8 +16,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use goat2_host_testkit::{
-    TEST_GIT_USER_NAME, git, isolate_git_config, private_tempdir, test_git_config,
+    TEST_GIT_USER_NAME, git, isolate_git_config, private_tempdir, test_git_config, test_self_exe,
 };
+
+/// Set on the re-run of this test that checks what the pre-main isolation removed.
+const PROBE: &str = "GOAT2_TESTKIT_GIT_ENV_PROBE";
+
+/// Inherited variables that would undo the isolation: a repository selector that points fixture git at
+/// another checkout, and command-scope config (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`) that turns
+/// signing back on over any global config.
+const POISON: [(&str, &str); 5] = [
+    ("GIT_DIR", "/nonexistent/goat2-testkit-git-dir"),
+    ("GIT_CONFIG_COUNT", "1"),
+    ("GIT_CONFIG_KEY_0", "commit.gpgsign"),
+    ("GIT_CONFIG_VALUE_0", "true"),
+    ("GIT_CONFIG_PARAMETERS", "'commit.gpgsign'='true'"),
+];
 
 /// Variables that point git at another repository; a test run started from a git hook inherits them.
 const REPOSITORY_SELECTORS: [&str; 6] = [
@@ -133,6 +147,28 @@ fn test_git_never_uses_the_users_global_config() {
         Some(config.as_os_str())
     );
     assert_eq!(std::env::var("GIT_CONFIG_NOSYSTEM").as_deref(), Ok("1"));
+
+    // Inherited GIT_* variables are gone before main too: this test re-run with poisoned ones sees none.
+    if std::env::var_os(PROBE).is_some() {
+        for (name, _) in POISON {
+            assert_eq!(
+                std::env::var_os(name),
+                None,
+                "{name} survived the pre-main isolation"
+            );
+        }
+        return;
+    }
+    let mut probe = Command::new(test_self_exe());
+    probe
+        .args([
+            "--exact",
+            "test_git_never_uses_the_users_global_config",
+            "--test-threads=1",
+        ])
+        .env(PROBE, "1")
+        .envs(POISON);
+    ok(probe.output().unwrap(), "pre-main isolation probe");
 
     let root = private_tempdir();
     let hostile = hostile_home(root.path());
