@@ -4,9 +4,9 @@
 //! gate [access::PeerAccess] with its [access::DrainSource] port, this host's `mesh_hello` and the
 //! peer hello check ([hello]), and the Pen service name, channel and node ([pen]),
 //! moved out of goat2-host (PART_HOT Wave 0b and Wave 2 W2-boot, `docs/structure/41_host_crates.md`).
-//! goat2-host
-//! re-exports each item at its old path (`goat2_host::ws::peer::*`, `goat2_host::ws::OverflowTrigger`,
-//! `goat2_host::mcp::remote_dispatch::*`).
+//! goat2-host re-exports each item at its old path (`goat2_host::ws::peer::*`,
+//! `goat2_host::ws::OverflowTrigger`, `goat2_host::mcp::remote_dispatch::*`,
+//! `goat2_host::remote_links`, `goat2_host::pen_service`).
 
 pub mod access;
 pub mod hello;
