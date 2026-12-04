@@ -2240,6 +2240,9 @@ impl Actor {
     /// visible in the run as well.
     fn goal_activation_failure_notice(&self) {
         let Some(owned) = &self.owned else { return };
+        if owned.interrupting {
+            return;
+        }
         let turn = owned.host_turn.clone();
         let item_id = format!("{turn}-goal-activation-failed");
         let now = goat2_engine_api::now_rfc3339();
