@@ -336,7 +336,7 @@ func (s *tunnelSock) readLoop() {
 			continue
 		}
 		if a, ok := ack.add(len(p)); ok {
-			if err := s.ws.Write(s.ctx, websocket.MessageText, []byte(a)); err != nil {
+			if err := s.write(websocket.MessageText, []byte(a)); err != nil {
 				s.fail(&CloseError{Code: 1006})
 				return
 			}
@@ -385,6 +385,24 @@ func (s *tunnelSock) fail(err error) {
 		delete(s.t.socks, s.key)
 	}
 	s.t.mu.Unlock()
+}
+
+// tunnelWriteTimeout bounds one write on a tunnel (the contract's limit for one write, "Relay limits"). Every session
+// shares the socket's writer, so a write that stalls (a blackholed network) would hold up all of them.
+var tunnelWriteTimeout = 10 * time.Second
+
+// write sends one message; a write that does not finish in time ends the tunnel at once, so every session on it fails
+// (and releases its waiters and the node's slots) instead of waiting behind the stalled writer.
+func (s *tunnelSock) write(typ websocket.MessageType, p []byte) error {
+	// The tunnel fails with 4408 before its socket is cut, so every session sees the stall, not the cut.
+	stall := time.AfterFunc(tunnelWriteTimeout, func() {
+		s.fail(&CloseError{Code: wire.CodeTimeout})
+		_ = s.ws.CloseNow()
+		s.cancel()
+	})
+	err := s.ws.Write(s.ctx, typ, p)
+	stall.Stop()
+	return err
 }
 
 // end closes the socket with code and fails its sessions with err.
@@ -447,7 +465,7 @@ func (s *tunnelSock) openStream() (Conn, bool) {
 		s.idle = nil
 	}
 	s.mu.Unlock()
-	if err := s.ws.Write(s.ctx, websocket.MessageBinary, wire.Frame{Type: wire.FrameOpen, SID: st.sid}.Encode()); err != nil {
+	if err := s.write(websocket.MessageBinary, wire.Frame{Type: wire.FrameOpen, SID: st.sid}.Encode()); err != nil {
 		s.forget(st)
 		return nil, false
 	}
@@ -519,7 +537,7 @@ func (c *tunnelStream) Send(p []byte) error {
 		// The node or the relay already closed this session.
 		return ce
 	}
-	if err := c.sock.ws.Write(c.sock.ctx, websocket.MessageBinary, wire.Frame{Type: wire.FrameData, SID: c.sid, Payload: p}.Encode()); err != nil {
+	if err := c.sock.write(websocket.MessageBinary, wire.Frame{Type: wire.FrameData, SID: c.sid, Payload: p}.Encode()); err != nil {
 		return c.closedWith()
 	}
 	return nil
@@ -562,7 +580,7 @@ func (c *tunnelStream) Close(code uint16) error {
 	live := !s.ended && s.streams[c.sid] == c
 	s.mu.Unlock()
 	if live {
-		_ = s.ws.Write(s.ctx, websocket.MessageBinary, wire.CloseFrame(c.sid, code).Encode())
+		_ = s.write(websocket.MessageBinary, wire.CloseFrame(c.sid, code).Encode())
 	}
 	s.forget(c)
 	return nil

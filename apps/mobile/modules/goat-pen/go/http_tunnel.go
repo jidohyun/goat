@@ -906,9 +906,10 @@ func uploadStreamOverStream(
 	return uploadOverConn(ctx, c, false, host, method, path, headersJSON, body, contentLength)
 }
 
-// uploadRetryable allows an upload to move to a fresh session only when the stream took none of its bytes: a host that
-// saw part of a request may already have acted on it, and a request that went out and lost its answer is not repeated.
-func uploadRetryable(c *tunnelConn) bool { return c.writeFailed && c.wrote == 0 }
+// uploadRetryable: once an upload's write was attempted it is never repeated. A host that saw part of a request may
+// already have acted on it, and a Pen stream does not report how much of a failed write it took. An upload still moves
+// to a fresh session when the idle watch showed the session dead before any write (tunnelConn.notSent).
+func uploadRetryable(*tunnelConn) bool { return false }
 
 // keepAfter reports whether a connection may carry another request after resp (GOAT 1 penFetch.ts H40-H41): a body
 // delimited by its length or by chunks, and no close asked. HEAD, 204 and 304 carry no delimiter, so a stray body after

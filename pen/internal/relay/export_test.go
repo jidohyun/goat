@@ -11,3 +11,10 @@ func TunnelRetryAfter(t *Tunnels, relayURL string) time.Time {
 	}
 	return time.Time{}
 }
+
+// SetTunnelWriteTimeout changes the tunnel write bound and returns the restore (tests).
+func SetTunnelWriteTimeout(d time.Duration) func() {
+	old := tunnelWriteTimeout
+	tunnelWriteTimeout = d
+	return func() { tunnelWriteTimeout = old }
+}

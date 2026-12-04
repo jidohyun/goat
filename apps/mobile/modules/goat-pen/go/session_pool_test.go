@@ -414,6 +414,7 @@ func TestTunnelPoolUploadIsNeverSentTwice(t *testing.T) {
 	}
 }
 
+// The session died while idle: its idle watch saw the end, so the upload never touched it and goes to a fresh one.
 func TestTunnelPoolUploadMovesToAFreshSessionWhenItCouldNotBeSent(t *testing.T) {
 	var uploads atomic.Int32
 	h := newFakeTunnelHost(t, func(w http.ResponseWriter, r *http.Request) {
@@ -431,6 +432,13 @@ func TestTunnelPoolUploadMovesToAFreshSessionWhenItCouldNotBeSent(t *testing.T) 
 		t.Fatal(err)
 	}
 	h.stream(0).killUnnoticed()
+	waitFor(t, "the idle watch to see the session end", func() bool {
+		p := tunnelPool
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		np := p.nodes[tunnelPoolKey(id, node, "goat2")]
+		return np != nil && len(np.idle) == 1 && np.idle[0].spoiled.Load()
+	})
 	res, err := NewOp().UploadBytes(id, node, "goat2", http.MethodPost, "/api/attachments/upload/t", "", []byte("payload"), 10_000)
 	if err != nil {
 		t.Fatal(err)

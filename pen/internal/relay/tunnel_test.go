@@ -48,6 +48,17 @@ func newTunnelRelay(t *testing.T, mode string) *tunnelRelay {
 				}
 				return
 			}
+			if mode == "stall" {
+				if ws, err := websocket.Accept(w, r, nil); err == nil {
+					// Answers the probe's ping, then stops reading: a blackholed path.
+					if _, _, err := ws.Read(r.Context()); err == nil {
+						_ = ws.Write(r.Context(), websocket.MessageText, []byte("pong"))
+					}
+					<-r.Context().Done()
+					ws.CloseNow()
+				}
+				return
+			}
 			tr.live.Add(1)
 			defer tr.live.Add(-1)
 		}
@@ -260,5 +271,47 @@ func TestATunnelThatNeverAnswersPongIsNotProbedForAnHour(t *testing.T) {
 	session(t, tctx, tr.rs.URL, id.NodeID(), u)
 	if s, tn := tr.sockets.Load(), tr.tunnels.Load(); s != 2 || tn != 1 {
 		t.Fatalf("client sockets %d, tunnel attempts %d; want 2 and the one probe", s, tn)
+	}
+}
+
+func TestAStalledTunnelWriteEndsTheTunnelForEverySession(t *testing.T) {
+	defer relay.SetTunnelWriteTimeout(200 * time.Millisecond)()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tr := newTunnelRelay(t, "stall")
+	id := newID(t)
+	tunnels := relay.NewTunnels()
+	tctx := relay.WithTunnels(ctx, tunnels)
+	if c, err := relay.Dial(tctx, tr.rs.URL, id.NodeID()); err == nil {
+		_ = c.Close(wire.CodeNormal) // the first dial takes a socket and starts the probe
+	}
+	eventually(t, "the probe", func() bool { return tunnels.Supported(tr.rs.URL) })
+	a, err := relay.Dial(tctx, tr.rs.URL, id.NodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := relay.Dial(tctx, tr.rs.URL, id.NodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 60<<10)
+	var sendErr error
+	for i := 0; i < 20000 && sendErr == nil; i++ {
+		sendErr = a.Send(chunk) // the relay reads nothing: the socket's buffers fill, then a write stalls
+	}
+	if relay.CodeOf(sendErr) != wire.CodeTimeout {
+		t.Fatalf("writing into a stalled tunnel: %v, want 4408", sendErr)
+	}
+	rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
+	defer rcancel()
+	if _, err := b.Recv(rctx); relay.CodeOf(err) != wire.CodeTimeout {
+		t.Fatalf("the other session on the stalled tunnel: %v, want 4408", err)
+	}
+	done := make(chan struct{})
+	go func() { _ = b.Close(wire.CodeNormal); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing a session of a stalled tunnel blocked")
 	}
 }

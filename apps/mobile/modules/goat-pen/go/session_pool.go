@@ -85,7 +85,6 @@ type tunnelConn struct {
 
 	// Set per exchange by its owner (one request at a time).
 	mark        int64
-	wrote       int64 // request bytes the stream accepted in this exchange
 	reusable    bool
 	writeFailed bool
 	notSent     bool // the exchange stopped before writing a byte (a spoiled connection)
@@ -153,9 +152,7 @@ func (c *tunnelConn) awaitResponse() error {
 }
 
 func (c *tunnelConn) Write(p []byte) (int, error) {
-	n, err := c.rw.Write(p)
-	c.wrote += int64(n)
-	return n, err
+	return c.rw.Write(p)
 }
 
 func (c *tunnelConn) Close() error {
@@ -166,7 +163,6 @@ func (c *tunnelConn) Close() error {
 // begin starts one request/response exchange.
 func (c *tunnelConn) begin() {
 	c.mark = c.read.Load()
-	c.wrote = 0
 	c.reusable, c.writeFailed, c.notSent, c.timedOut = false, false, false, false
 }
 
