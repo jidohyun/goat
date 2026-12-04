@@ -34,6 +34,13 @@ jobs:
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
     steps:
+      # A lidge slot keeps _work between jobs (GOAT 1 dev checkouts with .repos/ included), and git cannot always
+      # switch such a tree cleanly, so every self-hosted job starts from an empty workspace.
+      - name: Empty the workspace on a lidge slot
+        if: ${{ runner.environment == 'self-hosted' }}
+        working-directory: ${{ github.workspace }}
+        run: find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+
       - uses: actions/checkout@v4
 
       # Reads packageManager ("pnpm@12.14.0") from root package.json.
