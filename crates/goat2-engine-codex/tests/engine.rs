@@ -4214,6 +4214,72 @@ async fn stopping_while_goal_activation_is_in_flight_pauses_it_after_the_answer(
 }
 
 #[tokio::test]
+async fn goal_activation_failure_is_visible_to_the_run() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let turn = recorded_turn(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 3, "result": {"goal": null}})));
+    entries.push(expect(json!({"id": 4, "method": "thread/goal/set", "params": {"threadId": thread, "objective": "keep going", "status": "paused"}})));
+    entries.push(emit(
+        json!({"id": 4, "result": {"goal": {"status": "paused"}}}),
+    ));
+    let mut basic = entries_until(
+        &recording,
+        |e| matches!(e, Entry::EmitInbound { frame, .. } if frame.get("id") == Some(&json!(4))),
+    );
+    basic.retain(|e| match e {
+        Entry::ExpectOutbound { frame, .. } | Entry::EmitInbound { frame, .. } => frame
+            .get("id")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id == 3 || id == 4),
+        _ => false,
+    });
+    for entry in &mut basic {
+        match entry {
+            Entry::ExpectOutbound { frame, .. } | Entry::EmitInbound { frame, .. } => {
+                frame["id"] = json!(frame["id"].as_u64().unwrap() + 2);
+                if frame["method"] == "turn/start" {
+                    frame["params"]["input"][0]["text"] = json!(
+                        "This thread's goal is already set. Do not call create_goal. Start working on it now: keep going"
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    entries.extend(basic);
+    entries.push(expect(json!({"id": 7, "method": "thread/goal/set", "params": {"threadId": thread, "status": "active"}})));
+    entries.push(emit(
+        json!({"id": 7, "error": {"code": -32603, "message": "activation refused"}}),
+    ));
+    entries.push(thread_idle(&thread));
+    entries.push(turn_completed(&thread, &turn, "completed"));
+    let mut h = start(
+        &synthetic("failed-goal-activation", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let actual = accepted(
+        h.session
+            .start_turn(
+                input("goat-input-1", "/goal keep going"),
+                &settings(RuntimeMode::ApprovalRequired),
+            )
+            .await,
+    );
+    let events = until(&mut h, is_finished).await;
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::ItemCompleted { item, .. } if matches!(&item.body, TurnItemBody::AssistantMessage { text, .. } if text.contains("Could not activate the goal")))), "{events:#?}");
+    assert_eq!(actual, turn);
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_resume_starts_a_configured_turn_before_activation() {
     let recording = load("codex-0.167.0/basic.json");
     let thread = recorded_thread(&recording);

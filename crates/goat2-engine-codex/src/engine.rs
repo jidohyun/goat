@@ -2236,6 +2236,44 @@ impl Actor {
         self.finish_dispatch(TurnStartResult::Accepted { turn_id: turn });
     }
 
+    /// v1 CodexAdapterV2.ts:6716-6741 releases the hold when activation fails; make the failure
+    /// visible in the run as well.
+    fn goal_activation_failure_notice(&self) {
+        let Some(owned) = &self.owned else { return };
+        let turn = owned.host_turn.clone();
+        let item_id = format!("{turn}-goal-activation-failed");
+        let now = goat2_engine_api::now_rfc3339();
+        self.emit(EngineEvent::ItemCompleted {
+            turn_id: turn,
+            locator: None,
+            item: Box::new(TurnItem {
+                id: ItemId::new(&item_id),
+                thread_id: self.spec_thread.clone(),
+                run_id: owned.run_id.clone(),
+                provider_thread_id: Some(self.codex_thread.clone()),
+                provider_turn_id: Some(owned.turn_id.clone()),
+                native_item_ref: None,
+                parent_item_id: None,
+                ordinal: owned.ordinal,
+                status: TurnItemStatus::Completed,
+                title: None,
+                started_at: Some(now.clone()),
+                completed_at: Some(now.clone()),
+                updated_at: now,
+                body: TurnItemBody::AssistantMessage {
+                    phase: None,
+                    delivery: None,
+                    message_id: goat2_contracts::MessageId::new(&item_id),
+                    text:
+                        "Could not activate the goal. Its status may need checking before resuming."
+                            .into(),
+                    attachments: None,
+                    streaming: false,
+                },
+            }),
+        });
+    }
+
     /// v1 CodexTurnStartGuard.ts:77-105 classify + 113-172 dispatch, for a start (not a steer).
     async fn advance_dispatch(&mut self) {
         let Some(dispatch) = self.dispatch.as_mut() else {
@@ -4105,6 +4143,7 @@ impl Actor {
                     }
                     _ => {
                         self.goal_active = false;
+                        self.goal_activation_failure_notice();
                         self.release_hold();
                         self.note(
                             "goal_activation",
