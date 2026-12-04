@@ -188,8 +188,9 @@ function Details({ card, threadId, agents, density, stamp }: {
     {offersGit && <ThreadDetailsSection headingId="thread-details-version-control-heading" title="Version Control" showHeading={false} separated={density === "full"}>
       {card.machine ? <RemoteSurfaceNotice surface="Version control" machine={card.machine} /> : writable.disabledReason ? (
         <div className="mx-2 my-1 text-xs text-muted-foreground" role="status">{writable.disabledReason}</div>
-      ) : <div className="[&:has([data-thread-pr-chip])_[data-thread-details-pr-rows]]:hidden [&:has([data-thread-pr-chip])_[data-git-pr-row]]:hidden">{showBranch ? <BranchToolbar layout="panel" panelSection="branch" {...toolbar} /> : null}
+      ) : <div className="[&:has([data-thread-pr-chip])_[data-thread-details-pr-rows]]:hidden [&:has([data-thread-pr-chip])_[data-git-pr-row]]:hidden">
       {gitSnapshot?.scope === currentScope && gitSnapshot.enabled && !gitSnapshot.pending && !gitSnapshot.error && gitSnapshot.status?.isRepo && <V1ThreadPrChip threadId={threadId} cwd={effectiveThreadCwd(card)} onOpenPullRequest={(summary) => openThreadPullRequest(threadId, summary)} />}
+      {showBranch ? <BranchToolbar layout="panel" panelSection="branch" {...toolbar} /> : null}
       <GitActionsControl displayMode="panel" presentation="menu" branchToolbarVisible={!!showBranch} gitCwd={writable.cwd} workspaceMutationId={`${card.activeRunId ?? card.latestRunCompletedAt ?? ""}`}
         onStatusChange={setGitSnapshot}
         onOpenProjectSettings={!card.machine && project ? () => { void navigate({ to: "/settings/projects", search: { projectId: project.id } }); } : undefined}

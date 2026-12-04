@@ -11,7 +11,7 @@ import type {
   GitStatusResult,
   PullRequestSummary,
 } from "@goat2/contracts-rs";
-import { ChevronDownIcon, FileDiffIcon } from "../../../components/solar";
+import { ArrowDownIcon, ChevronDownIcon, FileDiffIcon } from "../../../components/solar";
 import { ThreadDetailsControl } from "../../../components/chat/ThreadDetailsControl";
 import {
   THREAD_DETAILS_PANEL_CHEVRON_CLASS,
@@ -507,9 +507,9 @@ function LocalGitActionsControl({
           <div>Branch: {gitStatus.refName ?? "(detached HEAD)"}</div>
           <div>{gitStatus.aheadCount} ahead · {gitStatus.behindCount} behind</div>
         </div>
-        <div className="mx-2 my-1 text-xs text-muted-foreground">
-          <button type="button" disabled={pullReason !== null} onClick={handleQuickActionClick} aria-label={pullReason ? `Pull: ${pullReason}` : "Pull"}>Pull</button>
-          {pullReason && <div>{pullReason}</div>}
+        <div role="group" aria-label="Git actions" data-git-actions-control=""><div>
+          <ThreadDetailsControl type="button" variant="ghost" size="sm" part="row" panel disabled={pullReason !== null} onClick={handleQuickActionClick} aria-label={pullReason ? `Pull: ${pullReason}` : "Pull"}><ArrowDownIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden /><span className={THREAD_DETAILS_PANEL_LABEL_CLASS}>Pull</span></ThreadDetailsControl>
+          {pullReason && <p className="mx-2 mb-1 text-xs text-muted-foreground">{pullReason}</p>}
         </div>
         {menuItems.map((item) => {
           const reason = draftWriteBlocked ? draftWriteReason : getGitMenuActionDisabledReason({ item, gitStatus, isBusy, hasPrimaryRemote });
@@ -521,9 +521,9 @@ function LocalGitActionsControl({
             </ThreadDetailsControl>
             {reason && <p className="mx-2 mb-1 text-xs text-muted-foreground">{reason}</p>}
           </div>;
-        })}
+        })}</div>
       </> : null}
-      {(presentation !== "menu" || quickAction.label !== "Pull") && <>
+      {presentation !== "menu" && <>
       <ActionGroup
         role="group"
         aria-label="Git actions"
@@ -674,7 +674,6 @@ function LocalGitActionsControl({
           </MenuPopup>
         </Menu>
       </ActionGroup>
-      {presentation === "menu" && quickDisabledReason && <p className="mx-2 mb-1 text-xs text-muted-foreground">{quickDisabledReason}</p>}
       </>}
       {gitStatus !== null &&
       gitStatus.isRepo &&
