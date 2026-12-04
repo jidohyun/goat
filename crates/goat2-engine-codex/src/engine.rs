@@ -1660,6 +1660,7 @@ enum GoalControl {
     Show,
     Pause,
     Clear,
+    Resume,
     SetClear,
     SetPaused,
 }
@@ -2046,6 +2047,7 @@ impl Actor {
                 Some(goat2_engine_api::CodexGoalCommand::Show) => Some(GoalControl::Show),
                 Some(goat2_engine_api::CodexGoalCommand::Pause) => Some(GoalControl::Pause),
                 Some(goat2_engine_api::CodexGoalCommand::Clear) => Some(GoalControl::Clear),
+                Some(goat2_engine_api::CodexGoalCommand::Resume) => Some(GoalControl::Resume),
                 Some(goat2_engine_api::CodexGoalCommand::Set(objective)) => {
                     let length = objective.chars().count();
                     if length > 4000 {
@@ -2081,6 +2083,11 @@ impl Actor {
                 return;
             }
         };
+        let input = if matches!(goal_control, Some(GoalControl::Resume)) {
+            Vec::new()
+        } else {
+            input
+        };
         // v1 endSessionApprovalsOnModeChange (CodexAdapterV2.ts:1150-1158): a mode change ends
         // every session allowance, so A -> B -> A does not bring A's allowances back.
         if settings.runtime_mode != self.runtime_mode {
@@ -2104,7 +2111,10 @@ impl Actor {
             attempt: self.next_attempt,
             inputs,
             compact,
-            activate_goal: matches!(goal_control, Some(GoalControl::SetPaused)),
+            activate_goal: matches!(
+                goal_control,
+                Some(GoalControl::SetPaused | GoalControl::Resume)
+            ),
             input,
             settings,
             reply: Some(reply),
@@ -2162,6 +2172,7 @@ impl Actor {
                         "thread/goal/set",
                         json!({"threadId": thread, "objective": objective, "status": "paused"}),
                     ),
+                    GoalControl::Resume => return,
                     GoalControl::Show => return,
                 }
             };
@@ -2554,6 +2565,9 @@ impl Actor {
             .as_ref()
             .is_some_and(|o| o.hold.is_some() && (o.host_turn == turn_id || o.turn_id == turn_id))
         {
+            if self.goal_activating {
+                self.goal_activation_stopped = true;
+            }
             if self.goal_active {
                 self.spawn_goal_pause(Vec::new());
             }
@@ -2853,14 +2867,16 @@ impl Actor {
                 self.goal_active = status == "active";
                 // A goal that is no longer active ends a run held for its next turn (v1
                 // releaseGoalHold, CodexAdapterV2.ts:4106-4118).
-                if !self.goal_active {
+                if !self.goal_active && !self.goal_activating {
                     self.release_hold();
                 }
                 return;
             }
             Notification::GoalCleared { thread_id } if *thread_id == self.codex_thread => {
                 self.goal_active = false;
-                self.release_hold();
+                if !self.goal_activating {
+                    self.release_hold();
+                }
                 return;
             }
             // A native subagent's goal is its own.
@@ -4155,8 +4171,21 @@ impl Actor {
                             )
                         };
                         self.complete_goal_control(text);
-                    } else if goal.is_null() && matches!(command, GoalControl::Pause) {
+                    } else if goal.is_null()
+                        && matches!(command, GoalControl::Pause | GoalControl::Resume)
+                    {
                         self.complete_goal_control("No goal is set.".into());
+                    } else if matches!(command, GoalControl::Resume) {
+                        if let Some(dispatch) = self.dispatch.as_mut() {
+                            dispatch.phase = DispatchPhase::Guarding {
+                                listed: false,
+                                quiet_wait: None,
+                                refused_steer: None,
+                                recheck: None,
+                                failed_reads: 0,
+                            };
+                        }
+                        self.advance_dispatch().await;
                     } else {
                         if let Some(dispatch) = self.dispatch.as_mut() {
                             let command =

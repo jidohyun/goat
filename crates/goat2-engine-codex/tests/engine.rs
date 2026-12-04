@@ -3963,6 +3963,35 @@ async fn goal_show_rejects_an_unknown_status() {
 }
 
 #[tokio::test]
+async fn goal_resume_without_a_goal_reports_none() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 3, "result": {"goal": null}})));
+    let mut h = start(
+        &synthetic("resume-no-goal", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    accepted(
+        h.session
+            .start_turn(
+                input("goal-input", "/goal resume"),
+                &settings(RuntimeMode::ApprovalRequired),
+            )
+            .await,
+    );
+    let events = until(&mut h, is_finished).await;
+    assert!(events.iter().any(|event| matches!(event, EngineEvent::ItemCompleted { item, .. } if matches!(&item.body, TurnItemBody::AssistantMessage { text, .. } if text == "No goal is set."))));
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_set_starts_a_configured_turn_then_activates_and_holds_it() {
     let recording = load("codex-0.167.0/basic.json");
     let thread = recorded_thread(&recording);
