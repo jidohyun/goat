@@ -46,6 +46,7 @@ export function PdfPageInput(props: {
   count: number;
   navigate: (page: number) => void;
 }) {
+  const gt = useGT();
   const [draft, setDraft] = useState(String(props.page));
   const commit = () => {
     const value = Number(draft);
@@ -61,7 +62,7 @@ export function PdfPageInput(props: {
       className="w-14"
     >
       <Input
-        aria-label="PDF page number"
+        aria-label={gt("PDF page number")}
         size="compact"
         type="number"
         min={1}
@@ -87,12 +88,12 @@ export function PdfToolbar(props: {
   return (
     <div
       role="toolbar"
-      aria-label="PDF controls"
+      aria-label={gt("PDF controls")}
       data-glass-layer
       className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border bg-background px-2 py-1 text-xs"
     >
       <PdfIconButton
-        label="Previous PDF page"
+        label={gt("Previous PDF page")}
         disabled={props.page <= 1}
         onClick={() => props.navigate(props.page - 1)}
       >
@@ -104,18 +105,21 @@ export function PdfToolbar(props: {
         count={props.count}
         navigate={props.navigate}
       />
-      <span aria-label={`${props.count} pages`} className="shrink-0 tabular-nums">
+      <span
+        aria-label={gt("{count, plural, one {# page} other {# pages}}", { count: props.count })}
+        className="shrink-0 tabular-nums"
+      >
         / {props.count}
       </span>
       <PdfIconButton
-        label="Next PDF page"
+        label={gt("Next PDF page")}
         disabled={props.page >= props.count}
         onClick={() => props.navigate(props.page + 1)}
       >
         <ChevronRightIcon />
       </PdfIconButton>
       <PdfIconButton
-        label="Zoom out"
+        label={gt("Zoom out")}
         disabled={props.scale <= 0.1}
         onClick={() => props.zoom(props.scale / 1.25)}
       >
@@ -125,22 +129,22 @@ export function PdfToolbar(props: {
         {Math.round(props.scale * 100)}%
       </span>
       <PdfIconButton
-        label="Zoom in"
+        label={gt("Zoom in")}
         disabled={props.scale >= 5}
         onClick={() => props.zoom(props.scale * 1.25)}
       >
         <PlusIcon />
       </PdfIconButton>
-      <PdfIconButton label="Fit width" onClick={() => props.zoom("fit-width")}>
+      <PdfIconButton label={gt("Fit width")} onClick={() => props.zoom("fit-width")}>
         <ArrowRightLeftIcon />
       </PdfIconButton>
-      <PdfIconButton label="Fit page" onClick={() => props.zoom("fit-page")}>
+      <PdfIconButton label={gt("Fit page")} onClick={() => props.zoom("fit-page")}>
         <MaximizeIcon />
       </PdfIconButton>
       <PdfIconButton label={gt("Find")} onClick={props.find}>
         <SearchIcon />
       </PdfIconButton>
-      <PdfIconButton label="Reload PDF" onClick={props.reload}>
+      <PdfIconButton label={gt("Reload PDF")} onClick={props.reload}>
         <RefreshCwIcon />
       </PdfIconButton>
     </div>

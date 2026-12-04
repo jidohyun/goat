@@ -15,6 +15,7 @@ import {
   type LimitBoardSection,
 } from "@goat/shared/usageLimitsBoard";
 import { TriangleAlertIcon as AlertTriangleIcon, ExternalLinkIcon } from "~/components/solar";
+import { msg, useGT, useMessages } from "gt-react";
 import { Fragment, type ReactNode } from "react";
 
 import { ensureLocalApi } from "../../localApi";
@@ -31,17 +32,17 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { PaceIcon, ResetCredits, ZeroSpendCap, barColor } from "./UsageLimits";
 
 const ORIGIN_BADGE = {
-  pool: { label: "Shared pool", variant: "info" },
-  login: { label: "Direct login", variant: "secondary" },
-  proxy: { label: "Proxy", variant: "outline" },
+  pool: { label: msg("Shared pool"), variant: "info" },
+  login: { label: msg("Direct login"), variant: "secondary" },
+  proxy: { label: msg("Proxy"), variant: "outline" },
 } as const;
 
 const STATUS_BADGE = {
-  ready: { label: "Ready", variant: "success" },
-  blocked: { label: "Blocked", variant: "error" },
-  unknown: { label: "No reading", variant: "outline" },
-  paused: { label: "Paused", variant: "secondary" },
-  reauth: { label: "Sign in again", variant: "warning" },
+  ready: { label: msg("Ready"), variant: "success" },
+  blocked: { label: msg("Blocked"), variant: "error" },
+  unknown: { label: msg("No reading"), variant: "outline" },
+  paused: { label: msg("Paused"), variant: "secondary" },
+  reauth: { label: msg("Sign in again"), variant: "warning" },
 } as const;
 
 const VERDICT_BADGE = { ready: "success", blocked: "error", unknown: "outline" } as const;
@@ -58,6 +59,7 @@ function WindowCell({
   readonly color: string;
   readonly now: number;
 }) {
+  const gt = useGT();
   const timestampFormat = usePrimarySettings((settings) => settings.timestampFormat);
   const remaining = remainingPercent(window);
   const resetsIn = formatResetsIn(window, now);
@@ -65,14 +67,18 @@ function WindowCell({
   return (
     <div className="flex min-w-24 flex-col gap-1">
       <div className="flex items-baseline justify-between gap-2 tabular-nums">
-        <span className="font-medium text-foreground">{remaining}% left</span>
+        <span className="font-medium text-foreground">
+          {gt("{remaining}% left", { remaining })}
+        </span>
         {window.resetsAt ? (
           <Tooltip>
             <TooltipTrigger render={<span className="text-muted-foreground" />}>
               {resetLabel}
             </TooltipTrigger>
             <TooltipPopup>
-              Resets {formatUpcomingTimestamp(window.resetsAt, timestampFormat, now)}
+              {gt("Resets {time}", {
+                time: formatUpcomingTimestamp(window.resetsAt, timestampFormat, now),
+              })}
             </TooltipPopup>
           </Tooltip>
         ) : null}
@@ -88,10 +94,11 @@ function WindowCell({
 }
 
 function AccountCell({ row }: { readonly row: LimitBoardRow }) {
+  const gt = useGT();
   const details = [
     row.plan && !row.name?.toLowerCase().includes(row.plan.toLowerCase()) ? row.plan : null,
     row.note ?? null,
-    row.alsoVia.length > 0 ? `Also via ${row.alsoVia.join(", ")}` : null,
+    row.alsoVia.length > 0 ? gt("Also via {names}", { names: row.alsoVia.join(", ") }) : null,
   ].filter((detail) => detail !== null);
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
@@ -100,9 +107,9 @@ function AccountCell({ row }: { readonly row: LimitBoardRow }) {
           (row.email ? (
             <RedactedSensitiveText
               value={row.email}
-              ariaLabel="Toggle account email visibility"
-              revealTooltip="Click to reveal email"
-              hideTooltip="Click to hide email"
+              ariaLabel={gt("Toggle account email visibility")}
+              revealTooltip={gt("Click to reveal email")}
+              hideTooltip={gt("Click to hide email")}
             />
           ) : (
             driverLabel(row.driver)
@@ -111,9 +118,9 @@ function AccountCell({ row }: { readonly row: LimitBoardRow }) {
       {row.name && row.email ? (
         <RedactedSensitiveText
           value={row.email}
-          ariaLabel="Toggle account email visibility"
-          revealTooltip="Click to reveal email"
-          hideTooltip="Click to hide email"
+          ariaLabel={gt("Toggle account email visibility")}
+          revealTooltip={gt("Click to reveal email")}
+          hideTooltip={gt("Click to hide email")}
           className="w-fit text-muted-foreground"
         />
       ) : null}
@@ -125,15 +132,17 @@ function AccountCell({ row }: { readonly row: LimitBoardRow }) {
 }
 
 function StatusCell({ row, now }: { readonly row: LimitBoardRow; readonly now: number }) {
+  const gt = useGT();
+  const m = useMessages();
   const badge = STATUS_BADGE[row.status];
   return (
     <div className="flex flex-col items-start gap-0.5">
-      <Badge variant={badge.variant}>{badge.label}</Badge>
+      <Badge variant={badge.variant}>{m(badge.label)}</Badge>
       {row.status === "blocked" ? (
         <span className="text-muted-foreground tabular-nums">
           {row.releaseAt === null
-            ? "Release time unknown"
-            : `Frees in ${formatDuration(row.releaseAt - now)}`}
+            ? gt("Release time unknown")
+            : gt("Frees in {duration}", { duration: formatDuration(row.releaseAt - now) })}
         </span>
       ) : null}
     </div>
@@ -149,6 +158,7 @@ function GroupTable({
   readonly color: string;
   readonly now: number;
 }) {
+  const gt = useGT();
   const hasCredits = group.rows.some(
     (row) => row.account?.redeem && (row.account.limits.resetCredits?.availableCount ?? 0) > 0,
   );
@@ -158,10 +168,10 @@ function GroupTable({
         <thead>
           <tr className="text-left text-muted-foreground">
             <th scope="col" className="w-[34%] px-4 py-2 font-normal">
-              Account
+              {gt("Account")}
             </th>
             <th scope="col" className="w-32 px-2 py-2 font-normal">
-              Status
+              {gt("Status")}
             </th>
             {group.windows.map((window) => {
               const cursor = cursorUsageWindowDetails(window.id, group.pool);
@@ -181,7 +191,7 @@ function GroupTable({
                       (cursor?.label ?? window.label)
                     )}
                     <span className="font-medium text-foreground tabular-nums">
-                      {window.remainingPercent}% left
+                      {gt("{remaining}% left", { remaining: window.remainingPercent })}
                     </span>
                     {window.pace ? <PaceIcon pace={window.pace} /> : null}
                   </span>
@@ -190,7 +200,7 @@ function GroupTable({
             })}
             {hasCredits ? (
               <th scope="col" className="px-4 py-2 font-normal">
-                <span className="sr-only">Reset credits</span>
+                <span className="sr-only">{gt("Reset credits")}</span>
               </th>
             ) : null}
           </tr>
@@ -214,7 +224,7 @@ function GroupTable({
                     {member?.window ? (
                       <WindowCell window={member.window} color={color} now={now} />
                     ) : (
-                      <span className="text-muted-foreground">Not reported</span>
+                      <span className="text-muted-foreground">{gt("Not reported")}</span>
                     )}
                   </td>
                 );
@@ -248,11 +258,13 @@ function LimitGroup({
   readonly color: string;
   readonly now: number;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const origin = ORIGIN_BADGE[group.kind];
   return (
     <div className="overflow-hidden rounded-xl border bg-card">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-4 pt-3 pb-1">
-        <Badge variant={origin.variant}>{origin.label}</Badge>
+        <Badge variant={origin.variant}>{m(origin.label)}</Badge>
         <h3 className="text-sm font-medium text-foreground">{group.title}</h3>
         {group.detail ? (
           <span className="text-xs text-muted-foreground">{group.detail}</span>
@@ -260,14 +272,16 @@ function LimitGroup({
       </div>
       {group.poolReadings ? (
         <p className="px-4 text-xs text-muted-foreground tabular-nums">
-          OpenCodex reports {group.poolReadings}
+          {gt("OpenCodex reports {readings}", { readings: group.poolReadings })}
         </p>
       ) : null}
       {group.unreadable ? (
         <p className="flex items-start gap-2 px-4 py-3 text-xs text-warning-foreground">
           <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           <span>
-            GOAT can't read this pool, so its accounts and limits are hidden. {group.unreadable}
+            {gt("GOAT can't read this pool, so its accounts and limits are hidden. {reason}", {
+              reason: group.unreadable,
+            })}
           </span>
         </p>
       ) : null}
@@ -279,7 +293,9 @@ function LimitGroup({
       {group.rows.length > 0 ? (
         <GroupTable group={group} color={color} now={now} />
       ) : group.unreadable ? null : (
-        <p className="px-4 pt-1 pb-3 text-xs text-muted-foreground">No accounts reported.</p>
+        <p className="px-4 pt-1 pb-3 text-xs text-muted-foreground">
+          {gt("No accounts reported.")}
+        </p>
       )}
     </div>
   );
@@ -292,9 +308,10 @@ function LimitSection({
   readonly section: LimitBoardSection;
   readonly now: number;
 }) {
+  const gt = useGT();
   const label = driverLabel(section.driver);
   return (
-    <section aria-label={`${label} limits`} className="flex flex-col gap-3">
+    <section aria-label={gt("{label} limits", { label })} className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
           <ProviderInstanceIcon
@@ -324,6 +341,7 @@ export function UsageLimitsPooled({
   readonly now: number;
   readonly cursorPrompt?: ReactNode;
 }) {
+  const gt = useGT();
   const { sections, notices } = limitBoard(presentations, now);
   const externalLinks = collectExternalUsageLinks(presentations);
   const cursorPromptAt =
@@ -338,7 +356,7 @@ export function UsageLimitsPooled({
       !cursorPrompt &&
       externalLinks.length === 0 ? (
         <p className="text-sm text-muted-foreground">
-          No provider on the selected environments reports subscription limits.
+          {gt("No provider on the selected environments reports subscription limits.")}
         </p>
       ) : null}
       {sections.map((section, index) => (
@@ -364,7 +382,7 @@ export function UsageLimitsPooled({
               </p>
               {link.url === CHATGPT_USAGE_URL ? (
                 <p className="text-xs text-muted-foreground">
-                  View usage in ChatGPT with your connected account.
+                  {gt("View usage in ChatGPT with your connected account.")}
                 </p>
               ) : link.message ? (
                 <p className="max-w-xl text-xs text-muted-foreground">{link.message}</p>
@@ -376,7 +394,7 @@ export function UsageLimitsPooled({
             size="xs"
             onClick={() => void ensureLocalApi().shell.openExternal(link.url)}
           >
-            Manage usage
+            {gt("Manage usage")}
             <ExternalLinkIcon className="size-3.5" aria-hidden="true" />
           </Button>
         </section>
