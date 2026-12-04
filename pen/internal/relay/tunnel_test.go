@@ -1,0 +1,236 @@
+package relay_test
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/goat-si/goat/apps/pen/internal/relay"
+	"github.com/goat-si/goat/apps/pen/internal/relaytest"
+	"github.com/goat-si/goat/apps/pen/internal/wire"
+)
+
+// tunnelRelay is the in-process relay behind a handler that counts client sockets and tunnels. mode "on" enables
+// /v2/tunnel, "off" leaves the switch at its default (404), "mismatch" upgrades /v2/tunnel and closes it 4402 at once
+// (a relay that does not speak the contract's tunnel).
+type tunnelRelay struct {
+	rs                     *relaytest.Server
+	sockets, tunnels, live atomic.Int32
+}
+
+func newTunnelRelay(t *testing.T, mode string) *tunnelRelay {
+	t.Helper()
+	tr := &tunnelRelay{rs: relaytest.NewUnstarted()}
+	tr.rs.Relay.EnableV2Tunnel = mode == "on"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/client/"):
+			tr.sockets.Add(1)
+		case strings.HasPrefix(r.URL.Path, "/v2/tunnel/"):
+			tr.tunnels.Add(1)
+			if mode == "mismatch" {
+				if ws, err := websocket.Accept(w, r, nil); err == nil {
+					_ = ws.Close(websocket.StatusCode(wire.CodeRelayProtocol), "")
+				}
+				return
+			}
+			tr.live.Add(1)
+			defer tr.live.Add(-1)
+		}
+		tr.rs.Relay.ServeHTTP(w, r)
+	}))
+	tr.rs.URL = srv.URL
+	t.Cleanup(func() {
+		tr.rs.Close()
+		srv.CloseClientConnections()
+		srv.Close()
+	})
+	return tr
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// session dials one session under ctx and answers it from the node.
+func session(t *testing.T, ctx context.Context, url, nodeID string, u *relay.Uplink) (relay.Conn, relay.Conn) {
+	t.Helper()
+	c, err := relay.Dial(ctx, url, nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := u.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer(t, ctx, c, n)
+	return c, n
+}
+
+func TestTunnelSessionsShareOneSocketOnceTheRelayIsProbed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tr := newTunnelRelay(t, "on")
+	id := newID(t)
+	u, _, _ := startUplink(t, ctx, tr.rs, id)
+	tunnels := relay.NewTunnels()
+	tctx := relay.WithTunnels(ctx, tunnels)
+
+	// The first dial does not wait for the probe: it takes a socket of its own.
+	session(t, tctx, tr.rs.URL, id.NodeID(), u)
+	eventually(t, "the probe to find the tunnel", func() bool { return tunnels.Supported(tr.rs.URL) })
+	if got := tr.sockets.Load(); got != 1 {
+		t.Fatalf("client sockets = %d, want 1", got)
+	}
+
+	var conns, nodes []relay.Conn
+	for range 5 {
+		c, n := session(t, tctx, tr.rs.URL, id.NodeID(), u)
+		conns, nodes = append(conns, c), append(nodes, n)
+	}
+	if s, tn := tr.sockets.Load(), tr.tunnels.Load(); s != 1 || tn != 1 {
+		t.Fatalf("5 more sessions opened %d client sockets and %d tunnels, want 1 and 1 (the probe's)", s, tn)
+	}
+	// Each session is its own: messages and close codes stay on it, the others keep working.
+	for i, c := range conns {
+		msg := []byte{byte(i), 1, 2, 3}
+		if err := c.Send(msg); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := nodes[i].Recv(ctx); err != nil || !bytes.Equal(got, msg) {
+			t.Fatalf("node %d got %v %v", i, got, err)
+		}
+	}
+	if err := conns[0].Close(4000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nodes[0].Recv(ctx); relay.CodeOf(err) != 4000 {
+		t.Fatalf("node saw %v, want the client's 4000", err)
+	}
+	if err := nodes[1].Close(wire.CodeNotAdmitted); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conns[1].Recv(ctx); relay.CodeOf(err) != wire.CodeNotAdmitted {
+		t.Fatalf("client saw %v, want the node's 4401", err)
+	}
+	if err := conns[1].Send([]byte("late")); relay.CodeOf(err) != wire.CodeNotAdmitted {
+		t.Fatalf("send after the node closed: %v, want 4401", err)
+	}
+	// The relay's 4 MiB window toward the tunnel only stays open if the tunnel acknowledges what it reads.
+	big := bytes.Repeat([]byte{9}, 60<<10)
+	for i := range 120 {
+		if err := nodes[2].Send(big); err != nil {
+			t.Fatalf("node send %d: %v", i, err)
+		}
+		if got, err := conns[2].Recv(ctx); err != nil || len(got) != len(big) {
+			t.Fatalf("client recv %d: %v", i, err)
+		}
+	}
+	if err := conns[3].Send([]byte("still here")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := nodes[3].Recv(ctx); err != nil || string(got) != "still here" {
+		t.Fatalf("node 3 got %q %v", got, err)
+	}
+	if got := tr.rs.BadAcks.Load(); got != 0 {
+		t.Fatalf("relay rejected %d acks", got)
+	}
+}
+
+func TestTunnelFallsBackToSocketsWhereTheRelayHasNone(t *testing.T) {
+	for _, mode := range []string{"off", "mismatch"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			tr := newTunnelRelay(t, mode)
+			id := newID(t)
+			u, _, _ := startUplink(t, ctx, tr.rs, id)
+			tunnels := relay.NewTunnels()
+			tctx := relay.WithTunnels(ctx, tunnels)
+
+			session(t, tctx, tr.rs.URL, id.NodeID(), u)
+			eventually(t, "the probe", func() bool { return tr.tunnels.Load() == 1 })
+			for range 3 {
+				c, n := session(t, tctx, tr.rs.URL, id.NodeID(), u)
+				if err := c.Send([]byte("x")); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := n.Recv(ctx); err != nil || string(got) != "x" {
+					t.Fatalf("node got %q %v", got, err)
+				}
+			}
+			if tunnels.Supported(tr.rs.URL) {
+				t.Fatal("a relay without tunnels is marked as having them")
+			}
+			if s, tn := tr.sockets.Load(), tr.tunnels.Load(); s != 4 || tn != 1 {
+				t.Fatalf("client sockets %d, tunnel attempts %d; want 4 and one probe", s, tn)
+			}
+		})
+	}
+}
+
+func TestTunnelToAnOfflineNodeEndsTheSession4404(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tr := newTunnelRelay(t, "on")
+	id := newID(t)
+	u, _, _ := startUplink(t, ctx, tr.rs, id)
+	tunnels := relay.NewTunnels()
+	tctx := relay.WithTunnels(ctx, tunnels)
+	session(t, tctx, tr.rs.URL, id.NodeID(), u)
+	eventually(t, "the probe", func() bool { return tunnels.Supported(tr.rs.URL) })
+
+	other := newID(t) // never online
+	c, err := relay.Dial(tctx, tr.rs.URL, other.NodeID())
+	if err == nil {
+		_ = c.Send(make([]byte, 100))
+		_, err = c.Recv(ctx)
+	}
+	if relay.CodeOf(err) != wire.CodeOffline {
+		t.Fatalf("session to an offline node: %v, want 4404", err)
+	}
+}
+
+func TestRetiredAndIdleTunnelsClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tr := newTunnelRelay(t, "on")
+	id := newID(t)
+	u, _, _ := startUplink(t, ctx, tr.rs, id)
+	tunnels := relay.NewTunnels()
+	tunnels.IdleClose = 200 * time.Millisecond
+	tctx := relay.WithTunnels(ctx, tunnels)
+	session(t, tctx, tr.rs.URL, id.NodeID(), u)
+	eventually(t, "the probe", func() bool { return tunnels.Supported(tr.rs.URL) })
+
+	c, n := session(t, tctx, tr.rs.URL, id.NodeID(), u)
+	tunnels.Retire()
+	// A retired tunnel keeps its sessions; new ones get a new tunnel.
+	c2, _ := session(t, tctx, tr.rs.URL, id.NodeID(), u)
+	if got := tr.tunnels.Load(); got != 2 {
+		t.Fatalf("tunnels dialed %d, want 2 after Retire", got)
+	}
+	if err := c.Send([]byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := n.Recv(ctx); err != nil || string(got) != "old" {
+		t.Fatalf("retired tunnel's session: %q %v", got, err)
+	}
+	_ = c.Close(wire.CodeNormal)
+	eventually(t, "the retired tunnel to close with its last session", func() bool { return tr.live.Load() == 1 })
+	_ = c2.Close(wire.CodeNormal)
+	eventually(t, "the idle tunnel to close", func() bool { return tr.live.Load() == 0 })
+}

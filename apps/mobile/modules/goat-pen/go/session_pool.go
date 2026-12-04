@@ -54,10 +54,13 @@ func defaultTunnelDial(id *mobile.Identity, node *mobile.Node, service string, t
 var tunnelPool = newSessionPool(defaultTunnelDial)
 
 // EvictTunnelSessions drops every idle pooled HTTP tunnel session and keeps the busy ones from going back to the pool,
-// so the next request dials fresh. Call it when the app returns from a long background stay or the network path
-// changed: the OS may have killed the sockets without the sessions noticing yet. It returns how many idle sessions it
-// closed.
-func EvictTunnelSessions() int { return tunnelPool.evict() }
+// so the next request dials fresh, and retires the relay's multiplexed tunnels (they take no new session and close
+// with their last one). Call it when the app returns from a long background stay or the network path changed: the OS
+// may have killed the sockets without the sessions noticing yet. It returns how many idle sessions it closed.
+func EvictTunnelSessions() int {
+	mobile.RetireTunnels()
+	return tunnelPool.evict()
+}
 
 // tunnelConn is one HTTP/1.1 connection over a Pen stream. Its buffered reader lives as long as the stream, because a
 // keep-alive response may leave bytes of the next one in the buffer.

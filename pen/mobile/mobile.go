@@ -299,12 +299,21 @@ func Dial(id *Identity, node *Node, service string, timeoutMs int) (*Stream, err
 	return open(id, node, session.KindSession, nil, session.Payload{V: 1, Stream: "service", Name: service}, timeoutMs)
 }
 
+// phoneTunnels carries the phone's relay sessions on multiplexed tunnels where a relay offers them (contract
+// "Multiplexed tunnel (v2)"); elsewhere each session has a client socket of its own.
+var phoneTunnels = relay.NewTunnels()
+
+// RetireTunnels stops the open relay tunnels from taking new sessions; each closes once its sessions have ended. Call
+// it after a network path change or a long background stay: a tunnel on the old path may be dead without knowing it.
+func RetireTunnels() { phoneTunnels.Retire() }
+
 func open(id *Identity, node *Node, kind byte, psk []byte, p session.Payload, timeoutMs int) (*Stream, error) {
 	if timeoutMs <= 0 {
 		timeoutMs = 15000
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
+	ctx = relay.WithTunnels(ctx, phoneTunnels)
 	if pathrace.ControlStream(p) {
 		ctx = relay.WithControl(ctx)
 	}
