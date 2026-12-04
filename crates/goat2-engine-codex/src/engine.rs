@@ -4074,6 +4074,15 @@ impl Actor {
     async fn on_internal(&mut self, internal: Internal) {
         match internal {
             Internal::GoalActivated { result } => {
+                // As with TurnsListed and ConfigRead, apply queued notifications first so the
+                // RPC answer wins over frames read before it. A notification read after the
+                // answer but already queued can also be drained here (the same ordering limit).
+                while let Ok(inbound) = self.inbound.try_recv() {
+                    Box::pin(self.on_inbound_event(Some(inbound))).await;
+                    if self.exited {
+                        return;
+                    }
+                }
                 self.goal_activating = false;
                 match result {
                     Ok(value)
@@ -4109,6 +4118,14 @@ impl Actor {
                 mutation,
                 result,
             } => {
+                // Match the other RPC answer handlers: queued frames are applied before the
+                // answer, including the same possible post-answer frames described above.
+                while let Ok(inbound) = self.inbound.try_recv() {
+                    Box::pin(self.on_inbound_event(Some(inbound))).await;
+                    if self.exited {
+                        return;
+                    }
+                }
                 let command = match self.dispatch.as_ref() {
                     Some(Dispatch {
                         attempt: current,
