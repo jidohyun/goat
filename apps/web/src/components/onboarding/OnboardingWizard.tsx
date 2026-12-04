@@ -1,4 +1,5 @@
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
+import { useGT, useMessages } from "gt-react";
 import type { ComponentProps, ReactNode } from "react";
 
 import { CheckIcon } from "~/components/solar";
@@ -110,13 +111,15 @@ export function WizardSteps({
   readonly isStepDisabled?: (step: number) => boolean;
   readonly onStepChange?: (step: number) => void;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const Step = onStepChange ? "button" : "div";
   return (
     <>
       <ol
         className="grid auto-cols-fr grid-flow-col gap-1.5"
         role="list"
-        aria-label="Setup progress"
+        aria-label={gt("Setup progress")}
       >
         {steps.map((step, index) => {
           const done = index < currentStep;
@@ -132,7 +135,15 @@ export function WizardSteps({
                   onStepChange && "cursor-pointer disabled:cursor-default",
                 )}
                 aria-current={current ? "step" : undefined}
-                aria-label={`${step}, step ${index + 1}${done && summaries?.[index] ? `, ${summaries?.[index]}` : ""}`}
+                aria-label={
+                  done && summaries?.[index]
+                    ? gt("{step}, step {number}, {summary}", {
+                        step: m(step),
+                        number: index + 1,
+                        summary: summaries[index],
+                      })
+                    : gt("{step}, step {number}", { step: m(step), number: index + 1 })
+                }
                 onClick={onStepChange ? () => onStepChange(index) : undefined}
               >
                 <span
@@ -156,7 +167,7 @@ export function WizardSteps({
                 >
                   {done ? <CheckIcon className="size-3 shrink-0 text-primary" aria-hidden /> : null}
                   <span className="truncate">
-                    {step}
+                    {m(step)}
                     {showSummaries && done && summaries?.[index] ? `: ${summaries[index]}` : null}
                   </span>
                 </span>
@@ -166,7 +177,7 @@ export function WizardSteps({
         })}
       </ol>
       <p aria-hidden className="mt-2 flex justify-between text-xs font-medium sm:hidden">
-        <span className="truncate text-foreground">{steps[currentStep]}</span>
+        <span className="truncate text-foreground">{m(steps[currentStep] ?? "")}</span>
         <span className="shrink-0 text-muted-foreground tabular-nums">
           {currentStep + 1}/{steps.length}
         </span>

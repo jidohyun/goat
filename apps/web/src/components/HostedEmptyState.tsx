@@ -3,6 +3,7 @@ import { isGoatConnectEnabled } from "@goat/shared/goatConnect";
 import { useAuth } from "@clerk/react";
 import type { EnvironmentId } from "@goat/contracts";
 import { Link } from "@tanstack/react-router";
+import { useGT } from "gt-react";
 import { CheckIcon } from "~/components/solar";
 import { type ReactNode, useState } from "react";
 
@@ -22,6 +23,7 @@ import { WorkspacePageHeader } from "./WorkspacePageHeader";
 
 /** Home screen for the hosted app before any computer is added. */
 export function HostedEmptyState() {
+  const gt = useGT();
   const cloudEnabled = hasCloudPublicConfig();
   const localEnvironmentOff = isLocalEnvironmentDisabled();
   const hostedOrigin = isGoatConnectEnabled()
@@ -42,25 +44,25 @@ export function HostedEmptyState() {
         <Empty className="flex-1">
           <EmptyHeader>
             <EmptyTitle>
-              {localEnvironmentOff ? "This computer is off" : "No computer connected"}
+              {localEnvironmentOff ? gt("This computer is off") : gt("No computer connected")}
             </EmptyTitle>
             <EmptyDescription>
               {localEnvironmentOff
-                ? "Turn it back on, or connect a different computer."
+                ? gt("Turn it back on, or connect a different computer.")
                 : cloudEnabled
-                  ? "Your agents run on your computer."
-                  : "Your agents run on your computer. Start GOAT there first."}
+                  ? gt("Your agents run on your computer.")
+                  : gt("Your agents run on your computer. Start GOAT there first.")}
             </EmptyDescription>
           </EmptyHeader>
           <EmptyContent>
             {!cloudEnabled && hostedOrigin ? (
               <a href={hostedOrigin} className="text-sm text-primary underline">
-                Sign in at GOAT Connect
+                {gt("Sign in at GOAT Connect")}
               </a>
             ) : null}
             {localEnvironmentOff ? (
               <Button render={<Link to="/settings/connections" />} size="sm">
-                Open Connections
+                {gt("Open Connections")}
               </Button>
             ) : (
               <ol className="w-full space-y-4 text-left">
@@ -75,6 +77,7 @@ export function HostedEmptyState() {
 }
 
 function GoatConnectSteps() {
+  const gt = useGT();
   const { isLoaded, isSignedIn } = useAuth({ treatPendingAsSignedOut: true });
   const { openAuthPrompt } = useGoatConnectAuthPrompt();
   // Adding the first computer unmounts this screen. Wait for all health checks
@@ -90,11 +93,11 @@ function GoatConnectSteps() {
         {isSignedIn ? (
           <p className="flex items-center gap-1.5 text-muted-foreground">
             <CheckIcon className="size-4" />
-            Signed in
+            {gt("Signed in")}
           </p>
         ) : (
           <Button size="sm" disabled={!isLoaded} onClick={openAuthPrompt}>
-            Sign in
+            {gt("Sign in")}
           </Button>
         )}
       </SetupStep>
@@ -122,7 +125,9 @@ function GoatConnectSteps() {
                     return next;
                   }),
               }}
-              empty={<p className="text-xs text-muted-foreground">Waiting for your computer…</p>}
+              empty={
+                <p className="text-xs text-muted-foreground">{gt("Waiting for your computer…")}</p>
+              }
             />
           </div>
         ) : null}
@@ -132,6 +137,7 @@ function GoatConnectSteps() {
 }
 
 function PairingSteps() {
+  const gt = useGT();
   return (
     <>
       <SetupStep number={1}>
@@ -139,7 +145,7 @@ function PairingSteps() {
       </SetupStep>
       <SetupStep number={2}>
         <Button render={<Link to="/settings/connections" />} size="sm">
-          Add pairing link
+          {gt("Add pairing link")}
         </Button>
       </SetupStep>
     </>
@@ -162,9 +168,10 @@ function SetupStep({
 }
 
 function RunOnComputer({ command }: { readonly command: string }) {
+  const gt = useGT();
   return (
     <>
-      <p>Run on your computer:</p>
+      <p>{gt("Run on your computer:")}</p>
       <CommandBlock command={command} className="mt-2" />
       <a
         className="mt-2 inline-block text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
@@ -172,7 +179,7 @@ function RunOnComputer({ command }: { readonly command: string }) {
         target="_blank"
         rel="noreferrer noopener"
       >
-        Or download the desktop app
+        {gt("Or download the desktop app")}
       </a>
     </>
   );

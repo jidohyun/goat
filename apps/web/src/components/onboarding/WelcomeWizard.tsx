@@ -3,7 +3,6 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
   AuthTerminalOperateScope,
-  AuthTerminalReadScope,
   CommandId,
   DEFAULT_AGENT_SESSION_WINDOW_DAYS,
   defaultInstanceIdForDriver,
@@ -14,14 +13,12 @@ import {
   type ScopedProjectRef,
   type ServerConfig,
   type ServerProvider,
-  ThreadId,
 } from "@goat/contracts";
-import { scopeProjectRef, scopeThreadRef } from "@goat/client-runtime/environment";
+import { scopeProjectRef } from "@goat/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@goat/client-runtime/state/runtime";
-import * as Schema from "effect/Schema";
 import {
   ArrowRightIcon,
   ChevronRightIcon,
@@ -29,9 +26,7 @@ import {
   LinkIcon,
   MonitorIcon,
 } from "~/components/solar";
-import { useEffect, useEffectEvent, useRef, useState } from "react";
-import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
-import { useLocalStorage } from "../../hooks/useLocalStorage";
+import { useEffect, useRef, useState } from "react";
 import { hasCloudPublicConfig } from "../../cloud/publicConfig";
 import { PRIVACY_POLICY_URL } from "../../legalLinks";
 import { useGoatConnectAuthPrompt } from "../clerk/useGoatConnectAuthPrompt";
@@ -48,7 +43,7 @@ import {
   resolveOnboardingProviderLoginCommand,
   selectOnboardingProvidersByDriver,
 } from "../../onboarding/providerReadiness.logic";
-import { newProjectId, randomUUID } from "../../lib/utils";
+import { newProjectId } from "../../lib/utils";
 import { agentSessionImport } from "../../state/agentSessions";
 import { readProjects, waitForProject } from "../../state/entities";
 import { useEnvironments, usePrimaryEnvironment } from "../../state/environments";
@@ -67,15 +62,13 @@ import {
   useEnvironmentScope,
   useEnvironmentsWithScope,
 } from "../../state/session";
-import { terminalEnvironment } from "../../state/terminal";
-import { useThreadRunningTerminalIds } from "../../state/terminalSessions";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { connectPairing } from "../../connection/onboarding";
 import { ChatGptWelcomeCoordinator } from "../settings/ChatGptWelcomeCoordinator";
 import { AddManagedCodexAccountDialog, CodexSetupSection } from "../settings/CodexSetupSection";
 import { readCodexSetupMode } from "../settings/CodexSetupSection.logic";
 import { buildProviderInstanceUpdatePatch } from "../settings/SettingsPanels.logic";
-import { TerminalViewport } from "../ThreadTerminalDrawer";
+import { AgentInstallTerminal, type AgentTerminalSession } from "./AgentInstallTerminal";
 import { CloudEnvironmentConnectRows } from "../cloud/CloudEnvironmentConnectList";
 import { presentSavedCloudEnvironmentConnection } from "../cloud/cloudEnvironmentConnectionPresentation";
 import { WelcomeIdentity } from "./WelcomeIdentity";
@@ -93,16 +86,17 @@ import { Spinner } from "../ui/spinner";
 import { WizardPanel, WizardSteps, WizardPopup, WizardHeader } from "./OnboardingWizard";
 import { Dialog } from "../ui/dialog";
 import { toastManager } from "../ui/toast";
-import { useGT } from "gt-react";
+import { msg, useGT, useMessages } from "gt-react";
 import { SkippedImportDetails } from "./SkippedImportDetails";
 import { cn } from "../../lib/utils";
 
 type WizardStep = "connection" | "agents" | "memory" | "import";
 const NO_ENVIRONMENTS: readonly EnvironmentId[] = [];
 
-const AGENT_ONBOARDING_THREAD_ID = ThreadId.make("onboarding-agent-setup");
-const ONBOARDING_STAGES = ["Connect", "Agents", "Memory", "Projects"] as const;
-const SCAN_LIMIT_MESSAGE = "Scan limit reached. Some projects or conversations may be missing.";
+const ONBOARDING_STAGES = [msg("Connect"), msg("Agents"), msg("Memory"), msg("Projects")] as const;
+const SCAN_LIMIT_MESSAGE = msg(
+  "Scan limit reached. Some projects or conversations may be missing.",
+);
 
 export function WelcomeWizard({
   localAvailable,
@@ -113,6 +107,7 @@ export function WelcomeWizard({
   readonly resumeEnvironmentId?: EnvironmentId | undefined;
   readonly onDone: (projectRef?: ScopedProjectRef) => void | Promise<void>;
 }) {
+  const gt = useGT();
   const [step, setStep] = useState<WizardStep>(resumeEnvironmentId ? "agents" : "connection");
   const { environments: savedEnvironments } = useEnvironments();
   const environments = savedEnvironments.filter(isOnboardingEnvironmentAvailable);
@@ -182,7 +177,7 @@ export function WelcomeWizard({
         if (importWarning) {
           toastManager.add({
             type: "warning",
-            title: "Some history was not imported",
+            title: gt("Some history was not imported"),
             description: importWarning,
             data: { expandableContent: importDetails },
             timeout: 0,
@@ -190,7 +185,9 @@ export function WelcomeWizard({
         } else if (importedThreadCount > 0) {
           toastManager.add({
             type: "success",
-            title: `Imported ${importedThreadCount} ${importedThreadCount === 1 ? "thread" : "threads"}`,
+            title: gt("Imported {count, plural, one {# thread} other {# threads}}", {
+              count: importedThreadCount,
+            }),
           });
         }
         return true;
@@ -198,8 +195,8 @@ export function WelcomeWizard({
       .catch(() => {
         const errorToast = {
           type: "error",
-          title: "Could not finish setup",
-          description: "Your settings could not be saved. Try again.",
+          title: gt("Could not finish setup"),
+          description: gt("Your settings could not be saved. Try again."),
         } as const;
         if (completionErrorToastIdRef.current === null) {
           completionErrorToastIdRef.current = toastManager.add(errorToast);
@@ -231,7 +228,7 @@ export function WelcomeWizard({
         bottomStickOnMobile={false}
         initialFocus={() => document.getElementById("onboarding-pairing-url") ?? true}
       >
-        <WizardHeader title="Set up GOAT" identity={<WelcomeIdentity />}>
+        <WizardHeader title={gt("Set up GOAT")} identity={<WelcomeIdentity />}>
           <WizardSteps
             steps={ONBOARDING_STAGES}
             currentStep={stageIndex}
@@ -364,7 +361,7 @@ function ConnectionStep({
                   </span>
                   <span className="shrink-0 text-xs text-muted-foreground">
                     {!environment.entry.enabled && environment.connection.phase !== "unsupported"
-                      ? "Off"
+                      ? gt("Off")
                       : presentSavedCloudEnvironmentConnection(environment.connection).buttonLabel}
                   </span>
                 </span>
@@ -428,8 +425,10 @@ function ConnectionStep({
       </div>
       {skippedLabels.length > 0 ? (
         <p className="mt-4 text-xs text-muted-foreground">
-          Not connected, so setup skips {skippedLabels.join(", ")}. You can set{" "}
-          {skippedLabels.length === 1 ? "it" : "them"} up later from Settings.
+          {gt(
+            "Not connected, so setup skips {labels}. You can set {count, plural, one {it} other {them}} up later from Settings.",
+            { labels: skippedLabels.join(", "), count: skippedLabels.length },
+          )}
         </p>
       ) : null}
       <div className="mt-6 flex flex-col-reverse gap-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
@@ -453,7 +452,7 @@ function ConnectionStep({
           disabled={!ready || isPairing}
           onClick={onContinue}
         >
-          Continue
+          {gt("Continue")}
           <ArrowRightIcon className="size-3.5" />
         </Button>
       </div>
@@ -531,11 +530,11 @@ function ConnectAccountOption({
               ) : null}
             </div>
             <p className="text-sm text-muted-foreground">
-              Run this on each computer you want to connect.
+              {gt("Run this on each computer you want to connect.")}
             </p>
             <CommandBlock command="goat connect" className="mt-3" />
             <p className="mt-3 text-xs text-muted-foreground">
-              Keep GOAT running. Select the computers you want to set up above.
+              {gt("Keep GOAT running. Select the computers you want to set up above.")}
             </p>
           </div>
         </CollapsiblePanel>
@@ -553,6 +552,7 @@ function PairingForm({
   readonly setIsPairing: (value: boolean) => void;
   readonly onPaired: (environmentId: EnvironmentId) => void;
 }) {
+  const gt = useGT();
   const connectPairingEnvironment = useAtomCommand(connectPairing, { reportFailure: false });
   const [pairingUrl, setPairingUrl] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
@@ -578,7 +578,7 @@ function PairingForm({
     }
     if (isAtomCommandInterrupted(result)) return;
     const cause = squashAtomCommandFailure(result);
-    setErrorMessage(cause instanceof Error ? cause.message : "Pairing failed.");
+    setErrorMessage(cause instanceof Error ? cause.message : gt("Pairing failed."));
   };
 
   return (
@@ -592,7 +592,7 @@ function PairingForm({
       >
         <div>
           <label className="block text-sm text-muted-foreground" htmlFor="onboarding-pairing-url">
-            Pairing link
+            {gt("Pairing link")}
           </label>
           <Input
             id="onboarding-pairing-url"
@@ -632,10 +632,10 @@ function PairingForm({
               className="group flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
             >
               <ChevronRightIcon className="size-3.5 group-data-panel-open:rotate-90" />
-              Need a pairing link?
+              {gt("Need a pairing link?")}
             </CollapsibleTrigger>
             <Button type="submit" disabled={isPairing || pairingUrl.trim().length === 0}>
-              {isPairing ? "Pairing..." : "Pair"}
+              {isPairing ? gt("Pairing...") : gt("Pair")}
             </Button>
           </div>
           <CollapsiblePanel>
@@ -657,15 +657,6 @@ function PairingForm({
 const PRIMARY_AGENT_DRIVERS = ["codex", "claudeAgent"] as const;
 export type OnboardingAgentDriver = (typeof PRIMARY_AGENT_DRIVERS)[number];
 
-interface AgentTerminalSession {
-  readonly environmentId: EnvironmentId;
-  readonly driver: OnboardingAgentDriver;
-  readonly providerInstanceId: ServerProvider["instanceId"];
-  readonly cwd: string;
-  readonly command: string;
-  readonly keybindings: ServerConfig["keybindings"];
-}
-
 function AgentsStep({
   environmentIds,
   onContinue,
@@ -673,11 +664,12 @@ function AgentsStep({
   readonly environmentIds: readonly EnvironmentId[];
   readonly onContinue: () => void;
 }) {
+  const gt = useGT();
   const { environments } = useEnvironments();
   return (
     <StepShell
-      title="Connect your agents"
-      description="Choose an agent to start coding. You can add more later."
+      title={gt("Connect your agents")}
+      description={gt("Choose an agent to start coding. You can add more later.")}
     >
       <ScrollArea scrollFade className="mt-5 h-auto max-h-[min(32rem,55dvh)]">
         <div className="space-y-5 pr-3">
@@ -687,7 +679,7 @@ function AgentsStep({
               environmentId={environmentId}
               machineLabel={
                 environments.find((environment) => environment.environmentId === environmentId)
-                  ?.label ?? "Computer"
+                  ?.label ?? gt("Computer")
               }
             />
           ))}
@@ -695,7 +687,7 @@ function AgentsStep({
       </ScrollArea>
       <div className="mt-6 flex justify-end">
         <Button autoFocus onClick={onContinue}>
-          Continue
+          {gt("Continue")}
           <ArrowRightIcon className="size-3.5" />
         </Button>
       </div>
@@ -710,11 +702,14 @@ function MemoryStep({
   readonly environmentIds: readonly EnvironmentId[];
   readonly onContinue: () => void;
 }) {
+  const gt = useGT();
   const { environments } = useEnvironments();
   return (
     <StepShell
-      title="Set up memory"
-      description="GOAT can remember useful details from finished conversations. You can change these choices later in Settings > Memory."
+      title={gt("Set up memory")}
+      description={gt(
+        "GOAT can remember useful details from finished conversations. You can change these choices later in Settings > Memory.",
+      )}
     >
       <ScrollArea scrollFade className="mt-5 h-auto max-h-[min(32rem,55dvh)]">
         <div className="space-y-5 pr-3">
@@ -722,7 +717,7 @@ function MemoryStep({
             <div key={environmentId} className="space-y-2">
               <h3 className="text-sm font-medium">
                 {environments.find((environment) => environment.environmentId === environmentId)
-                  ?.label ?? "Computer"}
+                  ?.label ?? gt("Computer")}
               </h3>
               <MemoryGenerationSettings environmentId={environmentId} hideModelWhenDisabled />
               <MemorySharingChoice environmentId={environmentId} />
@@ -732,7 +727,7 @@ function MemoryStep({
       </ScrollArea>
       <div className="mt-6 flex justify-end">
         <Button autoFocus onClick={onContinue}>
-          Continue
+          {gt("Continue")}
           <ArrowRightIcon className="size-3.5" />
         </Button>
       </div>
@@ -747,6 +742,7 @@ function ConnectedAgentsStep({
   readonly environmentId: EnvironmentId;
   readonly machineLabel: string;
 }) {
+  const gt = useGT();
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
   const refreshProviders = useAtomCommand(serverEnvironment.refreshProviders, {
     reportFailure: false,
@@ -792,7 +788,7 @@ function ConnectedAgentsStep({
       <h2 className="mb-2 text-sm font-medium">{machineLabel}</h2>
       {!canOperateTerminal ? (
         <p className="mb-2 text-sm text-muted-foreground">
-          This connection cannot control terminals.
+          {gt("This connection cannot control terminals.")}
         </p>
       ) : null}
       <div className="space-y-1.5">
@@ -875,7 +871,7 @@ function ConnectedAgentsStep({
       ) ? (
         <div className="mt-3">
           <Button size="xs" variant="ghost-muted" onClick={() => setAddingAccount(true)}>
-            Connect another ChatGPT account
+            {gt("Connect another ChatGPT account")}
           </Button>
         </div>
       ) : null}
@@ -929,6 +925,7 @@ export function OnboardingCodexSetup({
   } | null;
   readonly onAutoStartConsumed: () => void;
 }) {
+  const gt = useGT();
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const update = useAtomCommand(serverEnvironment.updateSettings, "Codex setup settings");
   const instanceId =
@@ -972,7 +969,7 @@ export function OnboardingCodexSetup({
       const error = squashAtomCommandFailure(result);
       toastManager.add({
         type: "error",
-        title: "Could not change Codex setup",
+        title: gt("Could not change Codex setup"),
         description: error instanceof Error ? error.message : String(error),
       });
     });
@@ -1001,198 +998,13 @@ export function OnboardingCodexSetup({
   );
 }
 
-function AgentInstallTerminal({
-  session,
-  onCommandFinished,
-  onClose,
-}: {
-  readonly session: AgentTerminalSession;
-  readonly onCommandFinished: () => void;
-  readonly onClose: () => void;
-}) {
-  const { command, cwd, driver, environmentId, keybindings, providerInstanceId } = session;
-  const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
-  const canReadTerminal = useEnvironmentScope(environmentId, AuthTerminalReadScope);
-  const [advancedTypography] = useLocalStorage(
-    TYPOGRAPHY_ADVANCED_STORAGE_KEY,
-    false,
-    Schema.Boolean,
-  );
-  const openTerminal = useAtomCommand(terminalEnvironment.open, { reportFailure: false });
-  const writeTerminal = useAtomCommand(terminalEnvironment.write, { reportFailure: false });
-  const closeTerminal = useAtomCommand(terminalEnvironment.close, { reportFailure: false });
-  const setupQueueRef = useRef(Promise.resolve());
-  const setupGenerationRef = useRef(0);
-  const activeSetupGenerationRef = useRef<number | null>(null);
-  const [terminalId] = useState(() => `onboarding-${driver}-${randomUUID()}`);
-  const threadRef = scopeThreadRef(environmentId, AGENT_ONBOARDING_THREAD_ID);
-  const [setupAttempt, setSetupAttempt] = useState(0);
-  const [setupState, setSetupState] = useState<
-    "preparing" | "ready" | "openFailed" | "writeFailed"
-  >("preparing");
-  const terminalReady = setupState === "ready" || setupState === "writeFailed";
-  const commandRunning = useThreadRunningTerminalIds({
-    environmentId,
-    threadId: AGENT_ONBOARDING_THREAD_ID,
-  }).includes(terminalId);
-  const commandStartedRef = useRef(false);
-  const handleCommandFinished = useEffectEvent(onCommandFinished);
-
-  // oxlint-disable-next-line goat/react-effect-budget -- The setup shell stays open after its command finishes.
-  useEffect(() => {
-    if (!canOperateTerminal || !canReadTerminal) {
-      commandStartedRef.current = false;
-    } else if (commandRunning) {
-      commandStartedRef.current = true;
-    } else if (commandStartedRef.current) {
-      commandStartedRef.current = false;
-      if (
-        readEnvironmentScope(environmentId, AuthTerminalOperateScope) &&
-        readEnvironmentScope(environmentId, AuthTerminalReadScope)
-      )
-        handleCommandFinished();
-    }
-  }, [canOperateTerminal, canReadTerminal, commandRunning, environmentId]);
-
-  // StrictMode can finish a cancelled open after replacement setup; it must not close or pre-type into that
-  // session.
-  useEffect(() => {
-    const generation = setupGenerationRef.current + 1;
-    setupGenerationRef.current = generation;
-    activeSetupGenerationRef.current = generation;
-    // oxlint-disable-next-line react/set-state-in-effect -- A retry or a new command reopens the terminal, which shows as preparing until the open settles.
-    setSetupState("preparing");
-
-    setupQueueRef.current = setupQueueRef.current.then(async () => {
-      if (activeSetupGenerationRef.current !== generation) return;
-      if (!readEnvironmentScope(environmentId, AuthTerminalOperateScope)) {
-        setSetupState("openFailed");
-        return;
-      }
-      const opened = await openTerminal({
-        environmentId,
-        input: {
-          threadId: AGENT_ONBOARDING_THREAD_ID,
-          terminalId,
-          cwd,
-          providerInstanceId,
-        },
-      });
-      if (opened._tag !== "Success") {
-        if (activeSetupGenerationRef.current === generation) setSetupState("openFailed");
-        return;
-      }
-
-      if (activeSetupGenerationRef.current !== generation) return;
-      if (!readEnvironmentScope(environmentId, AuthTerminalOperateScope)) {
-        setSetupState("writeFailed");
-        return;
-      }
-
-      const wrote = await writeTerminal({
-        environmentId,
-        input: { threadId: AGENT_ONBOARDING_THREAD_ID, terminalId, data: command },
-      });
-      if (activeSetupGenerationRef.current !== generation) return;
-      setSetupState(wrote._tag === "Success" ? "ready" : "writeFailed");
-    });
-
-    // Revocation leaves the PTY running; close only while terminal access remains.
-    return () => {
-      if (activeSetupGenerationRef.current === generation) {
-        activeSetupGenerationRef.current = null;
-      }
-      setupQueueRef.current = setupQueueRef.current.then(async () => {
-        if (!readEnvironmentScope(environmentId, AuthTerminalOperateScope)) return;
-        await closeTerminal({
-          environmentId,
-          input: { threadId: AGENT_ONBOARDING_THREAD_ID, terminalId, deleteHistory: true },
-        });
-      });
-    };
-  }, [
-    closeTerminal,
-    command,
-    cwd,
-    environmentId,
-    openTerminal,
-    providerInstanceId,
-    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- Retry bumps setupAttempt to open the terminal again.
-    setupAttempt,
-    terminalId,
-    writeTerminal,
-  ]);
-
-  return (
-    <div
-      data-thread-terminal-drawer
-      className="mt-4 overflow-hidden rounded-lg border border-border/70 bg-background text-foreground"
-    >
-      <div className="flex items-center justify-between border-b border-border/60 bg-background/60 px-3 py-1.5">
-        <span className="text-2xs font-medium text-muted-foreground">
-          {!canOperateTerminal ? (
-            "This connection cannot control terminals."
-          ) : setupState === "writeFailed" ? (
-            <>
-              Run <code className="rounded bg-muted px-1 font-mono">{command}</code> in this
-              terminal.
-            </>
-          ) : setupState === "ready" ? (
-            "Review the command, then press Enter to run it."
-          ) : setupState === "openFailed" ? (
-            "Could not open the setup terminal."
-          ) : (
-            "Preparing command..."
-          )}
-        </span>
-        <div className="flex items-center gap-1">
-          {setupState === "openFailed" ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={!canOperateTerminal}
-              onClick={() => {
-                if (readEnvironmentScope(environmentId, AuthTerminalOperateScope)) {
-                  setSetupAttempt((value) => value + 1);
-                }
-              }}
-            >
-              Retry
-            </Button>
-          ) : null}
-          <Button size="xs" variant="ghost-muted" onClick={onClose}>
-            Close
-          </Button>
-        </div>
-      </div>
-      <div className="h-64">
-        {terminalReady ? (
-          <TerminalViewport
-            threadRef={threadRef}
-            threadId={AGENT_ONBOARDING_THREAD_ID}
-            terminalId={terminalId}
-            terminalLabel={`Install ${driver}`}
-            cwd={cwd}
-            providerInstanceId={providerInstanceId}
-            advancedTypography={advancedTypography}
-            onSessionExited={onClose}
-            autoFocus
-            visible
-            keybindings={keybindings}
-          />
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-const IMPORT_PERMISSION_MESSAGE = "This connection cannot import projects or thread history.";
+const IMPORT_PERMISSION_MESSAGE = msg("This connection cannot import projects or thread history.");
 
 const IMPORT_WINDOW_OPTIONS = [
-  { days: 30, label: "Last 30 days" },
-  { days: 90, label: "Last 90 days" },
-  { days: 365, label: "Last 12 months" },
-  { days: 3650, label: "All time" },
+  { days: 30, label: msg("Last 30 days") },
+  { days: 90, label: msg("Last 90 days") },
+  { days: 365, label: msg("Last 12 months") },
+  { days: 3650, label: msg("All time") },
 ] as const;
 
 interface ImportSelection {
@@ -1226,6 +1038,7 @@ function ImportStep({
   ) => Promise<boolean>;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const { environments } = useEnvironments();
   const writableEnvironments = useEnvironmentsWithScope(scans, AuthOrchestrationOperateScope);
   const createProject = useAtomCommand(projectEnvironment.create, { reportFailure: false });
@@ -1261,9 +1074,10 @@ function ImportStep({
     windowDays,
   );
   const recentKeys = new Set(recent.map((candidate) => candidate.key));
-  const windowLabel =
-    IMPORT_WINDOW_OPTIONS.find((option) => option.days === windowDays)?.label ??
-    `Last ${windowDays} days`;
+  const windowOption = IMPORT_WINDOW_OPTIONS.find((option) => option.days === windowDays);
+  const windowLabel = windowOption
+    ? m(windowOption.label)
+    : gt("Last {days} days", { days: windowDays });
   const selected = candidates.filter((candidate) =>
     importSelection?.environmentIds.has(candidate.environmentId)
       ? importSelection.keys.has(candidate.key)
@@ -1283,7 +1097,7 @@ function ImportStep({
   );
   const [importError, setImportError] = useState("");
   const visibleImportError = !canImport
-    ? IMPORT_PERMISSION_MESSAGE
+    ? m(IMPORT_PERMISSION_MESSAGE)
     : importError === IMPORT_PERMISSION_MESSAGE
       ? ""
       : importError;
@@ -1460,13 +1274,22 @@ function ImportStep({
     importedThreadCountRef.current = importedThreadCount;
     if (importedProjectsCount < selection.length) {
       if (importedThreadCount > 0 && skippedThreadCount > 0) {
-        importWarningRef.current = `Imported ${importedThreadCount} ${importedThreadCount === 1 ? "thread" : "threads"}. ${skippedThreadCount} ${skippedThreadCount === 1 ? "thread" : "threads"} could not be imported.`;
+        importWarningRef.current = gt(
+          "Imported {imported, plural, one {# thread} other {# threads}}. {skipped, plural, one {# thread} other {# threads}} could not be imported.",
+          { imported: importedThreadCount, skipped: skippedThreadCount },
+        );
       } else if (skippedThreadCount > 0) {
-        importWarningRef.current = `${skippedThreadCount} ${skippedThreadCount === 1 ? "thread could" : "threads could"} not be imported.`;
+        importWarningRef.current = gt(
+          "{count, plural, one {# thread} other {# threads}} could not be imported.",
+          { count: skippedThreadCount },
+        );
       } else if (importedThreadCount > 0) {
-        importWarningRef.current = `Imported ${importedThreadCount} ${importedThreadCount === 1 ? "thread" : "threads"}. Some thread history could not be imported.`;
+        importWarningRef.current = gt(
+          "Imported {count, plural, one {# thread} other {# threads}}. Some thread history could not be imported.",
+          { count: importedThreadCount },
+        );
       } else {
-        importWarningRef.current = "Could not import thread history.";
+        importWarningRef.current = gt("Could not import thread history.");
       }
     }
     if (skipped.length > 0) {
@@ -1480,16 +1303,18 @@ function ImportStep({
   if (scans.every((scan) => scan.data === null) && scans.some((scan) => scan.isPending)) {
     return (
       <div className="flex h-full min-h-40 flex-col">
-        <h1 className="text-2xl font-semibold tracking-tight text-foreground">Your projects</h1>
+        <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+          {gt("Your projects")}
+        </h1>
         <div className="flex flex-1 flex-col items-center justify-center gap-3 py-6">
           <Spinner size="lg" tone="muted" />
           <p className="text-center text-sm text-muted-foreground">
-            Looking for projects from Claude Code and Codex…
+            {gt("Looking for projects from Claude Code and Codex…")}
           </p>
         </div>
         <div className="flex justify-end">
           <Button variant="ghost-muted" onClick={() => void onDone()}>
-            Do not import projects
+            {gt("Do not import projects")}
           </Button>
         </div>
       </div>
@@ -1498,12 +1323,14 @@ function ImportStep({
 
   return (
     <StepShell
-      title="Import your projects"
-      description="Import projects and conversations from Claude Code and Codex on your selected computers."
+      title={gt("Import your projects")}
+      description={gt(
+        "Import projects and conversations from Claude Code and Codex on your selected computers.",
+      )}
     >
       {candidates.length > 0 ? (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 text-sm">
-          <span className="text-muted-foreground">Import conversations from</span>
+          <span className="text-muted-foreground">{gt("Import conversations from")}</span>
           <Select
             value={String(windowDays)}
             onValueChange={(value) => {
@@ -1512,13 +1339,13 @@ function ImportStep({
             }}
             disabled={isImporting}
           >
-            <SelectTrigger size="sm" className="w-44" aria-label="Conversation import window">
+            <SelectTrigger size="sm" className="w-44" aria-label={gt("Conversation import window")}>
               <SelectValue>{windowLabel}</SelectValue>
             </SelectTrigger>
             <SelectPopup align="end" alignItemWithTrigger={false}>
               {IMPORT_WINDOW_OPTIONS.map((option) => (
                 <SelectItem key={option.days} value={String(option.days)}>
-                  {option.label}
+                  {m(option.label)}
                 </SelectItem>
               ))}
             </SelectPopup>
@@ -1528,7 +1355,7 @@ function ImportStep({
       {candidates.length > 0 ? (
         <div className="mt-3 flex items-center justify-between gap-3 text-xs text-muted-foreground">
           <span role="status">
-            {selected.length} of {candidates.length} selected
+            {gt("{count} of {all} selected", { count: selected.length, all: candidates.length })}
           </span>
           <div className="flex items-center gap-1">
             <Button
@@ -1537,7 +1364,7 @@ function ImportStep({
               disabled={isImporting || selected.length === candidates.length}
               onClick={() => setSelectedKeys(new Set(candidates.map((item) => item.key)))}
             >
-              Select all
+              {gt("Select all")}
             </Button>
             <Button
               variant="ghost"
@@ -1545,15 +1372,16 @@ function ImportStep({
               disabled={isImporting || selected.length === 0}
               onClick={() => setSelectedKeys(new Set())}
             >
-              Select none
+              {gt("Select none")}
             </Button>
           </div>
         </div>
       ) : null}
       {importSelection === null && candidates.length > 0 && selected.length === 0 ? (
         <p className="mt-2 text-xs text-muted-foreground" role="status">
-          No conversations were found in this window. Choose a longer window or select projects
-          manually.
+          {gt(
+            "No conversations were found in this window. Choose a longer window or select projects manually.",
+          )}
         </p>
       ) : null}
       <ScrollArea scrollFade className="mt-2 h-auto max-h-80">
@@ -1564,7 +1392,7 @@ function ImportStep({
             );
             const label =
               environments.find((environment) => environment.environmentId === scan.environmentId)
-                ?.label ?? "Computer";
+                ?.label ?? gt("Computer");
             return (
               <fieldset
                 key={scan.environmentId}
@@ -1577,26 +1405,26 @@ function ImportStep({
                 {scan.isPending && scan.data === null ? (
                   <div className="flex items-center gap-2 py-3 text-sm text-muted-foreground">
                     <Spinner size="md" />
-                    Looking for projects…
+                    {gt("Looking for projects…")}
                   </div>
                 ) : scan.error !== null ? (
                   <div
                     role="alert"
                     className="flex items-center justify-between gap-3 text-sm text-muted-foreground"
                   >
-                    <span>Could not check projects. {scan.error}</span>
+                    <span>{gt("Could not check projects. {error}", { error: scan.error })}</span>
                     <Button variant="ghost" size="sm" onClick={scan.refresh}>
-                      Retry
+                      {gt("Retry")}
                     </Button>
                   </div>
                 ) : scanCandidates.length === 0 ? (
                   <p className="py-2 text-sm text-muted-foreground">
-                    No existing Claude Code or Codex projects found.
+                    {gt("No existing Claude Code or Codex projects found.")}
                   </p>
                 ) : null}
                 {scan.data?.truncated ? (
                   <p className="text-xs text-muted-foreground" role="status">
-                    {SCAN_LIMIT_MESSAGE}
+                    {m(SCAN_LIMIT_MESSAGE)}
                   </p>
                 ) : null}
                 <ImportCandidateList
@@ -1614,7 +1442,7 @@ function ImportStep({
       ) : null}
       <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
         <Button variant="ghost-muted" disabled={isImporting} onClick={finishAfterImport}>
-          Do not import projects
+          {gt("Do not import projects")}
         </Button>
         <Button
           autoFocus
@@ -1626,7 +1454,9 @@ function ImportStep({
                 processed: progress.processed,
                 total: progress.total,
               })
-            : `Import ${selected.length} ${selected.length === 1 ? "project" : "projects"}`}
+            : gt("Import {count, plural, one {# project} other {# projects}}", {
+                count: selected.length,
+              })}
         </Button>
       </div>
     </StepShell>

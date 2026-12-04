@@ -19,7 +19,7 @@ export function NoProjectsHero() {
 
   return (
     <SidebarInset
-      {...workspaceAreaProps("home", 1, "Home")}
+      {...workspaceAreaProps("home", 1, gt("Home"))}
       role="main"
       className="h-dvh min-h-0 overflow-hidden overscroll-y-none"
     >
