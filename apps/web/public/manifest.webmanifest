@@ -1,12 +1,12 @@
 {
   "id": "/",
-  "name": "GOAT",
-  "short_name": "GOAT",
+  "name": "Chamini",
+  "short_name": "Chamini",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#161616",
-  "theme_color": "#161616",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
   "icons": [
     {
       "src": "/favicon-32x32.png",
