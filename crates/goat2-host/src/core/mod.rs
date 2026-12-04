@@ -21,6 +21,7 @@ mod mcp_terminal;
 #[cfg(all(test, unix))]
 mod mcp_terminal_tests;
 pub(crate) mod pr_watch;
+mod providers_host;
 pub(crate) mod queue_policy;
 mod restart_recovery_helpers;
 pub mod sched;
@@ -528,29 +529,7 @@ fn refuse(state: &mut GateState) -> bool {
     }
 }
 
-/// The link an engine asked the person to open to sign in (`EngineEvent::AuthRequired.url`), kept
-/// for as long as its `signin` request is open. Memory only: such links often carry one-time
-/// codes in their query, so they never go into the thread log, whose `request.opened` keeps a
-/// bounded summary without them. The providers module hands the link to the UI as
-/// `ServerProviderAuth.action` (`goat2_contracts::AcpRegistryUrlAuthAction`).
-#[derive(Clone, PartialEq, Eq)]
-pub struct SigninLink {
-    pub thread_id: ThreadId,
-    pub request_id: RequestId,
-    pub url: String,
-    pub message: String,
-}
-
-impl std::fmt::Debug for SigninLink {
-    // The URL stays out of logs and panic messages.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SigninLink")
-            .field("thread_id", &self.thread_id)
-            .field("request_id", &self.request_id)
-            .field("url", &"<redacted>")
-            .finish_non_exhaustive()
-    }
-}
+pub use goat2_host_engines::SigninLink;
 
 /// Last sequence number given out, and each open link with the number it was set with.
 type SigninLinks = (u64, HashMap<RequestId, (u64, SigninLink)>);
@@ -1243,6 +1222,7 @@ impl Host {
         let pen_links: Arc<std::sync::Mutex<Option<Arc<crate::pen_links::PenLinks>>>> =
             Arc::default();
         let fleet_pen_links = pen_links.clone();
+        let fleet_pen_proto = crate::pen_service::pen_channel(&opts.data_dir).proto();
         let fleet_peers: crate::service::fleet_updater::RemotePeersFn = Arc::new(move || {
             let links = fleet_pen_links
                 .lock()
@@ -1255,43 +1235,27 @@ impl Host {
                 .bound_members()
                 .into_iter()
                 .map(|(pen_node_id, device_id, name)| {
-                    let label = if name.trim().is_empty() {
-                        device_id.clone()
-                    } else {
-                        name.clone()
-                    };
-                    let ssh_host = if !name.trim().is_empty() {
-                        format!("pen-{}", name.trim())
-                    } else {
-                        format!("pen-{pen_node_id}")
-                    };
-                    crate::service::fleet_updater::FleetTarget {
-                        id: device_id.clone(),
-                        host: ssh_host.clone(),
-                        machine_label: label,
-                        is_local: false,
-                        platform: "unknown".to_owned(),
-                        aliases: vec![
-                            device_id,
-                            pen_node_id.clone(),
-                            format!("pen-{pen_node_id}"),
-                            name,
-                            ssh_host,
-                        ],
-                    }
+                    crate::service::fleet_updater::pen_member_target(
+                        fleet_pen_proto,
+                        &pen_node_id,
+                        &device_id,
+                        &name,
+                    )
                 })
                 .collect()
         });
         let release_base_url = std::env::var("GOAT2_RELEASE_BASE_URL")
             .ok()
             .filter(|s| !s.trim().is_empty());
+        let fleet_backend = crate::service::fleet_updater::LiveFleetBackend::new(
+            "This machine",
+            crate::server::version(),
+            release_base_url,
+            fleet_peers,
+        )
+        .with_desktop_app_path(goat2_fleet::desktop_app::installed_path(&opts.data_dir));
         let default_fleet_updater = Arc::new(crate::service::fleet_updater::FleetUpdater::new(
-            Arc::new(crate::service::fleet_updater::LiveFleetBackend::new(
-                "This machine",
-                crate::server::version(),
-                release_base_url,
-                fleet_peers,
-            )),
+            Arc::new(fleet_backend),
         ));
         let client_tokens = crate::auth::ClientTokenStore::new(&opts.data_dir);
         let host = Self {

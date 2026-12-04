@@ -505,18 +505,7 @@ fn normalize_runtime_mode(mode: &goat2_contracts::RuntimeMode) -> goat2_contract
     }
 }
 
-/// Whether a mode string represents read-only Plan mode (e.g. `"plan"`, `"plan_mode"`,
-/// `"plan-mode"`, `"architect/plan"`, `"readonly_plan"`), avoiding false positives such as
-/// `"explanation"`.
-pub(crate) fn is_plan_mode_key(text: &str) -> bool {
-    let tail = text.trim().rsplit(['#', '/']).next().unwrap_or("").trim();
-    let key: String = tail
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    key == "plan" || key.starts_with("plan") || key.ends_with("plan") || key.contains("planmode")
-}
+pub(crate) use goat2_host_engines::providers::is_plan_mode_key;
 
 pub(crate) fn is_plan_mode_option_id(id: &str) -> bool {
     let key: String = id
@@ -10084,8 +10073,14 @@ mod handoff_tests {
     #[tokio::test]
     async fn the_registry_example_cell_returns_its_value() {
         crate::screen::test_support::ensure_helper();
-        let registry: serde_json::Value =
-            serde_json::from_str(include_str!("../mcp/registry.json")).unwrap();
+        let registry: serde_json::Value = serde_json::from_str(
+            goat2_host_mcp_catalog::SOURCES
+                .iter()
+                .find(|s| s.name == "registry.json")
+                .expect("registry.json source")
+                .json,
+        )
+        .unwrap();
         let entry = registry
             .as_array()
             .unwrap()
@@ -12944,9 +12939,14 @@ mod mcp3b_contract_tests {
 
     #[test]
     fn core_extra_catalog_entries_parse_and_match_struct_schemas() {
-        let entries: Vec<serde_json::Value> =
-            serde_json::from_str(include_str!("../mcp/catalog/core_extra.json"))
-                .expect("core_extra.json must be valid JSON array");
+        let entries: Vec<serde_json::Value> = serde_json::from_str(
+            goat2_host_mcp_catalog::SOURCES
+                .iter()
+                .find(|s| s.name == "catalog/core_extra.json")
+                .expect("core_extra.json source")
+                .json,
+        )
+        .expect("core_extra.json must be valid JSON array");
         assert_eq!(entries.len(), 5);
 
         fn check_fields<T: serde::de::DeserializeOwned + serde::Serialize>(e: &serde_json::Value) {
