@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { shouldPreserveAssistantLineBreaks } from "@goat/shared/markdownPipeline";
 import { scopeThreadRef } from "@goat/client-runtime/environment";
 import { type RunId, type ThreadId, type TurnItemId } from "@goat/contracts";
@@ -75,6 +76,7 @@ function SentMessageTimelineRow({ text }: { text: string }) {
 }
 
 function AssistantMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const gt = useGT();
   const ctx = use(TimelineRowCtx);
   // The timeline holds a streaming message's row while only its text grows.
   const liveText = useAssistantMessageText(
@@ -83,7 +85,7 @@ function AssistantMessageTimelineRow({ row }: { row: Extract<TimelineRow, { kind
   );
   const text = liveText ?? row.message.text;
   const messageText =
-    text || (row.message.streaming || row.suppressEmptyResponse ? "" : "(empty response)");
+    text || (row.message.streaming || row.suppressEmptyResponse ? "" : gt("(empty response)"));
 
   return (
     <>
@@ -145,6 +147,7 @@ function AssistantForkButton({
 }: {
   readonly projectedItem: NonNullable<Extract<TimelineRow, { kind: "message" }>["projectedItem"]>;
 }) {
+  const gt = useGT();
   const ctx = use(TimelineRowCtx);
   const [busy, setBusy] = useState(false);
   const support = useV2ItemSupport({
@@ -179,13 +182,13 @@ function AssistantForkButton({
                 anchor: { x: box.left, y: box.bottom },
               }).finally(() => setBusy(false));
             }}
-            aria-label="Fork from this response"
+            aria-label={gt("Fork from this response")}
           />
         }
       >
         {busy ? <Spinner size="xs" /> : <GitForkIcon className="size-3" />}
       </TooltipTrigger>
-      <TooltipPopup side="top">Fork from this response</TooltipPopup>
+      <TooltipPopup side="top">{gt("Fork from this response")}</TooltipPopup>
     </Tooltip>
   );
 }
@@ -277,6 +280,7 @@ function AssistantReplyButton({
   sourceThreadId: ThreadId;
   itemId: TurnItemId;
 }) {
+  const gt = useGT();
   const { threadRef } = use(TimelineRowCtx);
   const available = useReplyToResponseAvailable(threadRef?.environmentId ?? null);
   const inheritedFrom =
@@ -325,10 +329,10 @@ function AssistantReplyButton({
     toastManager.add(
       stackedThreadToast(
         outcome === "refused"
-          ? { type: "warning", title: "Answer the open question first, then reply." }
+          ? { type: "warning", title: gt("Answer the open question first, then reply.") }
           : {
               type: "warning",
-              title: "This thread's composer is not open, so the reply has nowhere to go.",
+              title: gt("This thread's composer is not open, so the reply has nowhere to go."),
             },
       ),
     );
@@ -343,13 +347,13 @@ function AssistantReplyButton({
             size="xs"
             variant="ghost-muted"
             onClick={(event) => reply(event.currentTarget)}
-            aria-label="Reply to this response"
+            aria-label={gt("Reply to this response")}
           />
         }
       >
         <ReplyIcon className="size-3" />
       </TooltipTrigger>
-      <TooltipPopup side="top">Reply to this response</TooltipPopup>
+      <TooltipPopup side="top">{gt("Reply to this response")}</TooltipPopup>
     </Tooltip>
   );
 }

@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import type { OrchestrationV2PendingBackgroundTask } from "@goat/contracts";
 import { backgroundWorkHoldsCompletion } from "@goat/shared/orchestrationV2PendingBackgroundWork";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
@@ -17,13 +18,14 @@ export function BackgroundWorkDetails({
 }: {
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
 }) {
+  const gt = useGT();
   const locale = useFormattingLocale();
   return (
     <Dialog>
-      <DialogTrigger render={<Button size="xs" variant="ghost" />}>Details</DialogTrigger>
+      <DialogTrigger render={<Button size="xs" variant="ghost" />}>{gt("Details")}</DialogTrigger>
       <DialogPopup>
         <DialogHeader>
-          <DialogTitle>Background work</DialogTitle>
+          <DialogTitle>{gt("Background work")}</DialogTitle>
         </DialogHeader>
         <DialogPanel>
           <div className="space-y-5">
@@ -33,11 +35,11 @@ export function BackgroundWorkDetails({
                   {task.description && task.description !== task.command
                     ? task.description
                     : task.command
-                      ? "Command"
+                      ? gt("Command")
                       : task.kind.replaceAll("_", " ")}
                 </h3>
                 <p className="text-xs text-muted-foreground">
-                  {backgroundWorkHoldsCompletion([task]) ? "Waiting" : "Running"}
+                  {backgroundWorkHoldsCompletion([task]) ? gt("Waiting") : gt("Running")}
                 </p>
                 {task.startedAt ? (
                   <p className="text-xs text-muted-foreground">

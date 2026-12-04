@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import type { CommandOutputView } from "@goat/client-runtime/state/command-output";
 import type { EnvironmentId, ThreadId, TurnItemId } from "@goat/contracts";
 import { TERMINAL_PALETTES, terminalOutputSpans } from "@goat/shared/terminalOutput";
@@ -31,6 +32,7 @@ export function CommandOutputPanel(props: {
   readonly itemId: TurnItemId;
   readonly source?: TurnItemSource["commandOutput"] | undefined;
 }) {
+  const gt = useGT();
   const input = { threadId: props.threadId, itemId: props.itemId };
   const { data, error } = useEnvironmentQuery<CommandOutputView, unknown>(
     props.source
@@ -49,14 +51,22 @@ export function CommandOutputPanel(props: {
   });
 
   if (text.length === 0) {
-    if (error) return <div className="text-destructive">Couldn&apos;t load output: {error}</div>;
-    if (data === null) return <div className="text-muted-foreground italic">Loading output…</div>;
-    return data.running ? null : <div className="text-muted-foreground italic">No output.</div>;
+    if (error) {
+      return (
+        <div className="text-destructive">{gt("Couldn't load output: {error}", { error })}</div>
+      );
+    }
+    if (data === null) {
+      return <div className="text-muted-foreground italic">{gt("Loading output…")}</div>;
+    }
+    return data.running ? null : (
+      <div className="text-muted-foreground italic">{gt("No output.")}</div>
+    );
   }
   // Parse after all hooks to preserve the text/theme compiler cache.
   const spans = terminalOutputSpans(text, TERMINAL_PALETTES[resolvedTheme]);
   return (
-    <CopyRegion text={text} label="Copy output">
+    <CopyRegion text={text} label={gt("Copy output")}>
       <div
         ref={scrollRef}
         onScroll={(event) => {
@@ -67,7 +77,7 @@ export function CommandOutputPanel(props: {
         className="scroll-edge-fade max-h-48 overflow-auto pe-7 text-foreground/80"
       >
         {data?.output.truncated ? (
-          <div className="text-muted-foreground italic">Earlier output not shown</div>
+          <div className="text-muted-foreground italic">{gt("Earlier output not shown")}</div>
         ) : null}
         {spans.map((span, index) =>
           span.style === null ? (

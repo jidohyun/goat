@@ -1,3 +1,4 @@
+import { msg, useGT, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import { MemoryOperationId, type EnvironmentId, type MemoryHubSettingsView } from "@goat/contracts";
 import { useEffect, useState } from "react";
@@ -9,6 +10,8 @@ import { Switch } from "../ui/switch";
 import { SettingsRow, SettingsSection } from "../settings/settingsLayout";
 
 export function MemorySharingChoice({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const m = useMessages();
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const canGet = useAtomValue(memoryEnvironment.hubSettingsGet.permissionAtom(environmentId));
   const canUpdate = useAtomValue(memoryEnvironment.hubSettingsUpdate.permissionAtom(environmentId));
@@ -23,7 +26,7 @@ export function MemorySharingChoice({ environmentId }: { readonly environmentId:
     void get({ environmentId, input: {} }).then((result) => {
       if (!current) return;
       if (result._tag === "Success") setHub(result.value);
-      else setError("Could not load sharing settings.");
+      else setError(msg("Could not load sharing settings."));
     });
     return () => {
       current = false;
@@ -31,18 +34,18 @@ export function MemorySharingChoice({ environmentId }: { readonly environmentId:
   }, [canGet, environmentId, get]);
   if (!config?.settings.memoryEnabled) return null;
   return (
-    <SettingsSection title="Sharing">
+    <SettingsSection title={gt("Sharing")}>
       <SettingsRow
-        title="Sync across devices"
+        title={gt("Sync across devices")}
         description={
           hub?.settings.mode === "member"
-            ? "This device shares memory as a member. Change sharing in Settings > Memory."
-            : "Share this device's memory with your other connected devices."
+            ? gt("This device shares memory as a member. Change sharing in Settings > Memory.")
+            : gt("Share this device's memory with your other connected devices.")
         }
-        status={error ? <span role="alert">{error}</span> : undefined}
+        status={error ? <span role="alert">{m(error)}</span> : undefined}
         control={
           <Switch
-            aria-label="Sync across devices"
+            aria-label={gt("Sync across devices")}
             checked={hub?.settings.mode !== "disabled" && hub !== null}
             disabled={!hub || !canUpdate || busy || hub.settings.mode === "member"}
             onCheckedChange={(checked) => {
@@ -59,7 +62,8 @@ export function MemorySharingChoice({ environmentId }: { readonly environmentId:
                 },
               }).then((result) => {
                 if (result._tag === "Success") setHub(result.value.view);
-                else setError("Could not update sharing. Review Settings > Memory and try again.");
+                else
+                  setError(gt("Could not update sharing. Review Settings > Memory and try again."));
                 setBusy(false);
               });
             }}

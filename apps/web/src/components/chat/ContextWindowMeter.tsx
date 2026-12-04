@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { Button } from "../ui/button";
 import { cn } from "~/lib/utils";
 import { type ContextWindowSnapshot, formatContextWindowTokens } from "~/lib/contextWindow";
@@ -29,8 +30,9 @@ export function ContextWindowMeter(props: {
   compactDisabled?: boolean | undefined;
   compactDisabledReason?: string | null | undefined;
 }) {
+  const gt = useGT();
   const { usage, modelDisplayName, onCompact, compactDisabled, compactDisabledReason } = props;
-  const unreportedMessage = props.unreportedMessage ?? "No usage reported yet";
+  const unreportedMessage = props.unreportedMessage ?? gt("No usage reported yet");
   const usedPercentage = formatPercentage(usage?.usedPercentage ?? null);
   const normalizedPercentage = Math.max(0, Math.min(100, usage?.usedPercentage ?? 0));
   const leftPercentage = formatContextWindowRemainingPercentage(usage?.usedPercentage ?? null);
@@ -57,10 +59,12 @@ export function ContextWindowMeter(props: {
             className="size-7"
             aria-label={
               usage === null
-                ? `Context window: ${unreportedMessage}`
+                ? gt("Context window: {status}", { status: unreportedMessage })
                 : usage.maxTokens !== null && usedPercentage
-                  ? `Context window ${usedPercentage} used`
-                  : `Context window ${formatContextWindowTokens(usage.usedTokens)} tokens used`
+                  ? gt("Context window {usedPercentage} used", { usedPercentage })
+                  : gt("Context window {usedTokens} tokens used", {
+                      usedTokens: formatContextWindowTokens(usage.usedTokens),
+                    })
             }
           >
             <span className="relative flex size-4 items-center justify-center">
@@ -108,28 +112,35 @@ export function ContextWindowMeter(props: {
       >
         <div className="flex flex-col gap-2 p-(--floating-content-inset)">
           <div className="flex flex-col items-center gap-0.5 text-center text-xs leading-5 tabular-nums">
-            <div className="text-muted-foreground">Context window:</div>
+            <div className="text-muted-foreground">{gt("Context window:")}</div>
             {usage === null ? (
               <div className="font-medium">{unreportedMessage}</div>
             ) : usage.maxTokens !== null && usedPercentage ? (
               <>
                 <div className={cn("font-medium", isOverloaded && "text-error-foreground")}>
-                  {usedPercentage} used ({leftPercentage} left)
+                  {gt("{usedPercentage} used ({leftPercentage} left)", {
+                    usedPercentage,
+                    leftPercentage,
+                  })}
                 </div>
                 <div className="font-medium">
-                  {formatContextWindowTokens(usage.usedTokens)} /{" "}
-                  {formatContextWindowTokens(usage.maxTokens ?? null)} tokens used
+                  {gt("{usedTokens} / {maxTokens} tokens used", {
+                    usedTokens: formatContextWindowTokens(usage.usedTokens),
+                    maxTokens: formatContextWindowTokens(usage.maxTokens ?? null),
+                  })}
                 </div>
               </>
             ) : (
               <div className="font-medium">
-                {formatContextWindowTokens(usage.usedTokens)} tokens used
+                {gt("{usedTokens} tokens used", {
+                  usedTokens: formatContextWindowTokens(usage.usedTokens),
+                })}
               </div>
             )}
           </div>
           {showTotalProcessed ? (
             <div className="flex items-center justify-between gap-3 text-2xs leading-4">
-              <span className="text-secondary-label">Total processed</span>
+              <span className="text-secondary-label">{gt("Total processed")}</span>
               <span className="font-medium tabular-nums text-secondary-label">
                 {formatContextWindowTokens(totalProcessedTokens)}
               </span>
@@ -137,7 +148,7 @@ export function ContextWindowMeter(props: {
           ) : null}
           {usage?.cost != null ? (
             <div className="flex items-center justify-between gap-3 text-2xs leading-4">
-              <span className="text-secondary-label">Cost</span>
+              <span className="text-secondary-label">{gt("Cost")}</span>
               <span className="font-medium tabular-nums text-secondary-label">
                 {formatContextWindowCost(usage.cost)}
               </span>
@@ -158,7 +169,7 @@ export function ContextWindowMeter(props: {
                 onClick={onCompact}
               >
                 <Minimize2Icon aria-hidden="true" />
-                Compact context
+                {gt("Compact context")}
               </Button>
               {compactDisabled && compactDisabledReason ? (
                 <div className="text-pretty text-secondary-label text-2xs">
