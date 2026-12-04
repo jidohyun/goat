@@ -943,10 +943,8 @@ mod spawn_error_detail_tests {
     // searched; a program named by path keeps the OS error as is.
     #[tokio::test]
     async fn a_missing_bare_program_names_the_path_it_searched() {
-        let empty = std::env::temp_dir().join(format!(
-            "goat2-spawn-detail-codex-{}",
-            std::process::id()
-        ));
+        let empty =
+            std::env::temp_dir().join(format!("goat2-spawn-detail-codex-{}", std::process::id()));
         std::fs::create_dir_all(&empty).unwrap();
         let mut own_path = Launch::new("goat2-missing-agent");
         own_path
@@ -957,12 +955,17 @@ mod spawn_error_detail_tests {
             .expect("nothing to spawn");
         let detail = own_path.spawn_error_detail(&error);
         assert!(
-            detail.starts_with("not found on the provider's PATH setting; set the provider's binary path"),
+            detail.starts_with(
+                "not found on the provider's PATH setting; set the provider's binary path"
+            ),
             "{detail}"
         );
         let inherited = Launch::new("goat2-missing-agent");
         let detail = inherited.spawn_error_detail(&error);
-        assert!(detail.starts_with("not found on this GOAT server's PATH;"), "{detail}");
+        assert!(
+            detail.starts_with("not found on this GOAT server's PATH;"),
+            "{detail}"
+        );
         let named = Launch::new(empty.join("goat2-missing-agent"));
         let error = ChildProcess::spawn(&named).err().expect("nothing to spawn");
         assert_eq!(named.spawn_error_detail(&error), error.to_string());

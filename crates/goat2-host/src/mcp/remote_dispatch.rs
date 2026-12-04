@@ -1935,7 +1935,7 @@ pub async fn thread_launch(host: &Host, caller: &Caller, args: ThreadLaunchArgs)
     let mut cwd = match args
         .cwd
         .as_deref()
-        .map(crate::worktree::wiring::requested_cwd)
+        .map(crate::worktree::requested_cwd::requested_cwd)
         .transpose()
     {
         Ok(cwd) => cwd,
@@ -4963,7 +4963,7 @@ async fn execute_remote_launch(
     // The sender forwards the cwd as its caller wrote it: `~` means THIS host's home.
     let mut resolved_cwd = match cwd
         .as_deref()
-        .map(crate::worktree::wiring::requested_cwd)
+        .map(crate::worktree::requested_cwd::requested_cwd)
         .transpose()
     {
         Ok(cwd) => cwd,

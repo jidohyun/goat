@@ -4706,7 +4706,7 @@ impl Actor {
                     if host.is_shutting_down() {
                         approval_guards.clear();
                         Err("the host is shutting down".to_owned())
-                    } else if let Some(reason) = missing_working_folder(&spec.engine.cwd).await {
+                    } else if let Some(reason) = missing_working_folder(&spec_cwd).await {
                         approval_guards.clear();
                         Err(reason)
                     } else {

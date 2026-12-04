@@ -4346,7 +4346,7 @@ impl McpHost for Host {
         let requested_cwd = match args
             .cwd
             .as_deref()
-            .map(crate::worktree::wiring::requested_cwd)
+            .map(crate::worktree::requested_cwd::requested_cwd)
             .transpose()
         {
             Ok(cwd) => cwd,

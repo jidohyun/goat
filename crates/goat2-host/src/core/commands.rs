@@ -4531,7 +4531,7 @@ async fn execute_1(
                 None => first_line_title(text.as_deref().unwrap_or("")),
             });
             let cwd = cwd
-                .map(|cwd| crate::worktree::wiring::requested_cwd(&cwd))
+                .map(|cwd| crate::worktree::requested_cwd::requested_cwd(&cwd))
                 .transpose()
                 .map_err(|message| -> Refused {
                     command_error(Reason::InvalidRequest, message).into()
