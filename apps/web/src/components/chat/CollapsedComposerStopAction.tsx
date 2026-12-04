@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import type { MouseEventHandler, ReactNode } from "react";
 import { ArrowUpIcon, PlayIcon, SquareIcon } from "~/components/solar";
 import { cn } from "~/lib/utils";
@@ -15,6 +16,7 @@ type StopProps = {
 };
 
 export function CollapsedComposerStopAction(props: StopProps & { children: ReactNode }) {
+  const gt = useGT();
   const stop = useComposerStopState(props.runId, props.canInterrupt, props.canOperateThread);
   if (
     !(props.canInterrupt || stop.phase === "pending" || stop.phase === "timedOut") ||
@@ -22,7 +24,7 @@ export function CollapsedComposerStopAction(props: StopProps & { children: React
     props.isEditingQueuedMessage
   )
     return props.children;
-  const label = stop.phase === "pending" ? "Stopping" : "Stop generation";
+  const label = stop.phase === "pending" ? gt("Stopping") : gt("Stop generation");
   return (
     <span
       data-chat-composer-transition-actions="true"
@@ -51,7 +53,7 @@ export function CollapsedComposerStopAction(props: StopProps & { children: React
         >
           <SquareIcon className="size-3.5 fill-current" aria-hidden="true" />
         </TooltipTrigger>
-        <TooltipPopup>{stop.phase === "pending" ? "Stopping…" : "Interrupt"}</TooltipPopup>
+        <TooltipPopup>{stop.phase === "pending" ? gt("Stopping…") : gt("Interrupt")}</TooltipPopup>
       </Tooltip>
     </span>
   );

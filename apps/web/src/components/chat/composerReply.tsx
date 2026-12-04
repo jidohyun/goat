@@ -1,3 +1,4 @@
+import { gtFallback, useGT } from "gt-react";
 import { scopeThreadRef } from "@goat/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@goat/client-runtime/state/shell";
 import type {
@@ -51,6 +52,7 @@ export function withReplyReference(prompt: string, replyTo: ResponseContextRecor
 export function refuseReplyTheServerDrops(
   replyTo: ResponseContextRecord | null,
   environmentId: EnvironmentId,
+  gt: ReturnType<typeof useGT> = gtFallback,
 ): boolean {
   if (!replyTo) return false;
   const config = appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId);
@@ -58,9 +60,10 @@ export function refuseReplyTheServerDrops(
   toastManager.add(
     stackedThreadToast({
       type: "warning",
-      title: "This machine's server can't take replies",
-      description:
+      title: gt("This machine's server can't take replies"),
+      description: gt(
         "Update GOAT on that machine, or cancel the reply above the composer and send again.",
+      ),
     }),
   );
   return true;
@@ -90,6 +93,7 @@ export const draftReplyTo = (target: ComposerThreadTarget): ResponseContextRecor
 export function refuseReplyWhoseHolderIsGone(
   replyTo: ResponseContextRecord | null,
   target: ComposerThreadTarget | null,
+  gt: ReturnType<typeof useGT> = gtFallback,
 ): boolean {
   if (!replyTo || target === null || typeof target === "string") return false;
   const { citation } = replyTo;
@@ -98,9 +102,10 @@ export function refuseReplyWhoseHolderIsGone(
   toastManager.add(
     stackedThreadToast({
       type: "warning",
-      title: "Can't find the response this replies to",
-      description:
+      title: gt("Can't find the response this replies to"),
+      description: gt(
         "GOAT can't find the thread that held it here. It may have been deleted or archived. Cancel the reply above the composer and send again.",
+      ),
     }),
   );
   return true;
@@ -114,10 +119,11 @@ export function refuseReplyThatGoesUnread(
   replyTo: ResponseContextRecord | null,
   environmentId: EnvironmentId,
   target: ComposerThreadTarget | null,
+  gt: ReturnType<typeof useGT> = gtFallback,
 ): boolean {
   return (
-    refuseReplyTheServerDrops(replyTo, environmentId) ||
-    refuseReplyWhoseHolderIsGone(replyTo, target)
+    refuseReplyTheServerDrops(replyTo, environmentId, gt) ||
+    refuseReplyWhoseHolderIsGone(replyTo, target, gt)
   );
 }
 
@@ -170,6 +176,7 @@ export function useReplyBannerItems(
   target: ComposerThreadTarget,
   replyTo: ResponseContextRecord | null,
 ): ReadonlyArray<ComposerBannerStackItem> {
+  const gt = useGT();
   const navigate = useNavigate();
   const setReplyTo = useComposerDraftStore((store) => store.setReplyTo);
   if (!replyTo) return [];
@@ -179,8 +186,10 @@ export function useReplyBannerItems(
       variant: "default",
       icon: <ReplyIcon />,
       title: replyTo.subagents
-        ? `Replying to ${replyTo.subagents.map((subagent) => subagent.title).join(", ")}`
-        : "Replying to",
+        ? gt("Replying to {names}", {
+            names: replyTo.subagents.map((subagent) => subagent.title).join(", "),
+          })
+        : gt("Replying to"),
       description: (
         <button
           type="button"
@@ -190,7 +199,7 @@ export function useReplyBannerItems(
           {assistantCitationLabel(replyTo.citation)}
         </button>
       ),
-      dismissLabel: "Cancel reply",
+      dismissLabel: gt("Cancel reply"),
       onDismiss: () => setReplyTo(target, null),
     },
   ];

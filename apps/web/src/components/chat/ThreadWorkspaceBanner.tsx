@@ -5,6 +5,7 @@ import {
   type ThreadWorkspaceStatus,
 } from "@goat/contracts";
 import { squashAtomCommandFailure } from "@goat/client-runtime/state/runtime";
+import { msg, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
@@ -19,6 +20,8 @@ export function threadWorkspaceNeedsAttention(status: ThreadWorkspaceStatus | nu
   );
 }
 
+const RESTORE_WORKTREE_ERROR = msg("Could not restore the worktree.");
+
 export function ThreadWorkspaceBanner({
   threadRef,
   status,
@@ -28,6 +31,8 @@ export function ThreadWorkspaceBanner({
   status: ThreadWorkspaceStatus;
   refresh: () => void;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const restore = useAtomCommand(serverEnvironment.restoreThreadWorkspace, {
     reportFailure: false,
   });
@@ -70,10 +75,10 @@ export function ThreadWorkspaceBanner({
             ? failure.detail
             : failure instanceof Error
               ? failure.message
-              : "Could not restore the worktree.",
+              : RESTORE_WORKTREE_ERROR,
         );
       },
-      () => failed("Could not restore the worktree."),
+      () => failed(RESTORE_WORKTREE_ERROR),
     );
   };
   const recovery =
@@ -83,21 +88,21 @@ export function ThreadWorkspaceBanner({
   const [title, body] =
     setupOnly || recovery === null
       ? [
-          "This worktree was recreated, but its setup did not finish.",
-          "GOAT runs setup again before the next turn. You can also run it now.",
+          gt("This worktree was recreated, but its setup did not finish."),
+          gt("GOAT runs setup again before the next turn. You can also run it now."),
         ]
       : status.state === "cleaned"
-        ? ["This thread's worktree was cleaned up to save space.", recovery.body]
-        : ["This thread's worktree folder is missing.", recovery.body];
+        ? [gt("This thread's worktree was cleaned up to save space."), recovery.body]
+        : [gt("This thread's worktree folder is missing."), recovery.body];
   const primary = setupOnly
     ? pending === "restore"
-      ? "Running setup…"
-      : "Run setup now"
+      ? gt("Running setup…")
+      : gt("Run setup now")
     : pending === "restore"
-      ? "Restoring…"
+      ? gt("Restoring…")
       : status.state === "cleaned"
-        ? "Restore"
-        : "Recreate";
+        ? gt("Restore")
+        : gt("Recreate");
   return (
     <div className="flex flex-wrap items-center gap-2 p-2">
       <div className="min-w-0 flex-1">
@@ -105,7 +110,10 @@ export function ThreadWorkspaceBanner({
         <div>{body}</div>
         {error && (
           <div role="alert">
-            {error} Start in a new worktree to keep working; the branch and any snapshot stay.
+            {gt(
+              "{error} Start in a new worktree to keep working; the branch and any snapshot stay.",
+              { error: error === RESTORE_WORKTREE_ERROR ? m(error) : error },
+            )}
           </div>
         )}
       </div>
@@ -121,7 +129,7 @@ export function ThreadWorkspaceBanner({
       )}
       {!setupOnly && (
         <Button size="xs" variant="ghost" disabled={pending !== null} onClick={() => run("fresh")}>
-          {pending === "fresh" ? "Starting…" : "Start in a new worktree"}
+          {pending === "fresh" ? gt("Starting…") : gt("Start in a new worktree")}
         </Button>
       )}
     </div>

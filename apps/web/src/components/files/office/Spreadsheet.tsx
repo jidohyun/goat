@@ -1,3 +1,5 @@
+import { msg, useGT, useMessages } from "gt-react";
+import { useStableCallback } from "~/hooks/useStableCallback";
 import { observeResize } from "~/lib/observeResize";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -49,6 +51,14 @@ export default function Spreadsheet(props: {
   onError: (cause: unknown) => void;
 }) {
   const { onError, bytes: source, onDetails, view } = props;
+  const gt = useGT();
+  const m = useMessages();
+  const reportDetails = useStableCallback((count: number) =>
+    onDetails(gt("{count, plural, one {# sheet} other {# sheets}}", { count })),
+  );
+  const reportNoSheets = useStableCallback(() =>
+    onError(new Error(gt("This workbook has no visible sheets."))),
+  );
   const [preview, setPreview] = useState<{ opened: Opened; error?: string }>();
   const picking = useRef<AbortController | null>(null);
   // oxlint-disable-next-line goat/react-effect-budget -- Open the workbook worker and cancel workbook and sheet requests when the source changes or unmounts.
@@ -67,9 +77,12 @@ export default function Spreadsheet(props: {
     void engine
       .call("open", { bytes, view }, { transfer: [bytes], signal: controller.signal })
       .then((value) => {
-        if (!value) throw new Error("This workbook has no visible sheets.");
+        if (!value) {
+          if (!controller.signal.aborted) reportNoSheets();
+          return;
+        }
         setPreview({ opened: { ...value, engine } });
-        onDetails(`${value.tabs.length} sheet${value.tabs.length === 1 ? "" : "s"}`);
+        reportDetails(value.tabs.length);
       })
       .catch(fail);
     return () => {
@@ -77,7 +90,7 @@ export default function Spreadsheet(props: {
       picking.current?.abort();
       engine.close();
     };
-  }, [source, view, onDetails, onError]);
+  }, [source, view, onError, reportDetails, reportNoSheets]);
   const show = (sheet: number, target?: CellAddr) => {
     if (!preview) return;
     const { opened } = preview;
@@ -93,14 +106,14 @@ export default function Spreadsheet(props: {
       })
       .catch(() => {
         if (!controller.signal.aborted)
-          setPreview({ opened, error: "This sheet could not be opened." });
+          setPreview({ opened, error: msg("This sheet could not be opened.") });
       });
   };
   if (!preview) return <FileSurfaceLoading />;
   const { opened, error } = preview;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {error ? <FileSurfaceNotice>{error}</FileSurfaceNotice> : null}
+      {error ? <FileSurfaceNotice>{m(error)}</FileSurfaceNotice> : null}
       <SpreadsheetGrid
         key={opened.layout.info.activeSheet}
         engine={opened.engine}
@@ -113,7 +126,7 @@ export default function Spreadsheet(props: {
       />
       <div
         role="tablist"
-        aria-label="Sheets"
+        aria-label={gt("Sheets")}
         className="flex h-9 shrink-0 items-center gap-1 overflow-x-auto border-t border-border px-2"
         onKeyDown={(event) => {
           const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
@@ -160,6 +173,7 @@ function SpreadsheetGrid(props: {
   onNavigate: (sheet: string, cell: CellAddr) => void;
 }) {
   const { onNavigate, layout, engine, initialCell } = props;
+  const m = useMessages();
   const scroller = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const spacer = useRef<HTMLDivElement>(null);
@@ -288,7 +302,7 @@ function SpreadsheetGrid(props: {
             received = order;
             if (!reply) {
               if (requested === key) requested = "";
-              setNotice("These cells could not be drawn. Try scrolling to another area.");
+              setNotice(msg("These cells could not be drawn. Try scrolling to another area."));
               return;
             }
             if (
@@ -313,7 +327,7 @@ function SpreadsheetGrid(props: {
           .catch((cause: unknown) => {
             if (!(cause instanceof SupersededError) && !controller.signal.aborted) {
               if (requested === key) requested = "";
-              setNotice("These cells could not be drawn.");
+              setNotice(msg("These cells could not be drawn."));
             }
           });
       }
@@ -546,7 +560,7 @@ function SpreadsheetGrid(props: {
         schedule();
         if (track.delta === 0) return;
         resizingPending = true;
-        setNotice("Resizing preview...");
+        setNotice(msg("Resizing preview..."));
         void engine
           .call(
             "resize",
@@ -568,7 +582,9 @@ function SpreadsheetGrid(props: {
             schedule();
           })
           .catch(() => {
-            if (!controller.signal.aborted) setNotice("This row or column could not be resized.");
+            if (!controller.signal.aborted) {
+              setNotice(msg("This row or column could not be resized."));
+            }
           })
           .finally(() => {
             resizingPending = false;
@@ -613,7 +629,7 @@ function SpreadsheetGrid(props: {
         right: Math.min(selected.right, Math.max(selected.left, used?.right ?? 0)),
       };
       if ((clipped.bottom - clipped.top + 1) * (clipped.right - clipped.left + 1) > 200_000) {
-        setNotice("Select fewer than 200,000 cells to copy.");
+        setNotice(msg("Select fewer than 200,000 cells to copy."));
         return;
       }
       void engine
@@ -623,7 +639,9 @@ function SpreadsheetGrid(props: {
           return navigator.clipboard.writeText(text);
         })
         .catch(() => {
-          if (!controller.signal.aborted) setNotice("The selected cells could not be copied.");
+          if (!controller.signal.aborted) {
+            setNotice(msg("The selected cells could not be copied."));
+          }
         });
     };
     const key = (event: KeyboardEvent) => {
@@ -758,7 +776,7 @@ function SpreadsheetGrid(props: {
           role="status"
           className="absolute inset-x-3 bottom-3 rounded-md bg-background p-2 text-xs text-foreground shadow-md"
         >
-          {notice}
+          {m(notice)}
         </div>
       ) : null}
     </div>

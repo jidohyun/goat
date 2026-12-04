@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { CopyIcon } from "~/components/solar";
 import { CheckIcon } from "~/components/solar";
 import { useAtomValue } from "@effect/atom-react";
@@ -77,6 +78,7 @@ export function FileViewMenu(props: {
   readResult: ProjectReadFileResult | null;
   onRefresh?: (() => void) | undefined;
 }) {
+  const gt = useGT();
   const { relativePath, fullPath } = resolveFilePathCopyTargets(props);
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const fileContextMenu = useFileContextMenu(props.environmentId);
@@ -87,7 +89,11 @@ export function FileViewMenu(props: {
   const { copyToClipboard, isCopied } = useCopyToClipboard({
     target: props.filePath,
     onError: (error) =>
-      toastManager.add({ type: "error", title: "Could not copy file", description: error.message }),
+      toastManager.add({
+        type: "error",
+        title: gt("Could not copy file"),
+        description: error.message,
+      }),
   });
   const view = () => triggerRef.current?.closest<HTMLElement>("[data-file-view]") ?? null;
   const focusView = () => {
@@ -96,11 +102,14 @@ export function FileViewMenu(props: {
   };
   const copyContents = () =>
     props.readResult === null
-      ? toastManager.add({ type: "error", title: "Open a text file to copy its contents" })
+      ? toastManager.add({ type: "error", title: gt("Open a text file to copy its contents") })
       : copyFileContents(props.filePath, { _tag: "Success", value: props.readResult });
   const reveal = () =>
     fileContextMenu.capabilities.revealLabel === undefined
-      ? toastManager.add({ type: "error", title: "Reveal is not available on this environment" })
+      ? toastManager.add({
+          type: "error",
+          title: gt("Reveal is not available on this environment"),
+        })
       : fileContextMenu.activate("reveal-in-folder", {
           environmentId: props.environmentId,
           filePath: props.filePath,
@@ -210,7 +219,7 @@ export function FileViewMenu(props: {
       <FileShortcutsHelp />
       {copyableContents ? (
         <FileSurfaceAction
-          label={isCopied ? "Copied" : "Copy contents"}
+          label={isCopied ? gt("Copied") : gt("Copy contents")}
           onPress={() => copyToClipboard(copyableContents, undefined)}
         >
           {isCopied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
@@ -222,16 +231,20 @@ export function FileViewMenu(props: {
             render={
               <MenuTrigger
                 ref={triggerRef}
-                render={<Button variant="ghost-muted" size="icon-sm" aria-label="Copy file path" />}
+                render={
+                  <Button variant="ghost-muted" size="icon-sm" aria-label={gt("Copy file path")} />
+                }
               />
             }
           >
             <CopyIcon className="size-3.5" />
           </TooltipTrigger>
           <TooltipPopup>
-            <div>Copy path</div>
+            <div>{gt("Copy path")}</div>
             <div className="text-muted-foreground">
-              Relative paths start at {props.workspaceRoot}
+              {gt("Relative paths start at {workspaceRoot}", {
+                workspaceRoot: props.workspaceRoot,
+              })}
             </div>
           </TooltipPopup>
         </Tooltip>
@@ -239,20 +252,20 @@ export function FileViewMenu(props: {
           {relativePath !== null
             ? item(
                 "files.copyRelativePath",
-                "Copy relative path",
+                gt("Copy relative path"),
                 () => void copyFilePath(relativePath, "Relative path"),
               )
             : null}
           {fullPath !== null
             ? item(
                 "files.copyPath",
-                "Copy full path",
+                gt("Copy full path"),
                 () => void copyFilePath(fullPath, "Full path"),
               )
             : null}
-          {item("files.copyName", "Copy name", () => void copyFileNames([props.filePath]))}
+          {item("files.copyName", gt("Copy name"), () => void copyFileNames([props.filePath]))}
           {props.readResult !== null
-            ? item("files.copyContents", "Copy contents", () => void copyContents())
+            ? item("files.copyContents", gt("Copy contents"), () => void copyContents())
             : null}
         </MenuPopup>
       </Menu>

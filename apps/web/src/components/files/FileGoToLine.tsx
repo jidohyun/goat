@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useEffect, useRef, useState } from "react";
 
 import { InputGroup, InputGroupInput } from "~/components/ui/input-group";
@@ -19,6 +20,7 @@ export function FileGoToLine(props: {
   onSubmit: (line: number) => void;
   onClose: () => void;
 }) {
+  const gt = useGT();
   const lineCount = lineCountOf(props.contents);
   const [value, setValue] = useState("");
   const [invalid, setInvalid] = useState(false);
@@ -31,9 +33,13 @@ export function FileGoToLine(props: {
         type="text"
         inputMode="numeric"
         size="sm"
-        aria-label="Go to line"
+        aria-label={gt("Go to line")}
         aria-invalid={invalid || undefined}
-        placeholder={`Line 1–${lineCount}${props.shortcut ? ` (${props.shortcut})` : ""}`}
+        placeholder={
+          props.shortcut
+            ? gt("Line 1–{lineCount} ({shortcut})", { lineCount, shortcut: props.shortcut })
+            : gt("Line 1–{lineCount}", { lineCount })
+        }
         value={value}
         onChange={(event) => {
           setValue(event.target.value);

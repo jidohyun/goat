@@ -22,7 +22,6 @@ import { Tabs, TabsList, TabsPanel, TabsTab } from "../ui/tabs";
 import {
   buildRuntimesTab,
   selectedRows,
-  updateButtonLabel,
   type UpdateDialogRow,
   type UpdateDialogTab,
   type UpdateTab,
@@ -280,7 +279,7 @@ export function UpdateDialogView({
           </Button>
         ) : null}
         <Button disabled={selected.length === 0} onClick={() => onConfirm({ tab, rows: selected })}>
-          {updateButtonLabel(selected.length)}
+          {selected.length === 0 ? gt("Update") : gt("Update {count}", { count: selected.length })}
         </Button>
       </AlertDialogFooter>
     </Tabs>
