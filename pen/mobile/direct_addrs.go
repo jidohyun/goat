@@ -89,7 +89,7 @@ type DirectAddrCache struct {
 
 	mu       sync.Mutex
 	entries  map[string]directEntry
-	epoch    uint64 // raised by Forget and Clear: an ask started before is not stored
+	epoch    int64 // raised by Forget and Clear: a dial or ask started before is not taken
 	inflight map[string]bool
 	lastAsk  map[string]time.Time
 	wg       sync.WaitGroup
@@ -255,10 +255,24 @@ func (c *DirectAddrCache) Clear() {
 	c.saveLocked()
 }
 
-// Observe records how a dial to node ended: path is the winning path (Stream.Path(), "" when the dial failed) and
-// closeCode the failure's relay close code (RelayCloseCode). It never blocks on the network: an ask runs in the
-// background, at most one per node at a time and one per node every 30 s.
+// Epoch is the cache's generation, raised by every Forget and Clear. Read it before a dial and pass it to ObserveDial,
+// so a dial that was under way while the phone unpaired a node cannot fill the cache again.
+func (c *DirectAddrCache) Epoch() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.epoch
+}
+
+// Observe is ObserveDial for a dial that started at the current epoch.
 func (c *DirectAddrCache) Observe(id *Identity, node *Node, path string, closeCode int) {
+	c.ObserveDial(c.Epoch(), id, node, path, closeCode)
+}
+
+// ObserveDial records how a dial to node ended: epoch is Epoch() read before the dial, path the winning path
+// (Stream.Path(), "" when the dial failed) and closeCode the failure's relay close code (RelayCloseCode). A dial that
+// began before a Forget or Clear changes nothing but its own 4401 forget. It never blocks on the network: an ask runs
+// in the background, at most one per node at a time and one per node every 30 s.
+func (c *DirectAddrCache) ObserveDial(epoch int64, id *Identity, node *Node, path string, closeCode int) {
 	if c == nil || node == nil {
 		return
 	}
@@ -273,49 +287,54 @@ func (c *DirectAddrCache) Observe(id *Identity, node *Node, path string, closeCo
 		c.mu.Lock()
 		e, ok := c.entries[node.nodeID]
 		fresh := ok && e.Key == key && c.now().Sub(time.UnixMilli(e.At)) < directRefreshAge
+		stale := epoch != c.epoch
 		c.mu.Unlock()
-		if fresh {
+		if fresh || stale {
 			return
 		}
 	default:
 		direct, _ := node.paths()
-		c.dropRaced(node.nodeID, direct)
+		if !c.dropRaced(epoch, node.nodeID, direct) {
+			return
+		}
 	}
 	if id != nil {
-		c.askLater(id, node, key)
+		c.askLater(epoch, id, node, key)
 	}
 }
 
-// dropRaced drops a node's entry when any of its candidates was in a race that a relay won.
-func (c *DirectAddrCache) dropRaced(nodeID string, raced []string) {
+// dropRaced drops a node's entry when any of its candidates was in a race that a relay won; it reports false (and
+// does nothing) for a dial that began before a Forget or Clear.
+func (c *DirectAddrCache) dropRaced(epoch int64, nodeID string, raced []string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if epoch != c.epoch {
+		return false
+	}
 	e, ok := c.entries[nodeID]
 	if !ok {
-		return
+		return true
 	}
 	for _, a := range e.Addrs {
 		if slices.Contains(raced, a) {
 			delete(c.entries, nodeID)
 			c.saveLocked()
-			return
+			return true
 		}
 	}
+	return true
 }
 
-func (c *DirectAddrCache) askLater(id *Identity, node *Node, key string) {
+func (c *DirectAddrCache) askLater(epoch int64, id *Identity, node *Node, key string) {
 	c.mu.Lock()
 	now := c.now()
-	if c.inflight[node.nodeID] || now.Sub(c.lastAsk[node.nodeID]) < directRefreshGap {
+	if epoch != c.epoch || c.inflight[node.nodeID] || now.Sub(c.lastAsk[node.nodeID]) < directRefreshGap {
 		c.mu.Unlock()
 		return
 	}
-	if len(c.lastAsk) >= 4*directCacheMaxNodes {
-		c.lastAsk = map[string]time.Time{}
-	}
+	c.pruneAsksLocked(now)
 	c.inflight[node.nodeID] = true
 	c.lastAsk[node.nodeID] = now
-	epoch := c.epoch
 	c.wg.Add(1)
 	c.mu.Unlock()
 	go func() {
@@ -346,3 +365,28 @@ func (c *DirectAddrCache) askLater(id *Identity, node *Node, key string) {
 
 // wait returns when no ask is in flight (tests).
 func (c *DirectAddrCache) wait() { c.wg.Wait() }
+
+// maxAskTimes bounds lastAsk.
+const maxAskTimes = 4 * directCacheMaxNodes
+
+// pruneAsksLocked keeps lastAsk under its bound before one more node is added: asks older than the gap go first (they
+// no longer hold anything back), then, only if more than maxAskTimes nodes were asked within one gap, the oldest.
+func (c *DirectAddrCache) pruneAsksLocked(now time.Time) {
+	if len(c.lastAsk) < maxAskTimes {
+		return
+	}
+	for k, t := range c.lastAsk {
+		if now.Sub(t) >= directRefreshGap {
+			delete(c.lastAsk, k)
+		}
+	}
+	for len(c.lastAsk) >= maxAskTimes {
+		oldest := ""
+		for k, t := range c.lastAsk {
+			if oldest == "" || t.Before(c.lastAsk[oldest]) {
+				oldest = k
+			}
+		}
+		delete(c.lastAsk, oldest)
+	}
+}

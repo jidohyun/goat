@@ -26,6 +26,12 @@ type answer struct {
 	Addrs []string `json:"addrs"`
 }
 
+// incoming is answer as read: addrs must be present and an array (a missing or null list is malformed, not empty).
+type incoming struct {
+	V     int       `json:"v"`
+	Addrs *[]string `json:"addrs"`
+}
+
 // ValidAddr reports a candidate in canonical form: an IP literal without zone (IPv6 in brackets, no IPv4-mapped IPv6)
 // and a port 1 to 65535, written exactly as netip renders it (the form of the addrs record, contract "addrs record").
 func ValidAddr(s string) bool {
@@ -70,22 +76,26 @@ func Decode(rec []byte) ([]string, error) {
 	if len(rec) == 0 || rec[len(rec)-1] != '\n' || bytes.IndexByte(rec[:len(rec)-1], '\n') >= 0 {
 		return nil, errors.New("directaddrs: answer is not one line")
 	}
-	var a answer
+	var a incoming
 	if err := json.Unmarshal(rec, &a); err != nil {
 		return nil, fmt.Errorf("directaddrs: answer: %v", err)
 	}
 	if a.V != 1 {
 		return nil, fmt.Errorf("directaddrs: answer version %d", a.V)
 	}
-	if len(a.Addrs) > MaxAddrs {
-		return nil, fmt.Errorf("directaddrs: %d addresses, at most %d", len(a.Addrs), MaxAddrs)
+	if a.Addrs == nil {
+		return nil, errors.New("directaddrs: answer has no addrs list")
+	}
+	addrs := *a.Addrs
+	if len(addrs) > MaxAddrs {
+		return nil, fmt.Errorf("directaddrs: %d addresses, at most %d", len(addrs), MaxAddrs)
 	}
 	seen := map[string]bool{}
-	for _, s := range a.Addrs {
+	for _, s := range addrs {
 		if !ValidAddr(s) || seen[s] {
 			return nil, fmt.Errorf("directaddrs: bad address %q", s)
 		}
 		seen[s] = true
 	}
-	return a.Addrs, nil
+	return addrs, nil
 }

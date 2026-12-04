@@ -576,3 +576,64 @@ func TestMeasureSecondConnection(t *testing.T) {
 	median("second connection, relay only (before: no addrs stream)", "")
 	median("second connection, the node's answer cached (after)", learned)
 }
+
+// A dial that was under way when the phone unpaired the node (Forget) or cleared everything (Clear) neither asks nor
+// stores anything when it ends, so the cleared cache stays clear.
+func TestADialThatEndsAfterForgetOrClearDoesNotRefillTheCache(t *testing.T) {
+	c := NewDirectAddrCache(filepath.Join(t.TempDir(), "direct.json"))
+	asks := 0
+	c.fetch = func(*Identity, *Node, int) ([]string, error) { asks++; return []string{"ws://10.0.0.7:47021"}, nil }
+	phone, _ := NewIdentity()
+	n, pub := cacheNode(t, "10.0.0.7:47021")
+	for _, unpair := range []func(){func() { c.Forget(n.nodeID) }, c.Clear} {
+		epoch := c.Epoch() // the dial starts
+		unpair()           // the phone unpairs while it runs
+		c.ObserveDial(epoch, phone, n, "https://relay.example", 0)
+		c.ObserveDial(epoch, phone, n, relay.DirectLabel, 0)
+		c.wait()
+		if asks != 0 || c.Hints(n.nodeID, pub) != "" || c.Len() != 0 {
+			t.Fatalf("a dial from before the unpair asked %d times, cached %q", asks, c.Hints(n.nodeID, pub))
+		}
+	}
+	// A dial that starts afterwards asks as usual.
+	c.Observe(phone, n, "https://relay.example", 0)
+	c.wait()
+	if asks != 1 || c.Hints(n.nodeID, pub) == "" {
+		t.Fatalf("a dial after the unpair asked %d times", asks)
+	}
+}
+
+// When lastAsk reaches its bound, only asks older than the gap leave: a node asked a moment ago keeps its 30 s gap.
+func TestAskTimesWithinTheGapSurviveChurnPastTheBound(t *testing.T) {
+	now := time.Now()
+	c := NewDirectAddrCache("")
+	c.now = func() time.Time { return now }
+	asked := map[string]int{}
+	c.fetch = func(_ *Identity, n *Node, _ int) ([]string, error) {
+		asked[n.nodeID]++
+		return nil, errors.New("no answer")
+	}
+	phone, _ := NewIdentity()
+	for range maxAskTimes - 1 {
+		n, _ := cacheNode(t)
+		c.Observe(phone, n, "https://relay.example", 0)
+		c.wait()
+	}
+	now = now.Add(directRefreshGap) // those asks expire
+	first, _ := cacheNode(t)
+	c.Observe(phone, first, "https://relay.example", 0) // the map is now full
+	c.wait()
+	now = now.Add(time.Second)
+	next, _ := cacheNode(t)
+	c.Observe(phone, next, "https://relay.example", 0) // adding one more prunes
+	c.wait()
+	if len(c.lastAsk) > maxAskTimes {
+		t.Fatalf("lastAsk holds %d, bound %d", len(c.lastAsk), maxAskTimes)
+	}
+	now = now.Add(time.Second)
+	c.Observe(phone, first, "https://relay.example", 0)
+	c.wait()
+	if asked[first.nodeID] != 1 {
+		t.Fatalf("first node asked %d times within the gap", asked[first.nodeID])
+	}
+}

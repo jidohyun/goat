@@ -43,7 +43,9 @@ func TestAnAnswerRoundTripsAndBadOnesAreRefusedWhole(t *testing.T) {
 		`{"v":1,"addrs":["[::ffff:10.0.0.2]:47021"]}` + "\n",         // IPv4-mapped
 		`{"v":1,"addrs":["010.0.0.2:47021"]}` + "\n",                 // not canonical
 		`{"v":1,"addrs":["host.local:47021"]}` + "\n",                // a name
-		"{\"v\":1,\"addrs\":[]}\n{}\n",                               // two lines
+		`{"v":1}` + "\n",               // no list
+		`{"v":1,"addrs":null}` + "\n",  // a null list
+		"{\"v\":1,\"addrs\":[]}\n{}\n", // two lines
 		`{"v":1,"addrs":["` + strings.Repeat("1", MaxRecord) + `"]}` + "\n",
 	} {
 		if out, err := Decode([]byte(bad)); err == nil {

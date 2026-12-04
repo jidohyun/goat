@@ -47,11 +47,13 @@ func ClearDirectAddrs() { directCache().Clear() }
 // dial is mobile.Dial followed by the cache's Observe: a session a relay won asks the node for its candidates in the
 // background (or drops cached ones that lost the race), and the node's 4401 forgets it.
 func dial(id *mobile.Identity, node *mobile.Node, service string, timeoutMs int) (*mobile.Stream, error) {
+	cache := directCache()
+	epoch := cache.Epoch() // a dial under way while the phone unpairs must not fill the cache again
 	s, err := mobile.Dial(id, node, service, timeoutMs)
 	path := ""
 	if err == nil {
 		path = s.Path()
 	}
-	directCache().Observe(id, node, path, mobile.RelayCloseCode(err))
+	cache.ObserveDial(epoch, id, node, path, mobile.RelayCloseCode(err))
 	return s, err
 }
