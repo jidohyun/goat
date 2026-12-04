@@ -15,8 +15,8 @@ const decodeOlderClientSettings = Schema.decodeSync(OlderClientSettings);
 const encodeOlderClientSettings = Schema.encodeSync(OlderClientSettings);
 
 describe("ClientSettings language", () => {
-  it("reads settings saved before the language setting as English", () => {
-    expect(decodeClientSettings({}).language).toBe("en");
+  it("reads settings saved before the language setting as the system default", () => {
+    expect(decodeClientSettings({}).language).toBe("system");
     expect(decodeClientSettingsPatch({})).not.toHaveProperty("language");
   });
 
@@ -27,7 +27,7 @@ describe("ClientSettings language", () => {
 
     const older = decodeOlderClientSettings(wire);
     expect(older).not.toHaveProperty("language");
-    // An older client saves without the key, so a later upgrade reads English again.
-    expect(decodeClientSettings(encodeOlderClientSettings(older)).language).toBe("en");
+    // An older client saves without the key, so a later upgrade reads the system default again.
+    expect(decodeClientSettings(encodeOlderClientSettings(older)).language).toBe("system");
   });
 });
