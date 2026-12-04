@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { useGT } from "gt-react";
 import { ArrowLeftIcon, ArrowRightIcon } from "~/components/solar";
 import { shortcutLabelForCommand } from "../../keybindings";
 import {
@@ -20,9 +21,10 @@ export function HistoryNavigationButtons() {
 }
 
 function HistoryNavigationButton({ direction }: { direction: HistoryDirection }) {
+  const gt = useGT();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const enabled = useCanNavigateHistory(direction);
-  const label = direction === "back" ? "Go back" : "Go forward";
+  const label = direction === "back" ? gt("Go back") : gt("Go forward");
   const shortcutLabel = shortcutLabelForCommand(
     keybindings,
     direction === "back" ? "navigation.back" : "navigation.forward",

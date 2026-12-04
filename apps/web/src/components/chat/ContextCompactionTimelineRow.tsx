@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { ArrowRightIcon, CircleAlertIcon, MinimizeIcon as Minimize2Icon } from "~/components/solar";
 import { cn } from "~/lib/utils";
@@ -9,6 +10,7 @@ export function ContextCompactionTimelineRow({
 }: {
   row: Extract<TimelineRow, { kind: "context-compaction" }>;
 }) {
+  const gt = useGT();
   const label =
     row.title && row.label.startsWith("Context compacted")
       ? row.title + row.label.slice("Context compacted".length)
@@ -22,7 +24,7 @@ export function ContextCompactionTimelineRow({
       )}
       {row.tokenCounts ? (
         <>
-          {row.title ?? "Context compacted"} {row.tokenCounts.before}
+          {row.title ?? gt("Context compacted")} {row.tokenCounts.before}
           <ArrowRightIcon aria-hidden="true" className="size-3" />
           {row.tokenCounts.after} tokens
         </>

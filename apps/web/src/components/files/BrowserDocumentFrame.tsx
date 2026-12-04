@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { useGT } from "gt-react";
 import {
   type KeybindingCommand,
   type KeybindingShortcut,
@@ -149,6 +150,7 @@ export function HtmlRenderDocument(props: {
   /** Reports fullscreen changes so virtualized rows can stay mounted. */
   readonly onFullscreenChange?: ((fullscreen: boolean) => void) | undefined;
 }) {
+  const gt = useGT();
   const theme = useHtmlRenderTheme();
   const frameRef = useRef<HTMLIFrameElement>(null);
   const [src] = useState(() => `${props.src.split("#", 1)[0]}${htmlRenderThemeFragment(theme)}`);
@@ -211,7 +213,11 @@ export function HtmlRenderDocument(props: {
   const openLink = useOpenLink(props.threadRef);
   const reportOpenFailure = (cause: unknown) => {
     if (isEnvironmentUrlUnreachableError(cause)) {
-      toastManager.add({ type: "error", title: "Unable to open link", description: cause.message });
+      toastManager.add({
+        type: "error",
+        title: gt("Unable to open link"),
+        description: cause.message,
+      });
     } else console.error(cause);
   };
   const open = useEffectEvent((url: string, modifiers: { metaKey: boolean; ctrlKey: boolean }) => {

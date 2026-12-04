@@ -7,6 +7,7 @@ import {
   threadPullRequestKeyOf,
   visibleThreadPullRequests,
 } from "@goat/client-runtime/thread-pull-requests";
+import { useGT } from "gt-react";
 import { useState, type ComponentProps, type MouseEvent as ReactMouseEvent } from "react";
 
 import { sourceControlClients } from "@goat/client-runtime/source-control-clients";
@@ -77,6 +78,7 @@ export function ThreadDetailsPrRows({
   currentLink: ThreadPullRequestLink | null;
   onOpenLink: (event: ReactMouseEvent<HTMLElement>, url: string) => void;
 }) {
+  const gt = useGT();
   const [expanded, setExpanded] = useState(false);
   // The plus already means "add" in this card (Add project script).
   const redesign = useClientSettings((s) => s.redesignEnabled);
@@ -141,7 +143,7 @@ export function ThreadDetailsPrRows({
         ) : (
           <PlusIcon aria-hidden className="size-4 shrink-0" />
         )}
-        {expanded ? "Show less" : `Show ${rest.length} more`}
+        {expanded ? gt("Show less") : gt("Show {count} more", { count: rest.length })}
       </ThreadDetailsControl>
     </>
   );

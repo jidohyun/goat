@@ -2,6 +2,7 @@ import type { EnvironmentId, OrchestrationV2Subagent, ThreadId } from "@goat/con
 import type { ComposerThreadHosts } from "@goat/client-runtime/composerThreadItems";
 import { deriveSubagentElapsedMs } from "@goat/shared/orchestrationTiming";
 import * as DateTime from "effect/DateTime";
+import { useGT } from "gt-react";
 import { BotIcon } from "~/components/solar";
 import { AgentElapsed } from "./AgentElapsed";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
@@ -27,6 +28,7 @@ export function RemoteLineageRow({
   readonly anyInstanceBadge: boolean;
   readonly onOpen: (environmentId: EnvironmentId, threadId: ThreadId) => void;
 }) {
+  const gt = useGT();
   const environmentId = hosts.resolve(agent.remote.host);
   const threadId = agent.remote.threadId;
   const failed = agent.status === "failed";
@@ -53,7 +55,7 @@ export function RemoteLineageRow({
           status={agent.status}
         />
         <span className="min-w-0 flex-1 truncate text-left">
-          {agent.title || agent.prompt || "Remote agent"}
+          {agent.title || agent.prompt || gt("Remote agent")}
         </span>
         <span className="flex max-w-1/2 shrink-0 gap-1">
           <span className="min-w-0 truncate">· {agent.remote.host}</span>

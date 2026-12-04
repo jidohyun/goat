@@ -3,6 +3,7 @@ import {
   DesktopAppActivationPlatform,
 } from "@goat/contracts";
 import * as Schema from "effect/Schema";
+import { useGT } from "gt-react";
 import { useState, type DragEvent, type ReactNode } from "react";
 
 import { FolderPlusIcon } from "~/components/solar";
@@ -21,33 +22,38 @@ function isFileDrag(event: DragEvent) {
 }
 
 /** Why a folder from this computer cannot open now, in the words a person needs to act on it. */
-function unavailableFolderToast(target: Exclude<LocalFolderTarget, { kind: "ready" }>) {
+function unavailableFolderToast(
+  target: Exclude<LocalFolderTarget, { kind: "ready" }>,
+  gt: ReturnType<typeof useGT>,
+) {
   switch (target.kind) {
     case "browser":
       return {
         type: "info" as const,
-        title: "Dropping folders needs the desktop app",
-        description: "Browsers do not share folder paths. Use Add project to choose a folder.",
+        title: gt("Dropping folders needs the desktop app"),
+        description: gt("Browsers do not share folder paths. Use Add project to choose a folder."),
       };
     case "local-off":
       return {
         type: "warning" as const,
-        title: "This computer's local environment is off",
-        description:
+        title: gt("This computer's local environment is off"),
+        description: gt(
           "Folders from this computer open on its own server. Turn on Local environment in Settings › Connections, or use Add project to choose a folder on another machine.",
+        ),
       };
     case "starting":
       return {
         type: "info" as const,
-        title: "This computer's server is still starting",
-        description: "Drop the folder again in a moment.",
+        title: gt("This computer's server is still starting"),
+        description: gt("Drop the folder again in a moment."),
       };
     case "not-this-machine":
       return {
         type: "warning" as const,
-        title: "This window's server is on another machine",
-        description:
+        title: gt("This window's server is on another machine"),
+        description: gt(
           "It cannot open a folder from this computer. Use Add project to choose a folder there.",
+        ),
       };
   }
 }
@@ -58,6 +64,7 @@ function unavailableFolderToast(target: Exclude<LocalFolderTarget, { kind: "read
  * this zone then stays hidden and only picks up folders from the drop.
  */
 export function SidebarFolderDrop(props: { children: ReactNode }) {
+  const gt = useGT();
   const [isActive, setIsActive] = useState(false);
   const openLocalWorkspace = useOpenLocalWorkspace();
   const bridge = window.desktopBridge;
@@ -69,7 +76,7 @@ export function SidebarFolderDrop(props: { children: ReactNode }) {
     if (target.kind !== "ready" || !isActivationPlatform(platform)) {
       toastManager.add(
         stackedThreadToast(
-          unavailableFolderToast(target.kind === "ready" ? { kind: "browser" } : target),
+          unavailableFolderToast(target.kind === "ready" ? { kind: "browser" } : target, gt),
         ),
       );
       return;
@@ -91,8 +98,8 @@ export function SidebarFolderDrop(props: { children: ReactNode }) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: `Could not add "${folder.name}"`,
-          description: response?.message ?? "GOAT could not read the folder's path.",
+          title: gt('Could not add "{name}"', { name: folder.name }),
+          description: response?.message ?? gt("GOAT could not read the folder's path."),
         }),
       );
     }
@@ -130,8 +137,8 @@ export function SidebarFolderDrop(props: { children: ReactNode }) {
           toastManager.add(
             stackedThreadToast({
               type: "info",
-              title: "Only folders can be added as projects",
-              description: "Drop files on a thread to attach them.",
+              title: gt("Only folders can be added as projects"),
+              description: gt("Drop files on a thread to attach them."),
             }),
           );
         }
@@ -145,8 +152,8 @@ export function SidebarFolderDrop(props: { children: ReactNode }) {
         >
           <FolderPlusIcon className="size-5 text-sidebar-muted-foreground" />
           {bridge === undefined
-            ? "Dropping folders needs the desktop app"
-            : "Drop folders to add projects"}
+            ? gt("Dropping folders needs the desktop app")
+            : gt("Drop folders to add projects")}
         </div>
       ) : null}
     </div>
