@@ -4092,11 +4092,20 @@ async fn goal_set_starts_a_configured_turn_then_activates_and_holds_it() {
     }
     entries.extend(basic);
     entries.push(expect(json!({"id": 7, "method": "thread/goal/set", "params": {"threadId": thread, "status": "active"}})));
+    entries.push(goal_updated(&thread, "paused"));
+    entries.push(marker(1));
+    entries.push(expect(json!({"id": 8, "method": "turn/steer", "params": {"threadId": thread, "expectedTurnId": turn, "clientUserMessageId": "goal-check", "input": [{"type": "text", "text": "continue", "text_elements": []}]}})));
+    entries.push(steer_taken(8, &turn));
     entries.push(emit(json!({"id": 7, "result": {"goal": {"threadId": thread, "objective": "keep going", "status": "active", "tokenBudget": null, "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": 1, "updatedAt": 2}}})));
-    entries.push(goal_updated(&thread, "active"));
     entries.push(thread_idle(&thread));
     entries.push(turn_completed(&thread, &turn, "completed"));
     entries.extend(foreign_started(&thread, "goal-continuation"));
+    entries.push(agent_message(
+        &thread,
+        "goal-continuation",
+        "goal-continuation-message",
+        "continued",
+    ));
     entries.push(goal_updated(&thread, "complete"));
     entries.push(thread_idle(&thread));
     entries.push(turn_completed(&thread, "goal-continuation", "completed"));
@@ -4116,7 +4125,15 @@ async fn goal_set_starts_a_configured_turn_then_activates_and_holds_it() {
             .await,
     );
     assert_eq!(actual, turn);
+    until_marker(&mut h).await;
+    assert!(matches!(
+        h.session
+            .steer(&turn, input("goal-check", "continue"))
+            .await,
+        SteerResult::Accepted
+    ));
     let events = until(&mut h, is_finished).await;
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::ItemCompleted { item, .. } if item.id.as_str() == "goal-continuation-message")), "{events:#?}");
     assert!(
         matches!(events.last(), Some(EngineEvent::TurnFinished { turn_id, outcome: TurnOutcome::Done }) if turn_id == &turn)
     );

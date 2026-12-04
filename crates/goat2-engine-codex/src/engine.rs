@@ -846,7 +846,6 @@ async fn start_launched(
         goal_active: false,
         goal_activating: false,
         goal_activation_stopped: false,
-        goal_activation_observed: None,
         goal_pausing: 0,
         turn_aliases: VecDeque::new(),
         allowance_epoch: 0,
@@ -1751,7 +1750,6 @@ struct Actor {
     goal_active: bool,
     goal_activating: bool,
     goal_activation_stopped: bool,
-    goal_activation_observed: Option<bool>,
     /// thread/goal/set paused requests GOAT sent that have not answered yet: a turn that starts
     /// meanwhile still continues the goal.
     goal_pausing: u32,
@@ -2867,9 +2865,6 @@ impl Actor {
         match &notification {
             Notification::GoalUpdated { thread_id, status } if *thread_id == self.codex_thread => {
                 self.goal_active = status == "active";
-                if self.goal_activating {
-                    self.goal_activation_observed = Some(self.goal_active);
-                }
                 // A goal that is no longer active ends a run held for its next turn (v1
                 // releaseGoalHold, CodexAdapterV2.ts:4106-4118).
                 if !self.goal_active && !self.goal_activating {
@@ -2879,9 +2874,6 @@ impl Actor {
             }
             Notification::GoalCleared { thread_id } if *thread_id == self.codex_thread => {
                 self.goal_active = false;
-                if self.goal_activating {
-                    self.goal_activation_observed = Some(false);
-                }
                 if !self.goal_activating {
                     self.release_hold();
                 }
@@ -4088,7 +4080,7 @@ impl Actor {
                         if value.pointer("/goal/status").and_then(Value::as_str)
                             == Some("active") =>
                     {
-                        self.goal_active = self.goal_activation_observed.take().unwrap_or(true);
+                        self.goal_active = true;
                         if self.goal_activation_stopped && self.goal_active {
                             self.spawn_goal_pause(Vec::new());
                         }
@@ -4585,7 +4577,6 @@ impl Actor {
                     if activate_goal && !interrupt {
                         self.goal_activating = true;
                         self.goal_activation_stopped = false;
-                        self.goal_activation_observed = None;
                         let conn = self.conn.clone();
                         let internal = self.internal.clone();
                         let thread = self.codex_thread.clone();
