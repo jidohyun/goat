@@ -18,7 +18,6 @@ import { ChatCanvas } from "../../../components/chat/ChatCanvas";
 import { ThreadDetailsCard } from "../../../components/chat/ThreadDetailsCard";
 import { ThreadDetailsLimits } from "../../../components/chat/ThreadDetailsLimits";
 import { ThreadDetailsSection } from "../../../components/chat/ThreadDetailsSection";
-import { threadShellHasPullRequest } from "../../../components/chat/ThreadDetailsThreadPrRows";
 import { THREAD_DETAILS_PANEL_LOCKED_ROW_CLASS } from "../../../components/chat/threadDetailsPanelStyles";
 import { OpenInPicker } from "../../../components/chat/OpenInPicker";
 import { FolderIcon, SquareMenuIcon } from "../../../components/solar";
@@ -35,7 +34,6 @@ import { useOptionalHostClient } from "../../../../host/HostProvider.tsx";
 import { useProviderEntries, useProviderFeed } from "../../../../providers/context.tsx";
 import { useThreadComposerHandleRef } from "../../composerHandleContext";
 import { useDesktopAvailableEditors } from "../../state/shell";
-import { useQuietThreadShell } from "../../state/entities";
 import { V1Boundary } from "../../V1Boundary";
 import { GOAT2_ENVIRONMENT_ID, GOAT2_ENVIRONMENT_LABEL } from "../environment";
 import { useResolvedKeybindings } from "../keybindingsStore";
@@ -143,7 +141,6 @@ function Details({ card, threadId, agents, density, stamp }: {
   readonly stamp?: ReactNode;
 }) {
   const id = ThreadId.make(threadId);
-  const shell = useQuietThreadShell(startedThreadRef(threadId));
   const client = useOptionalHostClient();
   const navigate = useNavigate();
   const composerHandleRef = useThreadComposerHandleRef(threadId);
@@ -191,14 +188,14 @@ function Details({ card, threadId, agents, density, stamp }: {
     {offersGit && <ThreadDetailsSection headingId="thread-details-version-control-heading" title="Version Control" showHeading={false} separated={density === "full"}>
       {card.machine ? <RemoteSurfaceNotice surface="Version control" machine={card.machine} /> : writable.disabledReason ? (
         <div className="mx-2 my-1 text-xs text-muted-foreground" role="status">{writable.disabledReason}</div>
-      ) : <>{showBranch ? <BranchToolbar layout="panel" panelSection="branch" {...toolbar} /> : null}
-      {gitSnapshot?.scope === currentScope && gitSnapshot.enabled && !gitSnapshot.pending && !gitSnapshot.error && gitSnapshot.status?.isRepo && !gitSnapshot.status.pr && !(showBranch && threadShellHasPullRequest(shell)) && <V1ThreadPrChip threadId={threadId} cwd={effectiveThreadCwd(card)} onOpenPullRequest={(summary) => openThreadPullRequest(threadId, summary)} />}
+      ) : <div className="[&:has([data-thread-pr-chip])_[data-thread-details-pr-rows]]:hidden [&:has([data-thread-pr-chip])_[data-git-pr-row]]:hidden">{showBranch ? <BranchToolbar layout="panel" panelSection="branch" {...toolbar} /> : null}
+      {gitSnapshot?.scope === currentScope && gitSnapshot.enabled && !gitSnapshot.pending && !gitSnapshot.error && gitSnapshot.status?.isRepo && <V1ThreadPrChip threadId={threadId} cwd={effectiveThreadCwd(card)} onOpenPullRequest={(summary) => openThreadPullRequest(threadId, summary)} />}
       <GitActionsControl displayMode="panel" presentation="menu" branchToolbarVisible={!!showBranch} gitCwd={writable.cwd} workspaceMutationId={`${card.activeRunId ?? card.latestRunCompletedAt ?? ""}`}
         onStatusChange={setGitSnapshot}
         onOpenProjectSettings={!card.machine && project ? () => { void navigate({ to: "/settings/projects", search: { projectId: project.id } }); } : undefined}
         activeThreadRef={{ environmentId: GOAT2_ENVIRONMENT_ID, threadId: id }}
         onOpenChanges={() => useRightPanelStore.getState().open(rightPanelThreadRef(threadId), "diff")}
-        onOpenPullRequest={(summary) => openThreadPullRequest(threadId, summary)} /></>}
+        onOpenPullRequest={(summary) => openThreadPullRequest(threadId, summary)} /></div>}
     </ThreadDetailsSection>}
     {density !== "essential" ? <StartedThreadLimits card={card} /> : null}
     {/* Computer-use grants and history live on the machine that runs the thread; this host has none for a remote one. */}
@@ -220,8 +217,11 @@ interface StartedThreadDetailsProps {
 
 /** The started thread's real v1 canvas and persistent floating details card. */
 export function V1StartedThreadCanvas({ threadId, card, agents, children, stamp }: StartedThreadDetailsProps & { readonly children: ReactNode; readonly stamp?: ReactNode }) {
-  const { anchor, handle, onPresentationChange } = useStartedThreadDetails();
+  const { anchor, handle, presentation, onPresentationChange } = useStartedThreadDetails();
+  const ref = startedThreadRef(threadId);
+  const open = useRightPanelStore((state) => selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, ref, presentation));
   return <V1Boundary data-started-thread-canvas="" style={{ display: "flex", flex: 1, flexDirection: "column", minHeight: 0 }}>
+    {!open && !card.machine && effectiveWritableThreadCwd(card).cwd && <div hidden data-thread-pr-background=""><V1ThreadPrChip threadId={threadId} cwd={effectiveThreadCwd(card)} onOpenPullRequest={(summary) => openThreadPullRequest(threadId, summary)} /></div>}
     <ChatCanvas composerOverlayElement={null}>
       <PreviewSessionStack threadId={threadId} onOpenThread={(id) => window.dispatchEvent(new CustomEvent("goat2-open-find-thread", { detail: id }))} />
       {children}

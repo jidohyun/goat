@@ -62,6 +62,9 @@ it("keeps git text out of the thread header", async () => {
     expect(section.querySelector('[aria-label*="Push: Branch is behind upstream"]')).not.toBeNull();
     expect(section.querySelector('[aria-label*="Create PR: Branch is behind upstream"]')).not.toBeNull();
     expect(document.body.textContent).toContain("abc1234 · build-branch");
+    await userEvent.click(section.querySelector<HTMLButtonElement>('[data-thread-pr-checks-trigger]')!);
+    await vi.waitFor(() => expect(document.querySelector('[data-thread-pr-unlink]')).not.toBeNull());
+    await userEvent.keyboard("{Escape}");
     await userEvent.click(section.querySelector<HTMLButtonElement>('[data-changes-action]')!);
     await vi.waitFor(() => expect(document.querySelector('[data-right-panel="diff"]')).not.toBeNull());
     useRightPanelStore.getState().close(rightPanelThreadRef("t-billing"));

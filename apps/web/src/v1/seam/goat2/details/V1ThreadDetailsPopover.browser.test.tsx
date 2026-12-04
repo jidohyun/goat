@@ -459,6 +459,8 @@ it("offers Version Control for a thread whose folder is in no host project", asy
   expect(document.querySelector('[data-thread-details-panel="popover"] [aria-label="Version Control"]')).not.toBeNull();
   await expect.poll(() => document.querySelector('[data-thread-details-panel="popover"] [data-changes-action]')).not.toBeNull();
   await expect.poll(() => document.querySelector('[data-thread-details-panel="popover"] [data-git-pr-row]')).not.toBeNull();
+  await expect.poll(() => document.querySelector('[data-thread-details-panel="popover"] [data-thread-pr-chip]')).not.toBeNull();
+  expect(getComputedStyle(document.querySelector<HTMLElement>('[data-thread-details-panel="popover"] [data-git-pr-row]')!).display).toBe("none");
   await userEvent.keyboard("{Escape}");
 });
 
