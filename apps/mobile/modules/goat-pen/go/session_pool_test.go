@@ -62,16 +62,23 @@ type fakeTunnelHost struct {
 	mu      sync.Mutex
 	streams []*fakeStream
 	closed  int
+	open    int
+	maxOpen int
 }
 
 func newFakeTunnelHost(t *testing.T, handler http.HandlerFunc) *fakeTunnelHost {
 	t.Helper()
 	h := &fakeTunnelHost{t: t, ln: &chanListener{ch: make(chan net.Conn), done: make(chan struct{})}}
 	h.srv = &http.Server{Handler: handler, ConnState: func(_ net.Conn, s http.ConnState) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if s == http.StateNew {
+			h.open++
+			h.maxOpen = max(h.maxOpen, h.open)
+		}
 		if s == http.StateClosed || s == http.StateHijacked {
-			h.mu.Lock()
 			h.closed++
-			h.mu.Unlock()
+			h.open--
 		}
 	}}
 	go func() { _ = h.srv.Serve(h.ln) }()
@@ -133,6 +140,15 @@ func useTestPool(t *testing.T, h *fakeTunnelHost, busyGrace, idleTimeout time.Du
 		p.evict()
 		tunnelPool = old
 	})
+	return p
+}
+
+// useRetainingTestPool is useTestPool with one idle session kept per node: the retention machinery stays tested for
+// when the phone-slot contract change turns it back on (tunnelPoolMaxIdle).
+func useRetainingTestPool(t *testing.T, h *fakeTunnelHost, busyGrace, idleTimeout time.Duration) *sessionPool {
+	t.Helper()
+	p := useTestPool(t, h, busyGrace, idleTimeout)
+	p.maxIdle = 1
 	return p
 }
 
@@ -250,7 +266,7 @@ func TestTunnelPoolDialFailureAnswersEveryWaiterOnce(t *testing.T) {
 
 func TestTunnelPoolSequentialRequestsReuseOneSession(t *testing.T) {
 	h := newFakeTunnelHost(t, echoPathHandler)
-	useTestPool(t, h, time.Minute, time.Minute)
+	useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	for i := range 10 {
 		path := fmt.Sprintf("/f%d", i)
@@ -310,7 +326,7 @@ func TestTunnelPoolLongTransferGetsASecondSessionWithinTheCap(t *testing.T) {
 
 func TestTunnelPoolIdleExpiryClosesTheSession(t *testing.T) {
 	h := newFakeTunnelHost(t, echoPathHandler)
-	p := useTestPool(t, h, time.Minute, 100*time.Millisecond)
+	p := useRetainingTestPool(t, h, time.Minute, 100*time.Millisecond)
 	id, node := testPeers(t)
 	if _, _, err := fetchText(t, id, node, "/a"); err != nil {
 		t.Fatal(err)
@@ -340,7 +356,7 @@ func TestTunnelPoolDeadSessionIsReplacedWithoutFailingTheRequest(t *testing.T) {
 	for name, kill := range cases {
 		t.Run(name, func(t *testing.T) {
 			h := newFakeTunnelHost(t, echoPathHandler)
-			useTestPool(t, h, time.Minute, time.Minute)
+			useRetainingTestPool(t, h, time.Minute, time.Minute)
 			id, node := testPeers(t)
 			if _, _, err := fetchText(t, id, node, "/before"); err != nil {
 				t.Fatal(err)
@@ -370,7 +386,7 @@ func TestTunnelPoolHostThatAnswersAndDiesIsRetriedForGet(t *testing.T) {
 		}
 		echoPathHandler(w, r)
 	})
-	useTestPool(t, h, time.Minute, time.Minute)
+	useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	if _, _, err := fetchText(t, id, node, "/one"); err != nil {
 		t.Fatal(err)
@@ -400,7 +416,7 @@ func TestTunnelPoolUploadIsNeverSentTwice(t *testing.T) {
 		}
 		echoPathHandler(w, r)
 	})
-	useTestPool(t, h, time.Minute, time.Minute)
+	useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	if _, _, err := fetchText(t, id, node, "/warm"); err != nil {
 		t.Fatal(err)
@@ -426,7 +442,7 @@ func TestTunnelPoolUploadMovesToAFreshSessionWhenItCouldNotBeSent(t *testing.T) 
 		}
 		echoPathHandler(w, r)
 	})
-	useTestPool(t, h, time.Minute, time.Minute)
+	useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	if _, _, err := fetchText(t, id, node, "/warm"); err != nil {
 		t.Fatal(err)
@@ -453,7 +469,7 @@ func TestTunnelPoolUploadMovesToAFreshSessionWhenItCouldNotBeSent(t *testing.T) 
 
 func TestEvictTunnelSessionsMakesTheNextRequestDialFresh(t *testing.T) {
 	h := newFakeTunnelHost(t, echoPathHandler)
-	useTestPool(t, h, time.Minute, time.Minute)
+	useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	if _, _, err := fetchText(t, id, node, "/a"); err != nil {
 		t.Fatal(err)
@@ -480,7 +496,7 @@ func TestEvictTunnelSessionsKeepsBusySessionsOutOfThePool(t *testing.T) {
 		}
 		echoPathHandler(w, r)
 	})
-	useTestPool(t, h, time.Minute, time.Minute)
+	useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	done := make(chan error, 1)
 	go func() { _, _, err := fetchText(t, id, node, "/busy"); done <- err }()
@@ -504,7 +520,7 @@ func TestTunnelPoolDropsASessionTheHostCloses(t *testing.T) {
 		w.Header().Set("Connection", "close")
 		echoPathHandler(w, r)
 	})
-	useTestPool(t, h, time.Minute, time.Minute)
+	useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	for _, path := range []string{"/a", "/b"} {
 		if status, _, err := fetchText(t, id, node, path); err != nil || status != http.StatusOK {
@@ -519,7 +535,7 @@ func TestTunnelPoolDropsASessionTheHostCloses(t *testing.T) {
 func TestTunnelPoolCancelWhileWaitingLeavesTheSessionForOthers(t *testing.T) {
 	h := newFakeTunnelHost(t, echoPathHandler)
 	h.dialDelay = 100 * time.Millisecond
-	p := useTestPool(t, h, time.Minute, time.Minute)
+	p := useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	op := NewOp()
 	done := make(chan error, 1)
@@ -594,7 +610,7 @@ func TestTunnelPoolUploadTheHostStartedIsNotRepeated(t *testing.T) {
 		}
 		echoPathHandler(w, r)
 	})
-	useTestPool(t, h, time.Minute, time.Minute)
+	useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	if _, _, err := fetchText(t, id, node, "/warm"); err != nil {
 		t.Fatal(err)
@@ -652,7 +668,7 @@ func TestTunnelPoolNeverReadsStrayBytesAsTheNextResponse(t *testing.T) {
 		}
 		return okResponse(fmt.Sprintf("fresh from session %d", session)), ""
 	}))
-	p.busyGrace, p.idleTimeout = time.Minute, time.Minute
+	p.busyGrace, p.idleTimeout, p.maxIdle = time.Minute, time.Minute, 1
 	old := tunnelPool
 	tunnelPool = p
 	t.Cleanup(func() { p.evict(); tunnelPool = old })
@@ -669,7 +685,7 @@ func TestTunnelPoolNeverReadsStrayBytesAsTheNextResponse(t *testing.T) {
 
 func TestTunnelPoolEndsTheSessionAfterAResponseWithoutADelimiter(t *testing.T) {
 	h := newFakeTunnelHost(t, echoPathHandler)
-	useTestPool(t, h, time.Minute, time.Minute)
+	useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	sink := filepath.Join(t.TempDir(), "sink")
 	if _, err := NewOp().FetchToSink(id, node, "goat2", http.MethodHead, "/h", "", sink, 0, 10_000); err != nil {
@@ -685,7 +701,7 @@ func TestTunnelPoolEndsTheSessionAfterAResponseWithoutADelimiter(t *testing.T) {
 
 func TestTunnelPoolFreesItsIdleSlotBeforeAnotherDialToTheNode(t *testing.T) {
 	h := newFakeTunnelHost(t, echoPathHandler)
-	p := useTestPool(t, h, time.Minute, time.Minute)
+	p := useRetainingTestPool(t, h, time.Minute, time.Minute)
 	id, node := testPeers(t)
 	if _, _, err := fetchText(t, id, node, "/a"); err != nil {
 		t.Fatal(err)
@@ -751,4 +767,119 @@ func TestTunnelPoolDropsASessionDialedBeforeAnEviction(t *testing.T) {
 		t.Fatalf("dials = %d, want 2 (the pre-eviction session dropped, a fresh one dialed)", got)
 	}
 	waitFor(t, "the pre-eviction session to close", func() bool { return h.closedConns() >= 1 })
+}
+
+func (h *fakeTunnelHost) openStats() (open, maxOpen int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.open, h.maxOpen
+}
+
+// With idle retention off (the default until the phone-slot contract change), a session closes as soon as its last
+// request ends: no phone slot stays taken between requests.
+func TestTunnelPoolReturnsEverySessionWhenTheLastRequestEnds(t *testing.T) {
+	h := newFakeTunnelHost(t, echoPathHandler)
+	p := useTestPool(t, h, time.Minute, time.Minute)
+	id, node := testPeers(t)
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := fetchText(t, id, node, fmt.Sprintf("/burst%d", i)); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	waitFor(t, "every session to close", func() bool { open, _ := h.openStats(); return open == 0 })
+	p.mu.Lock()
+	left := len(p.nodes)
+	p.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("the pool still tracks %d nodes after the last request ended", left)
+	}
+	if _, _, err := fetchText(t, id, node, "/later"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the later session to close", func() bool { open, _ := h.openStats(); return open == 0 })
+	if got := h.dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want 2 (one shared by the burst, one later)", got)
+	}
+}
+
+// A burst never holds more sessions than the tunnel's two concurrent requests did before the pool: the pool caps a
+// node at tunnelPoolMaxLive whatever the number of requests.
+func TestTunnelPoolBurstNeverHoldsMoreThanTwoSessions(t *testing.T) {
+	h := newFakeTunnelHost(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		echoPathHandler(w, r)
+	})
+	useTestPool(t, h, tunnelPoolBusyGrace, tunnelPoolIdleTimeout)
+	id, node := testPeers(t)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := fetchText(t, id, node, fmt.Sprintf("/slow%d", i)); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	waitFor(t, "every session to close", func() bool { open, _ := h.openStats(); return open == 0 })
+	if _, maxOpen := h.openStats(); maxOpen > tunnelPoolMaxLive {
+		t.Fatalf("a burst of 8 held %d sessions at once, want at most %d", maxOpen, tunnelPoolMaxLive)
+	}
+	if got := h.dials.Load(); got > tunnelPoolMaxLive {
+		t.Fatalf("a burst of 8 dialed %d sessions, want at most %d", got, tunnelPoolMaxLive)
+	}
+}
+
+// TestMeasureTunnelBurst is a measurement, not a check: GOAT_PEN_MEASURE_RTT_MS=<ms> runs 8 media requests at once on
+// loopback (dial 3 round trips, request 1) and prints the time, the dials and the most sessions open at once.
+// GOAT_PEN_MEASURE_CAP=<n> lets at most n of them run at a time, as the app's JS tunnel queue does (2).
+func TestMeasureTunnelBurst(t *testing.T) {
+	raw := os.Getenv("GOAT_PEN_MEASURE_RTT_MS")
+	if raw == "" {
+		t.Skip("set GOAT_PEN_MEASURE_RTT_MS to measure")
+	}
+	var rttMs int
+	if _, err := fmt.Sscan(raw, &rttMs); err != nil || rttMs <= 0 {
+		t.Fatalf("bad GOAT_PEN_MEASURE_RTT_MS %q", raw)
+	}
+	rtt := time.Duration(rttMs) * time.Millisecond
+	capacity := 8
+	if raw := os.Getenv("GOAT_PEN_MEASURE_CAP"); raw != "" {
+		if _, err := fmt.Sscan(raw, &capacity); err != nil || capacity <= 0 {
+			t.Fatalf("bad GOAT_PEN_MEASURE_CAP %q", raw)
+		}
+	}
+	slots := make(chan struct{}, capacity)
+	payload := strings.Repeat("x", 64*1024)
+	h := newFakeTunnelHost(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(rtt)
+		_, _ = io.WriteString(w, payload)
+	})
+	h.dialDelay = 3 * rtt
+	useTestPool(t, h, tunnelPoolBusyGrace, tunnelPoolIdleTimeout)
+	id, node := testPeers(t)
+	start := time.Now()
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			sink := filepath.Join(t.TempDir(), "sink")
+			if _, err := NewOp().FetchToSink(id, node, "goat2", http.MethodGet, fmt.Sprintf("/api/assets/t/%d.jpg", i), "", sink, 0, 10_000); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	_, maxOpen := h.openStats()
+	t.Logf("rtt %v, at most %d at a time: 8 media requests took %v with %d dials, at most %d sessions open", rtt, capacity, time.Since(start).Round(time.Millisecond), h.dials.Load(), maxOpen)
 }
