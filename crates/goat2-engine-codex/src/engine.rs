@@ -846,6 +846,8 @@ async fn start_launched(
         goal_active: false,
         goal_activating: false,
         goal_activation_stopped: false,
+        goal_activation_generation: 0,
+        stopped_goal_activations: HashSet::new(),
         goal_pausing: 0,
         turn_aliases: VecDeque::new(),
         allowance_epoch: 0,
@@ -1527,6 +1529,7 @@ async fn read_usage(conn: Connection, internal: mpsc::UnboundedSender<Internal>,
 
 enum Internal {
     GoalActivated {
+        generation: u64,
         result: Result<Value, CallError>,
     },
     GoalControlAnswer {
@@ -1574,9 +1577,7 @@ enum Internal {
     },
     /// thread/goal/set paused answered: the goal's status it reports, or None when the pause
     /// failed or did not answer within 10 s.
-    GoalPaused {
-        status: Option<String>,
-    },
+    GoalPaused { status: Option<String> },
     /// The session's account/rateLimits/read, sent at `generation`; None when it failed.
     UsageRead {
         generation: u64,
@@ -1752,6 +1753,8 @@ struct Actor {
     goal_active: bool,
     goal_activating: bool,
     goal_activation_stopped: bool,
+    goal_activation_generation: u64,
+    stopped_goal_activations: HashSet<u64>,
     /// thread/goal/set paused requests GOAT sent that have not answered yet: a turn that starts
     /// meanwhile still continues the goal.
     goal_pausing: u32,
@@ -2063,6 +2066,15 @@ impl Actor {
         } else {
             None
         };
+        if goal_control.is_some_and(|command| !matches!(command, GoalControl::Show))
+            && (self.goal_activating || self.goal_pausing > 0)
+        {
+            let _ = reply.send(TurnStartResult::Declined {
+                reason: "The previous goal is still settling; send /goal again when it finishes."
+                    .into(),
+            });
+            return;
+        }
         let mut codex_inputs = inputs.clone();
         if matches!(goal_control, Some(GoalControl::SetPaused)) {
             let Some(goat2_engine_api::CodexGoalCommand::Set(objective)) =
@@ -2635,6 +2647,8 @@ impl Actor {
         {
             if self.goal_activating {
                 self.goal_activation_stopped = true;
+                self.stopped_goal_activations
+                    .insert(self.goal_activation_generation);
             }
             if self.goal_active {
                 self.spawn_goal_pause(Vec::new());
@@ -2647,6 +2661,8 @@ impl Actor {
         {
             if self.goal_activating {
                 self.goal_activation_stopped = true;
+                self.stopped_goal_activations
+                    .insert(self.goal_activation_generation);
             }
             owned.interrupting = true;
             let turn = owned.turn_id.clone();
@@ -2932,6 +2948,9 @@ impl Actor {
     async fn on_notification(&mut self, notification: Notification) {
         match &notification {
             Notification::GoalUpdated { thread_id, status } if *thread_id == self.codex_thread => {
+                if self.goal_activating && self.goal_activation_stopped {
+                    return;
+                }
                 self.goal_active = status == "active";
                 // A goal that is no longer active ends a run held for its next turn (v1
                 // releaseGoalHold, CodexAdapterV2.ts:4106-4118).
@@ -3085,7 +3104,8 @@ impl Actor {
                     // With the goal active Codex starts the next turn by itself: the run stays
                     // open for it (v1 holdsForGoal, CodexAdapterV2.ts:5955-5965, 5531-5575).
                     let holds = matches!(outcome, TurnOutcome::Done)
-                        && (self.goal_active || self.goal_activating)
+                        && (self.goal_active
+                            || (self.goal_activating && !self.goal_activation_stopped))
                         && !owned.interrupting;
                     self.stopped_turns.remove(&turn);
                     self.remember_settled(turn.clone());
@@ -4141,7 +4161,7 @@ impl Actor {
 
     async fn on_internal(&mut self, internal: Internal) {
         match internal {
-            Internal::GoalActivated { result } => {
+            Internal::GoalActivated { generation, result } => {
                 // As with TurnsListed and ConfigRead, apply queued notifications first so the
                 // RPC answer wins over frames read before it. A notification read after the
                 // answer but already queued can also be drained here (the same ordering limit).
@@ -4151,7 +4171,22 @@ impl Actor {
                         return;
                     }
                 }
+                let stopped = self.stopped_goal_activations.remove(&generation);
+                if generation != self.goal_activation_generation {
+                    if stopped && !matches!(result, Err(CallError::Rpc(_))) {
+                        self.spawn_goal_pause(Vec::new());
+                    }
+                    return;
+                }
                 self.goal_activating = false;
+                if stopped {
+                    if matches!(result, Err(CallError::Rpc(_))) {
+                        self.note("goal_activation", "Goal activation failed after Stop");
+                    } else {
+                        self.spawn_goal_pause(Vec::new());
+                    }
+                    return;
+                }
                 match result {
                     Ok(value)
                         if value.pointer("/goal/status").and_then(Value::as_str)
@@ -4675,6 +4710,8 @@ impl Actor {
                     if activate_goal && !interrupt {
                         self.goal_activating = true;
                         self.goal_activation_stopped = false;
+                        self.goal_activation_generation += 1;
+                        let generation = self.goal_activation_generation;
                         let conn = self.conn.clone();
                         let internal = self.internal.clone();
                         let thread = self.codex_thread.clone();
@@ -4685,7 +4722,7 @@ impl Actor {
                                     &json!({"threadId": thread, "status": "active"}),
                                 )
                                 .await;
-                            let _ = internal.send(Internal::GoalActivated { result });
+                            let _ = internal.send(Internal::GoalActivated { generation, result });
                         });
                     }
                     self.finish_dispatch(TurnStartResult::Accepted {
