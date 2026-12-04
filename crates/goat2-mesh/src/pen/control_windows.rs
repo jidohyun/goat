@@ -39,6 +39,13 @@ impl std::fmt::Debug for ControlStream {
     }
 }
 
+impl Drop for ControlStream {
+    fn drop(&mut self) {
+        // Ends both bridge threads: a blocked read returns, a blocked write fails.
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
 impl ControlStream {
     /// How many bridge threads of this connection are still running (tests check they end).
     #[cfg(test)]
