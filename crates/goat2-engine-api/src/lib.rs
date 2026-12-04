@@ -73,7 +73,7 @@ pub fn codex_goal_command(text: &str) -> Option<CodexGoalCommand<'_>> {
 
 #[cfg(test)]
 mod compact_command_tests {
-    use super::codex_compact_arguments;
+    use super::{CodexGoalCommand, codex_compact_arguments, codex_goal_command};
 
     #[test]
     fn compact_requires_a_position_zero_token_and_preserves_arguments() {
@@ -83,6 +83,38 @@ mod compact_command_tests {
         assert_eq!(codex_compact_arguments("please /compact"), None);
         assert_eq!(codex_compact_arguments("/compacted"), None);
         assert_eq!(codex_compact_arguments("/compact/file"), None);
+    }
+
+    #[test]
+    fn goal_commands_follow_v1_argument_rules() {
+        assert_eq!(codex_goal_command(" /goal "), Some(CodexGoalCommand::Show));
+        assert_eq!(
+            codex_goal_command("/goal EDIT"),
+            Some(CodexGoalCommand::Show)
+        );
+        assert_eq!(
+            codex_goal_command("/goal CLEAR"),
+            Some(CodexGoalCommand::Clear)
+        );
+        assert_eq!(
+            codex_goal_command("/goal PaUsE"),
+            Some(CodexGoalCommand::Pause)
+        );
+        assert_eq!(
+            codex_goal_command("/goal resume"),
+            Some(CodexGoalCommand::Resume)
+        );
+        assert_eq!(
+            codex_goal_command("/goal  A\nB  "),
+            Some(CodexGoalCommand::Set("A\nB"))
+        );
+        assert_eq!(
+            codex_goal_command("/goal clear now"),
+            Some(CodexGoalCommand::Set("clear now"))
+        );
+        assert_eq!(codex_goal_command("/GOAL"), None);
+        assert_eq!(codex_goal_command("/goals"), None);
+        assert_eq!(codex_goal_command("before /goal"), None);
     }
 }
 
