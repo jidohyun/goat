@@ -4023,6 +4023,70 @@ async fn goal_set_does_not_mutate_while_an_unowned_turn_runs() {
 }
 
 #[tokio::test]
+async fn goal_set_refuses_an_unnamed_busy_resumed_turn() {
+    let (mut entries, thread) = busy_resume_prefix();
+    entries.push(expect(
+        json!({"id": 50, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 50, "result": {"goal": null}})));
+    let h = start(
+        &synthetic("goal-unknown-busy", entries),
+        RuntimeMode::ApprovalRequired,
+        Some(&thread),
+        |_| {},
+    )
+    .await;
+    let result = h
+        .session
+        .start_turn(
+            input("goal-input", "/goal work"),
+            &settings(RuntimeMode::ApprovalRequired),
+        )
+        .await;
+    assert!(
+        matches!(result, TurnStartResult::RefusedUnowned { ref reason } if reason.contains("send /goal again when it ends")),
+        "{result:?}"
+    );
+    finish(h).await;
+}
+
+#[tokio::test]
+async fn goal_set_refuses_a_stopped_turn_that_has_not_ended() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(goal_updated(&thread, "active"));
+    entries.extend(foreign_started(&thread, "foreign-goal"));
+    entries.extend(goal_pause(3, &thread));
+    entries.extend(turn_interrupt(4, &thread, "foreign-goal"));
+    entries.push(marker(1));
+    entries.push(expect(
+        json!({"id": 5, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 5, "result": {"goal": null}})));
+    let mut h = start(
+        &synthetic("goal-stopped-busy", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    until_marker(&mut h).await;
+    let result = h
+        .session
+        .start_turn(
+            input("goal-input", "/goal work"),
+            &settings(RuntimeMode::ApprovalRequired),
+        )
+        .await;
+    assert!(
+        matches!(result, TurnStartResult::RefusedUnowned { ref reason } if reason.contains("send /goal again when it ends")),
+        "{result:?}"
+    );
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn stopping_during_goal_read_cancels_without_a_mutation() {
     let recording = load("codex-0.167.0/basic.json");
     let thread = recorded_thread(&recording);
@@ -4264,16 +4328,14 @@ async fn stopping_before_turn_start_answer_never_activates_the_goal() {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-    let dir = Scratch(
-        scratch.join(format!(
+    let dir = Scratch(scratch.join(format!(
             "{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        )),
-    );
+        )));
     std::fs::create_dir(&dir.0).unwrap();
     let ready = dir.0.join("ready");
     let release = dir.0.join("release");

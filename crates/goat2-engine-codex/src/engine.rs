@@ -4216,13 +4216,15 @@ impl Actor {
                         });
                         return;
                     }
-                    // v1 CodexTurnStartGuard.ts:105-127 prepare(threadId, false): goal starts
-                    // cannot mutate the goal while a turn GOAT does not own is running.
+                    // v1 CodexTurnStartGuard.ts:113-137 classifies unknown turns and waits for
+                    // stopped turns. Goal commands conservatively refuse both until the thread
+                    // is quiet, avoiding a goal mutation while that classification is uncertain.
                     if matches!(command, GoalControl::SetPaused | GoalControl::Resume)
                         && (self.thread_active || self.native_running.is_some() || self.resume_busy)
                     {
                         self.finish_dispatch(TurnStartResult::RefusedUnowned {
-                            reason: "Codex is running a turn GOAT did not start, so the goal was not changed. Try again when that turn ends.".into(),
+                            reason: "Codex is still running a turn; send /goal again when it ends."
+                                .into(),
                         });
                         return;
                     }
