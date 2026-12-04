@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Linux jobs run on the lidge pool (ephemeral JIT runners a scaler creates on the self-hosted `linux` box, one
+  # Linux jobs except the Rust gate run on the lidge pool (ephemeral JIT runners a scaler creates on the self-hosted `linux` box, one
   # per job, user ghr-goat, own HOME per slot, /opt/lidge-ci/README there) for pushes, manual runs and same-repository
   # pull requests while the repository variable LIDGE_RUNNERS is on; a fork pull request, or LIDGE_RUNNERS off, runs on
   # ubuntu-latest (the scaler also cancels an untrusted run that asks for lidge). The box keeps pnpm, Go and cargo
@@ -51,7 +51,9 @@ jobs:
           components: rustfmt, clippy
       # rust-cache hashes every installed toolchain into its key; the runner image's own stable (1.100.0 on one image
       # version, another on the next) split the key and missed the cache on about half the shards. Keep only the pin.
+      # Hosted only: a lidge slot's HOME (and its rustup) persists across jobs, so a job never deletes toolchains there.
       - name: Remove toolchains other than the pinned 1.95
+        if: ${{ runner.environment == 'github-hosted' }}
         run: rustup toolchain list | awk '{print $1}' | grep -v '^1\.95' | xargs -r -n1 rustup toolchain uninstall
 
       # Preserve external dependency cache when a lint fails (cache-workspace-crates stays false).
@@ -89,7 +91,9 @@ jobs:
           toolchain: "1.95"
       # rust-cache hashes every installed toolchain into its key; the runner image's own stable (1.100.0 on one image
       # version, another on the next) split the key and missed the cache on about half the shards. Keep only the pin.
+      # Hosted only: a lidge slot's HOME (and its rustup) persists across jobs, so a job never deletes toolchains there.
       - name: Remove toolchains other than the pinned 1.95
+        if: ${{ runner.environment == 'github-hosted' }}
         run: rustup toolchain list | awk '{print $1}' | grep -v '^1\.95' | xargs -r -n1 rustup toolchain uninstall
 
       # One dependency cache per shard: each shard builds a different set of test targets.
@@ -130,7 +134,9 @@ jobs:
     # always(): a failed, cancelled or skipped lint or shard turns this check red; a skipped required check
     # would count as passing.
     if: ${{ always() }}
-    runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
+    # The required gate stays hosted (as goat-ci.yml keeps its gates): a full or stopped lidge pool must not hold back
+    # the verdict once the shards are done.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require Rust lint and every test shard
