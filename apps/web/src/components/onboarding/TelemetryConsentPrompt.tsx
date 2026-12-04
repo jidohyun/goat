@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@goat/contracts";
 import { useLocation } from "@tanstack/react-router";
@@ -39,6 +40,7 @@ export function TelemetryConsentPrompt({
   readonly environmentId: EnvironmentId;
   readonly onClosed: () => void;
 }) {
+  const gt = useGT();
   const update = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -47,7 +49,7 @@ export function TelemetryConsentPrompt({
     setError(null);
     const result = await update({ environmentId, input: { patch: { telemetryConsent } } });
     setSaving(false);
-    if (result._tag === "Failure") setError("Could not save. Try again.");
+    if (result._tag === "Failure") setError(gt("Could not save. Try again."));
     else onClosed();
   };
   return (
@@ -59,8 +61,10 @@ export function TelemetryConsentPrompt({
     >
       <OnboardingPopup>
         <OnboardingHeader
-          title="Share usage data with GOAT?"
-          description="Nothing is sent unless you say yes. If you do, this server tells GOAT which providers, models and features you use, turn results, durations and token counts, under a random ID for this install. Never prompts, responses, code, file paths or credentials."
+          title={gt("Share usage data with GOAT?")}
+          description={gt(
+            "Nothing is sent unless you say yes. If you do, this server tells GOAT which providers, models and features you use, turn results, durations and token counts, under a random ID for this install. Never prompts, responses, code, file paths or credentials.",
+          )}
         />
         <OnboardingFooter
           hint={
@@ -69,15 +73,15 @@ export function TelemetryConsentPrompt({
                 {error}
               </span>
             ) : (
-              "Change it anytime in Settings → General."
+              gt("Change it anytime in Settings → General.")
             )
           }
         >
           <Button variant="outline" disabled={saving} onClick={() => void answer("declined")}>
-            Don't share
+            {gt("Don't share")}
           </Button>
           <Button variant="outline" disabled={saving} onClick={() => void answer("granted")}>
-            Share usage data
+            {gt("Share usage data")}
           </Button>
         </OnboardingFooter>
       </OnboardingPopup>

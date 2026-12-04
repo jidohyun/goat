@@ -5,6 +5,7 @@ import {
   type HtmlRenderReference,
 } from "@goat/shared/htmlRender";
 import { MinusIcon, PlusIcon, XIcon } from "~/components/solar";
+import { useGT } from "gt-react";
 import { useRef, useState } from "react";
 import { observeResize } from "~/lib/observeResize";
 
@@ -18,6 +19,7 @@ export function HtmlRenderDialog(props: {
   readonly threadRef?: ScopedThreadRef | undefined;
   readonly onClose: () => void;
 }) {
+  const gt = useGT();
   const [zoom, setZoom] = useState(1);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const [width, setWidth] = useState(HTML_RENDER_COLUMN_WIDTH);
@@ -42,11 +44,13 @@ export function HtmlRenderDialog(props: {
         className="row-start-1"
         initialFocus={closeButtonRef}
       >
-        <DialogTitle className="sr-only">Expanded {props.htmlRender.title} preview</DialogTitle>
+        <DialogTitle className="sr-only">
+          {gt("Expanded {title} preview", { title: props.htmlRender.title })}
+        </DialogTitle>
         <div className="relative w-[92vw]">
           <Button
             ref={closeButtonRef}
-            aria-label="Close"
+            aria-label={gt("Close")}
             size="icon-xs"
             variant="media-close"
             className="absolute right-0 -top-10 z-20"
@@ -71,7 +75,7 @@ export function HtmlRenderDialog(props: {
             <span className="truncate">{props.htmlRender.title}</span>
             <div className="flex shrink-0 items-center gap-1">
               <Button
-                aria-label="Zoom out"
+                aria-label={gt("Zoom out")}
                 size="icon-sm"
                 variant="overlay"
                 disabled={zoom === 0.5}
@@ -80,7 +84,7 @@ export function HtmlRenderDialog(props: {
                 <MinusIcon />
               </Button>
               <Button
-                aria-label="Reset zoom"
+                aria-label={gt("Reset zoom")}
                 size="sm"
                 variant="overlay"
                 onClick={() => setZoom(1)}
@@ -88,7 +92,7 @@ export function HtmlRenderDialog(props: {
                 {Math.round(zoom * 100)}%
               </Button>
               <Button
-                aria-label="Zoom in"
+                aria-label={gt("Zoom in")}
                 size="icon-sm"
                 variant="overlay"
                 disabled={zoom === 2}

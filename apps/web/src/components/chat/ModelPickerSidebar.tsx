@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { Toolbar } from "@base-ui/react/toolbar";
 import { type ProviderInstanceId } from "@goat/contracts";
 import { memo, useLayoutEffect, useRef, useState } from "react";
@@ -11,18 +12,31 @@ import {
   type ProviderInstanceEntry,
 } from "../../providerInstances";
 
-function describeUnavailableInstance(entry: ProviderInstanceEntry): string {
+function describeUnavailableInstance(
+  entry: ProviderInstanceEntry,
+  gt: ReturnType<typeof useGT>,
+): string {
   const label = entry.displayName;
   if (!entry.enabled || entry.status === "disabled") {
-    return `${label}: Disabled in settings.`;
+    return gt("{label}: Disabled in settings.", { label });
   }
   if (entry.status === "ready" && entry.isAvailable) {
     return label;
   }
-  const kind =
-    entry.status === "error" ? "Unavailable" : entry.status === "warning" ? "Limited" : "Not ready";
-  const msg = entry.snapshot.message?.trim();
-  return msg ? `${label}: ${kind}. ${msg}` : `${label}: ${kind}.`;
+  const message = entry.snapshot.message?.trim();
+  if (entry.status === "error") {
+    return message
+      ? gt("{label}: Unavailable. {message}", { label, message })
+      : gt("{label}: Unavailable.", { label });
+  }
+  if (entry.status === "warning") {
+    return message
+      ? gt("{label}: Limited. {message}", { label, message })
+      : gt("{label}: Limited.", { label });
+  }
+  return message
+    ? gt("{label}: Not ready. {message}", { label, message })
+    : gt("{label}: Not ready.", { label });
 }
 
 const SELECTED_INDICATOR_CLASS =
@@ -48,6 +62,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
   onAddProvider?: () => void;
   addProviderDisabledReason?: string | null;
 }) {
+  const gt = useGT();
   const handleSelect = (instanceId: ProviderInstanceId | "favorites") => {
     props.onSelectInstance(instanceId);
   };
@@ -79,7 +94,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
     <Toolbar.Root
       className="w-11 shrink-0 overflow-hidden bg-muted/30"
       data-model-picker-sidebar="true"
-      aria-label="Providers"
+      aria-label={gt("Providers")}
       orientation="vertical"
       onKeyDown={(event) => {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -114,7 +129,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
                         )}
                         onClick={() => handleSelect("favorites")}
                         type="button"
-                        aria-label="Favorites"
+                        aria-label={gt("Favorites")}
                         aria-pressed={props.selectedInstanceId === "favorites"}
                       >
                         <StarIcon className="size-5 fill-current shrink-0" aria-hidden />
@@ -126,7 +141,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
                     sideOffset={PICKER_TOOLTIP_SIDE_OFFSET}
                     align="center"
                   >
-                    Favorites
+                    {gt("Favorites")}
                   </TooltipPopup>
                 </Tooltip>
               </div>
@@ -147,11 +162,11 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
             const showInstanceBadge = shouldShowInstanceBadge(entry, props.instanceEntries);
 
             const tooltip = isUnavailable
-              ? describeUnavailableInstance(entry)
+              ? describeUnavailableInstance(entry, gt)
               : isContextDisabled
                 ? (props.getDisabledInstanceTooltip?.(entry) ?? entry.displayName)
                 : showNewBadge
-                  ? `${entry.displayName} (New)`
+                  ? gt("{name} (New)", { name: entry.displayName })
                   : entry.displayName;
 
             const button = (
@@ -178,7 +193,7 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
                   isUnavailable || isContextDisabled
                     ? tooltip
                     : showNewBadge
-                      ? `${entry.displayName}, new`
+                      ? gt("{name}, new", { name: entry.displayName })
                       : entry.displayName
                 }
               >
@@ -249,6 +264,7 @@ function AddProviderRailButton(props: {
   onAddProvider: () => void;
   disabledReason: string | null;
 }) {
+  const gt = useGT();
   const disabled = props.disabledReason !== null;
   return (
     <div className="mt-auto w-full pt-1" data-model-picker-add-provider="true">
@@ -263,7 +279,7 @@ function AddProviderRailButton(props: {
               type="button"
               disabled={disabled}
               focusableWhenDisabled
-              aria-label={props.disabledReason ?? "Add provider"}
+              aria-label={props.disabledReason ?? gt("Add provider")}
               onClick={() => {
                 if (!disabled) props.onAddProvider();
               }}
@@ -277,7 +293,7 @@ function AddProviderRailButton(props: {
           sideOffset={PICKER_TOOLTIP_SIDE_OFFSET}
           align="center"
         >
-          {props.disabledReason ?? "Add provider"}
+          {props.disabledReason ?? gt("Add provider")}
         </TooltipPopup>
       </Tooltip>
     </div>

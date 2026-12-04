@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { InfoIcon } from "~/components/solar";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
@@ -49,6 +50,7 @@ interface ComposerBannerStackProps {
 }
 
 export function ComposerBannerStack({ className, items, attachedAbove }: ComposerBannerStackProps) {
+  const gt = useGT();
   const [stackExpanded, setStackExpanded] = useState(false);
   const noticesRef = useRef<HTMLDivElement>(null);
   const peekRef = useRef<HTMLButtonElement>(null);
@@ -141,7 +143,7 @@ export function ComposerBannerStack({ className, items, attachedAbove }: Compose
             <ComposerBanner.Peek
               ref={peekRef}
               variant={firstStackedItem.variant}
-              aria-label="Show other notices"
+              aria-label={gt("Show other notices")}
               aria-expanded={stackExpanded}
               aria-controls={expandedItemsId}
               aria-hidden={stackExpanded || undefined}
@@ -157,7 +159,7 @@ export function ComposerBannerStack({ className, items, attachedAbove }: Compose
             id={expandedItemsId}
             ref={expandedItemsRef}
             role="group"
-            aria-label="Other notices"
+            aria-label={gt("Other notices")}
             tabIndex={-1}
             data-composer-banner-stack-expanded-items="true"
             className={cn(
@@ -246,6 +248,7 @@ export function NoticeText({
   readonly className: string;
   readonly detailsLabel: string;
 }) {
+  const gt = useGT();
   const textRef = useRef<HTMLSpanElement>(null);
   const detailsRef = useRef<HTMLButtonElement>(null);
   const [showDetails, setShowDetails] = useState(false);
@@ -306,7 +309,7 @@ export function NoticeText({
             <InfoIcon />
           </PopoverTrigger>
           <PopoverPopup
-            aria-label="Notice details"
+            aria-label={gt("Notice details")}
             tooltipStyle
             side="top"
             className="max-w-[min(30rem,calc(100vw-2rem))] whitespace-normal wrap-anywhere [--inline-button-text-align:start] [--inline-button-white-space:normal] [&_[data-slot=inline-button]]:max-w-full"
@@ -332,6 +335,7 @@ function ComposerBannerStackAlert({
   readonly exiting: boolean;
   readonly onDismissRequest: () => void;
 }) {
+  const gt = useGT();
   if ("content" in item) {
     return (
       <ComposerBanner.Root
@@ -356,14 +360,14 @@ function ComposerBannerStackAlert({
         </ComposerBanner.Icon>
         <ComposerBanner.Content className="whitespace-nowrap">
           <NoticeText
-            detailsLabel="Show title details"
+            detailsLabel={gt("Show title details")}
             className="min-w-0 truncate font-medium leading-7 sm:leading-6"
           >
             {item.title}
           </NoticeText>
           {item.description ? (
             <NoticeText
-              detailsLabel="Show notice details"
+              detailsLabel={gt("Show notice details")}
               className="w-0 min-w-0 grow truncate text-muted-foreground @max-[400px]:sr-only"
             >
               {item.description}
@@ -375,7 +379,7 @@ function ComposerBannerStackAlert({
             {item.actions}
             {item.onDismiss ? (
               <ComposerBanner.Dismiss
-                aria-label={item.dismissLabel ?? "Dismiss warning"}
+                aria-label={item.dismissLabel ?? gt("Dismiss warning")}
                 disabled={exiting}
                 onClick={onDismissRequest}
               />

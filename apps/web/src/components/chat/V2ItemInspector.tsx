@@ -19,6 +19,7 @@ import { computerUseDisplayInput } from "@goat/client-runtime/work-log/computer-
 import { formatDiffCount } from "@goat/client-runtime/diff-count";
 import { dynamicToolTitle, isJavaScriptReplTool } from "@goat/shared/toolActivity";
 import { ExternalLinkIcon, GitBranchIcon, RotateCcwIcon } from "~/components/solar";
+import { useGT } from "gt-react";
 import { memo, type ReactNode, Suspense, use } from "react";
 
 import { canOpenLinksInApp, resolveLinkTarget } from "../../browser/browserLinkTarget";
@@ -155,6 +156,7 @@ function useFetchedTurnItem(
   source: TurnItemSource | undefined,
   skip = false,
 ) {
+  const gt = useGT();
   const wireItem = projectedItem.item;
   const fetches = !skip && turnItemNeedsDetailFetch(wireItem);
   const detail = useTurnItemDetail(
@@ -182,7 +184,7 @@ function useFetchedTurnItem(
         item !== wireItem
           ? null
           : detail.data?.item === null
-            ? "Output is no longer available."
+            ? gt("Output is no longer available.")
             : detail.error,
       empty: fetches && item !== wireItem,
     },
@@ -203,12 +205,13 @@ interface ToolOutputState {
 }
 
 function ToolOutputImages(props: ToolOutputState) {
+  const gt = useGT();
   return props.images.map((resource) => (
     <ChatMarkdownAssetImage
       key={resource.index}
       environmentId={props.environmentId}
       resource={resource}
-      alt="Tool output image"
+      alt={gt("Tool output image")}
       maxHeightRem={16}
       onImageExpand={props.onImageExpand}
     />
@@ -216,6 +219,7 @@ function ToolOutputImages(props: ToolOutputState) {
 }
 
 function ToolOutput(props: ToolOutputState & { readonly hideImages?: boolean }) {
+  const gt = useGT();
   const links =
     props.links.length > 0 ? (
       <ul className="space-y-0.5">
@@ -243,7 +247,7 @@ function ToolOutput(props: ToolOutputState & { readonly hideImages?: boolean }) 
     ) : null;
   const text = props.output ? (
     props.compact ? (
-      <CopyRegion text={props.output} label="Copy output">
+      <CopyRegion text={props.output} label={gt("Copy output")}>
         <div className="scroll-edge-fade max-h-48 overflow-auto pe-7 text-foreground/80">
           {props.output}
         </div>
@@ -252,11 +256,13 @@ function ToolOutput(props: ToolOutputState & { readonly hideImages?: boolean }) 
       <div className="max-h-80 overflow-auto text-muted-foreground">{props.output}</div>
     )
   ) : props.pending ? (
-    <div className="text-muted-foreground italic">Loading output…</div>
+    <div className="text-muted-foreground italic">{gt("Loading output…")}</div>
   ) : props.error ? (
-    <div className="text-destructive">Couldn&apos;t load output: {props.error}</div>
+    <div className="text-destructive">
+      {gt("Couldn't load output: {error}", { error: props.error })}
+    </div>
   ) : props.empty && props.images.length === 0 && links === null ? (
-    <div className="text-muted-foreground italic">No output.</div>
+    <div className="text-muted-foreground italic">{gt("No output.")}</div>
   ) : null;
   return (
     <>
@@ -294,6 +300,7 @@ function ToolCallBody(
     readonly outputSlot?: ReactNode;
   },
 ) {
+  const gt = useGT();
   const call = toolCallLines({ command: props.command, args: props.args });
   const command = call.command;
   // Copy what the card shows: the same key/value lines or the same formatted text.
@@ -302,18 +309,18 @@ function ToolCallBody(
   const failedExit = props.exitCode !== undefined && props.exitCode !== 0;
   return (
     <ToolCallCard
-      title={command !== null ? "Shell" : (props.title ?? "Tool")}
-      footer={failedExit ? `Exit code ${props.exitCode}` : null}
+      title={command !== null ? gt("Shell") : (props.title ?? gt("Tool"))}
+      footer={failedExit ? gt("Exit code {code}", { code: props.exitCode }) : null}
     >
       <div className={cn("space-y-1.5", monoClassName)}>
         <ToolOutputImages {...props} />
         {command !== null ? (
-          <CopyRegion text={commandDisplayText(command)} label="Copy command">
+          <CopyRegion text={commandDisplayText(command)} label={gt("Copy command")}>
             <ShellCommandLine command={command} />
           </CopyRegion>
         ) : null}
         {inputText ? (
-          <CopyRegion text={inputText} label="Copy input">
+          <CopyRegion text={inputText} label={gt("Copy input")}>
             <div className="pe-7">
               {call.args ? (
                 <div className="text-foreground/85">
@@ -352,6 +359,7 @@ function FileChangeDetail({
   readonly hideSummary: boolean;
   readonly onOpenTurnDiff: V2ItemInspectorProps["onOpenTurnDiff"];
 }) {
+  const gt = useGT();
   const diffTarget = fileChangeDiffTarget(projectedItem);
   const failedDiff = item.status === "failed" && item.diffStr?.trim() ? item.diffStr : null;
   const changes = item.changes ?? [];
@@ -366,7 +374,11 @@ function FileChangeDetail({
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-muted-foreground">
-            {changes.length > 1 ? `${changes.length} files total` : path}
+            {changes.length > 1
+              ? gt("{count, plural, one {# file total} other {# files total}}", {
+                  count: changes.length,
+                })
+              : path}
           </span>
           {item.additions !== undefined || item.deletions !== undefined ? (
             <span>
@@ -382,7 +394,7 @@ function FileChangeDetail({
                 onOpenTurnDiff?.(diffTarget.runId, diffTarget.filePath, diffTarget.sourceItem)
               }
             >
-              Open diff
+              {gt("Open diff")}
             </Button>
           ) : null}
         </div>
@@ -437,6 +449,7 @@ function WebSearchResultLink(props: {
 }
 
 export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspectorProps) {
+  const gt = useGT();
   // Command rows stream their output, including the final output, from the server.
   const environmentStreamsOutput = useCommandOutputStreaming(props.environmentId);
   const streamsOutput =
@@ -545,7 +558,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
                   </WebSearchResultLink>
                 ) : (
                   <p className="font-medium text-foreground">
-                    {result.title ?? result.url ?? "Search result"}
+                    {result.title ?? result.url ?? gt("Search result")}
                   </p>
                 )}
                 {result.snippet ? <p className="text-muted-foreground">{result.snippet}</p> : null}
@@ -560,7 +573,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
           toolName={item.toolName}
           title={
             dynamicToolTitle(item.toolName, item.input, item.title) ??
-            (item.title?.trim() || item.toolName || "Tool")
+            (item.title?.trim() || item.toolName || gt("Tool"))
           }
           args={computerUseDisplayInput(item.toolName, item.input)}
           {...outputState}
@@ -596,7 +609,9 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-muted-foreground">
             {support.checkpoint?.status ?? item.status} ·{" "}
-            {(item.filesTotal?.count ?? item.files.length).toLocaleString()} files
+            {gt("{count, plural, one {# file} other {# files}}", {
+              count: item.filesTotal?.count ?? item.files.length,
+            })}
           </span>
           {props.onRollbackCheckpoint && support.checkpoint?.status === "ready" ? (
             <Button
@@ -610,7 +625,7 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
               }
             >
               <RotateCcwIcon className="size-3" />
-              Roll back
+              {gt("Roll back")}
             </Button>
           ) : null}
         </div>
@@ -619,13 +634,13 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
       {item.type === "fork" ? (
         <Button size="xs" variant="outline" onClick={() => props.onOpenThread(item.targetThreadId)}>
           <GitBranchIcon className="size-3" />
-          Open fork
+          {gt("Open fork")}
         </Button>
       ) : null}
 
       {item.type === "subagent" && item.childThreadId !== null ? (
         <Button size="xs" variant="outline" onClick={() => props.onOpenThread(item.childThreadId!)}>
-          Open subagent thread
+          {gt("Open subagent thread")}
         </Button>
       ) : null}
 
@@ -639,8 +654,10 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
           </p>
           {support.contextTransfer ? (
             <p>
-              Transfer {support.contextTransfer.type.replaceAll("_", " ")} ·{" "}
-              {support.contextTransfer.status}
+              {gt("Transfer {type} · {status}", {
+                type: support.contextTransfer.type.replaceAll("_", " "),
+                status: support.contextTransfer.status,
+              })}
             </p>
           ) : null}
         </div>
