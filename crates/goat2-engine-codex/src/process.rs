@@ -88,6 +88,7 @@ impl Launch {
         let bare = self.program.components().count() == 1 && !self.program.is_absolute();
         let not_found_on_path = bare
             && error.kind() == io::ErrorKind::NotFound
+            && error.raw_os_error().is_some()
             && resolve_program(
                 &self.program,
                 self.child_path().as_deref(),
@@ -295,6 +296,7 @@ pub struct ChildProcess {
 impl ChildProcess {
     /// Start the child with piped stdio in a new process group, `nice` lower than the host.
     pub fn spawn(launch: &Launch) -> io::Result<Self> {
+        goat2_engine_api::process::check_working_folder(launch.cwd.as_deref())?;
         let program = resolve_program(
             &launch.program,
             launch.child_path().as_deref(),

@@ -8,7 +8,6 @@ pub use goat2_host_worktree::*;
 pub mod cleanup_run;
 pub mod inventory;
 pub mod remove_host;
-pub mod requested_cwd;
 pub mod restore;
 pub mod wiring;
 

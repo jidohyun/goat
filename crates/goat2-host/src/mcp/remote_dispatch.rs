@@ -1931,18 +1931,7 @@ pub async fn thread_launch(host: &Host, caller: &Caller, args: ThreadLaunchArgs)
         args.project_id
             .or_else(|| caller_card.as_ref().and_then(|c| c.project_id.clone()))
     };
-    // A caller's cwd as this host runs it (`~` expanded here, relative refused).
-    let mut cwd = match args
-        .cwd
-        .as_deref()
-        .map(crate::worktree::requested_cwd::requested_cwd)
-        .transpose()
-    {
-        Ok(cwd) => cwd.flatten(),
-        Err(message) => {
-            return SurfaceResult::err(ErrorCode::InvalidRequest, "invalid_cwd", message, false);
-        }
-    };
+    let mut cwd = args.cwd.clone();
     if let Some(pid) = &project_id
         && let Ok(projects) = &host.inner.projects
     {
@@ -4960,17 +4949,7 @@ async fn execute_remote_launch(
     } else {
         project_id.clone()
     };
-    // The sender forwards the cwd as its caller wrote it: `~` means THIS host's home.
-    let mut resolved_cwd = match cwd
-        .as_deref()
-        .map(crate::worktree::requested_cwd::requested_cwd)
-        .transpose()
-    {
-        Ok(cwd) => cwd.flatten(),
-        Err(message) => {
-            return SurfaceResult::err(ErrorCode::InvalidRequest, "invalid_cwd", message, false);
-        }
-    };
+    let mut resolved_cwd = cwd;
     if let Some(pid) = &bound_project_id
         && let Ok(projects) = &host.inner.projects
     {

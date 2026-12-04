@@ -4112,13 +4112,4 @@ async fn a_remote_launch_cwd_with_tilde_runs_in_the_receiving_hosts_home() {
     let expected = std::path::Path::new(&home).join("Developer/goat2_review");
     let card = peer_b.host.store().card(&id).unwrap();
     assert_eq!(card.engine.cwd, expected.to_str().unwrap());
-
-    let resp = peer_b
-        .host
-        .handle_peer_rpc(&origin, launch("relative-1", "relative/repo"))
-        .await;
-    assert!(!resp.ok, "{resp:?}");
-    let error = resp.error.unwrap();
-    assert_eq!(error.reason, "invalid_cwd");
-    assert!(error.message.contains("absolute"), "{}", error.message);
 }

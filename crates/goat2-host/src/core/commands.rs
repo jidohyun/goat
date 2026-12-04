@@ -1016,10 +1016,12 @@ pub(crate) fn create_thread(
 pub(crate) fn create_thread_with_workspace(
     host: &Host,
     id: Option<ThreadId>,
-    t: NewThread,
+    mut t: NewThread,
     workspace: Option<(&std::path::Path, goat2_contracts::WorkspaceStrategy)>,
 ) -> Result<ThreadCard, StoreError> {
     let id = id.unwrap_or_else(|| ThreadId::new(new_id("thr")));
+    // Every new thread (a remote peer's launch too) is created here, on the host that runs it.
+    crate::worktree::home_path::expand_engine_folder(&mut t.engine);
     let follow_up_mode = match &t.kind {
         ThreadKind::Bot | ThreadKind::Unknown(_) => FollowUpMode::Followup,
         ThreadKind::Worker | ThreadKind::User => FollowUpMode::Steer,
@@ -1027,8 +1029,10 @@ pub(crate) fn create_thread_with_workspace(
     let mut staged_launch = false;
     let workspace = match workspace {
         Some((root, strategy)) => {
+            let expand = crate::worktree::home_path::expand_home_path;
+            let root = root.to_str().map_or_else(|| root.to_path_buf(), expand);
             let initial =
-                crate::worktree::wiring::stage_initial_workspace(host, &id, root, strategy)?;
+                crate::worktree::wiring::stage_initial_workspace(host, &id, &root, strategy)?;
             staged_launch = initial.preparation.is_some();
             Some(initial)
         }
@@ -4531,12 +4535,6 @@ async fn execute_1(
                 None => first_line_title(text.as_deref().unwrap_or("")),
             });
             let cwd = cwd
-                .map(|cwd| crate::worktree::requested_cwd::requested_cwd(&cwd))
-                .transpose()
-                .map_err(|message| -> Refused {
-                    command_error(Reason::InvalidRequest, message).into()
-                })?
-                .flatten()
                 .or_else(|| {
                     project
                         .as_ref()
@@ -10016,11 +10014,7 @@ mod dedupe_tests {
             workspace: None,
             client_request_id: None,
             request_hash: None,
-            // The engine starts in a real folder (the fixture's cwd is a placeholder).
-            engine: goat2_contracts::EngineConfig {
-                cwd: dir.path().display().to_string(),
-                ..example.engine.clone()
-            },
+            engine: example.engine.clone(),
             follow_up_mode: FollowUpMode::Followup,
         };
         if case.starts_with("fence-") && case != "fence-self" {

@@ -123,6 +123,7 @@ impl Launch {
         let bare = self.program.components().count() == 1 && !self.program.is_absolute();
         let not_found_on_path = bare
             && error.kind() == io::ErrorKind::NotFound
+            && error.raw_os_error().is_some()
             && resolve_program(
                 &self.program,
                 self.child_path().as_deref(),
@@ -444,6 +445,7 @@ impl ChildProcess {
     ) -> io::Result<Self> {
         let caller_reads_stderr = tail.is_none();
         let (on_stderr_line, extra_secrets) = tail.unwrap_or_default();
+        goat2_engine_api::process::check_working_folder(launch.cwd.as_deref())?;
         let program = resolve_program(
             &launch.program,
             launch.child_path().as_deref(),
@@ -1471,5 +1473,20 @@ mod spawn_error_detail_tests {
             .expect("the interpreter is missing");
         assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
         assert_eq!(found.spawn_error_detail(&error), error.to_string());
+
+        // A working folder that is gone is named before anything spawns, never blamed on PATH.
+        let mut gone = Launch::new("goat2-bad-interpreter");
+        gone.env_set
+            .push(("PATH".into(), empty.clone().into_os_string()));
+        gone.cwd = Some(empty.join("gone"));
+        let error = ChildProcess::spawn(&gone)
+            .err()
+            .expect("the folder is gone");
+        let detail = gone.spawn_error_detail(&error);
+        let expected = format!(
+            "the working folder {} cannot be used on this machine:",
+            empty.join("gone").display()
+        );
+        assert!(detail.starts_with(&expected), "{detail}");
     }
 }

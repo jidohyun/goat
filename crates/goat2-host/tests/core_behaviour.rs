@@ -8349,46 +8349,6 @@ async fn a_start_cwd_with_tilde_runs_in_this_hosts_home() {
     let card = t.host.store().card(&id).unwrap();
     assert_eq!(card.engine.cwd, expected.to_str().unwrap());
     assert_eq!(card.resolved_cwd(), expected.to_str().unwrap());
-
-    let refused = start_thread_in(&t, "relative-cwd", "relative/repo", None)
-        .await
-        .unwrap_err();
-    assert_eq!(refused.reason, "invalid_request", "{}", refused.message);
-    assert!(refused.message.contains("absolute"), "{}", refused.message);
-}
-
-// goat2_engine_spawn_path: a run whose working folder is gone fails naming the folder before any
-// engine is launched (v1 spawnFailureMessage CwdInaccessible), never as a missing program.
-#[tokio::test]
-async fn a_run_whose_working_folder_is_missing_fails_naming_the_folder() {
-    let t = setup(manual()).await;
-    let scratch = tempfile::tempdir().unwrap();
-    let missing = scratch.path().join("gone");
-    let missing = missing.to_str().unwrap().to_owned();
-    let id = start_thread_in(&t, "missing-folder", &missing, Some("hi"))
-        .await
-        .unwrap();
-    eventually("the run finished", || count(&t, &id, "run.finished") == 1).await;
-    let reason = events(&t, &id)
-        .into_iter()
-        .find_map(|e| match e {
-            LogEvent::RunFinished(f) => f.reason,
-            _ => None,
-        })
-        .unwrap();
-    assert!(
-        reason.starts_with(&format!(
-            "engine start failed: the working folder {missing} cannot be used on this machine"
-        )),
-        "{reason}"
-    );
-    assert!(
-        !t.fake
-            .calls()
-            .iter()
-            .any(|c| matches!(c, FakeCall::Start { thread_id, .. } if thread_id == &id)),
-        "no engine launched"
-    );
 }
 
 #[tokio::test]

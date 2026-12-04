@@ -205,12 +205,9 @@ async fn harness_with_store(
     ))
     .unwrap();
     card.engine.runtime_mode = goat2_contracts::RuntimeMode::FullAccess;
-    // The engine starts in a real folder (the fixture's cwd is a placeholder).
-    card.engine.cwd = if with_git {
-        repo.to_string_lossy().into_owned()
-    } else {
-        dir.path().display().to_string()
-    };
+    if with_git {
+        card.engine.cwd = repo.to_string_lossy().into_owned();
+    }
     let source = ThreadId::new("fork-source");
     store
         .create(

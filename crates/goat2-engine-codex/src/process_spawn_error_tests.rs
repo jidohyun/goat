@@ -60,4 +60,19 @@ async fn a_missing_bare_program_names_the_path_it_searched() {
         .expect("the interpreter is missing");
     assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
     assert_eq!(found.spawn_error_detail(&error), error.to_string());
+
+    // A working folder that is gone is named before anything spawns, never blamed on PATH.
+    let mut gone = Launch::new("goat2-bad-interpreter");
+    gone.env_set
+        .push(("PATH".into(), empty.clone().into_os_string()));
+    gone.cwd = Some(empty.join("gone"));
+    let error = ChildProcess::spawn(&gone)
+        .err()
+        .expect("the folder is gone");
+    let detail = gone.spawn_error_detail(&error);
+    let expected = format!(
+        "the working folder {} cannot be used on this machine:",
+        empty.join("gone").display()
+    );
+    assert!(detail.starts_with(&expected), "{detail}");
 }

@@ -156,12 +156,10 @@ async fn updates_use_bot_scoped_receipts_and_project_frames() {
         ..Default::default()
     });
     for id in ["bot", "other"] {
-        let mut card: goat2_contracts::ThreadCard = serde_json::from_str(include_str!(
+        let card: goat2_contracts::ThreadCard = serde_json::from_str(include_str!(
             "../../goat2-contracts/tests/fixtures/thread_card/example.json"
         ))
         .unwrap();
-        // The engine starts in a real folder (the fixture's cwd is a placeholder).
-        card.engine.cwd = root.display().to_string();
         store
             .create(
                 &ThreadId::new(id),
