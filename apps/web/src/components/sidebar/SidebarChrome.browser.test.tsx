@@ -30,6 +30,7 @@ vi.mock("../goatBot/useGoatBotWaitingCount", () => ({
 }));
 
 import { publishSidebarPriorityCount } from "../Sidebar.logic";
+import { PRODUCT_NAME } from "../../brand/product";
 import {
   SidebarBrandWidthProbe,
   SidebarChromeHeader,
@@ -88,10 +89,10 @@ async function renderBrand(visible: boolean) {
   });
 }
 
-it("renders the brand text as uppercase GOAT in the brand font", async () => {
+it("renders the product name in the brand font", async () => {
   await renderBrand(false);
   const text = container.querySelector(".font-brand");
-  expect(text?.textContent?.trim()).toBe("GOAT");
+  expect(text?.textContent?.trim()).toBe(PRODUCT_NAME);
   expect(text?.classList.contains("font-bold")).toBe(true);
 });
 
@@ -102,7 +103,7 @@ it("renders a non-interactive measurement copy while the sidebar is expanded", a
   expect(wrapper?.getAttribute("aria-hidden")).toBe("true");
   expect(container.querySelector("a, button, [tabindex]")).toBeNull();
   expect(container.querySelector('[class*="no-drag"]')).toBeNull();
-  expect(container.textContent?.trim()).toBe("GOAT");
+  expect(container.textContent?.trim()).toBe(PRODUCT_NAME);
 });
 
 it("renders the no-drag global agent link while the sidebar is collapsed", async () => {
@@ -129,7 +130,7 @@ it("keeps the waiting badge in both width probes, with the wordmark in both", as
       </>,
     ),
   );
-  expect(container.textContent?.trim()).toBe("GOATGOAT");
+  expect(container.textContent?.trim()).toBe(`${PRODUCT_NAME}${PRODUCT_NAME}`);
   await act(() => setCount(101));
   await act(() =>
     root?.render(
@@ -139,7 +140,7 @@ it("keeps the waiting badge in both width probes, with the wordmark in both", as
       </>,
     ),
   );
-  expect(container.textContent?.trim()).toBe("GOAT101GOAT101");
+  expect(container.textContent?.trim()).toBe(`${PRODUCT_NAME}101${PRODUCT_NAME}101`);
   await act(() => setCount(undefined));
   await act(() =>
     root?.render(
@@ -149,20 +150,20 @@ it("keeps the waiting badge in both width probes, with the wordmark in both", as
       </>,
     ),
   );
-  expect(container.textContent?.trim()).toBe("GOATGOAT");
+  expect(container.textContent?.trim()).toBe(`${PRODUCT_NAME}${PRODUCT_NAME}`);
 });
 
 it("updates the width probe badge when Priority gains, changes and loses threads", async () => {
   await renderBrand(false);
   await act(() => root?.render(<SidebarBrandWidthProbe onWidthChange={() => {}} />));
-  expect(container.textContent).toBe("GOAT");
+  expect(container.textContent).toBe(PRODUCT_NAME);
   expect(container.querySelectorAll(".size-8")).toHaveLength(1);
   await act(() => publishSidebarPriorityCount(9));
-  expect(container.textContent).toBe("GOAT9");
+  expect(container.textContent).toBe(`${PRODUCT_NAME}9`);
   await act(() => publishSidebarPriorityCount(101));
-  expect(container.textContent).toBe("GOAT101");
+  expect(container.textContent).toBe(`${PRODUCT_NAME}101`);
   await act(() => publishSidebarPriorityCount(0));
-  expect(container.textContent).toBe("GOAT");
+  expect(container.textContent).toBe(PRODUCT_NAME);
 });
 
 it("renders the sidebar toggle, history buttons and activity bell in the desktop header", async () => {
@@ -217,7 +218,7 @@ it.each([
     const expectedLabel =
       placement.getAttribute("data-placement") === "expanded-probe" ? null : label;
     expect(pill?.textContent ?? null).toBe(expectedLabel);
-    expect(placement.querySelector(".font-brand")?.textContent?.trim()).toBe("GOAT");
+    expect(placement.querySelector(".font-brand")?.textContent?.trim()).toBe(PRODUCT_NAME);
   }
   for (const placement of Array.from(placements).slice(0, 2)) {
     const pill = placement.querySelector('[data-environment-identification="pill"]');

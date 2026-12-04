@@ -1,10 +1,9 @@
-import { GoatWordmark } from "../GoatWordmark";
+import { PRODUCT_NAME } from "../../brand/product";
 
 export function WelcomeIdentity() {
   return (
-    <div className="flex items-center gap-2" role="img" aria-label="GOAT">
-      <GoatWordmark className="size-6 shrink-0" aria-hidden />
-      <span className="text-2xl font-medium tracking-tight">GOAT</span>
+    <div className="flex items-center gap-2" role="img" aria-label={PRODUCT_NAME}>
+      <span className="text-2xl font-medium tracking-tight">{PRODUCT_NAME}</span>
     </div>
   );
 }
