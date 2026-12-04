@@ -44,7 +44,15 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          { echo CARGO_BUILD_JOBS=8; echo RUST_TEST_THREADS=8; echo VITEST_MAX_WORKERS=6; } >> "$GITHUB_ENV"
+          mkdir -p /tmp/t
+          {
+            echo CARGO_BUILD_JOBS=8
+            echo RUST_TEST_THREADS=8
+            echo VITEST_MAX_WORKERS=6
+            echo GOMAXPROCS=8
+            # Same as ci.yml: a temp root of its own inside the unit's private /tmp.
+            echo TMPDIR=/tmp/t
+          } >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 

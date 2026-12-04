@@ -44,13 +44,22 @@ jobs:
       # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
       # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
       # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419).
+      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
         run: |
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          { echo CARGO_BUILD_JOBS=8; echo RUST_TEST_THREADS=8; echo VITEST_MAX_WORKERS=6; } >> "$GITHUB_ENV"
+          mkdir -p /tmp/t
+          {
+            echo CARGO_BUILD_JOBS=8
+            echo RUST_TEST_THREADS=8
+            echo VITEST_MAX_WORKERS=6
+            echo GOMAXPROCS=8
+            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
+            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
+            echo TMPDIR=/tmp/t
+          } >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 
@@ -100,13 +109,22 @@ jobs:
       # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
       # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
       # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419).
+      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
         run: |
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          { echo CARGO_BUILD_JOBS=8; echo RUST_TEST_THREADS=8; echo VITEST_MAX_WORKERS=6; } >> "$GITHUB_ENV"
+          mkdir -p /tmp/t
+          {
+            echo CARGO_BUILD_JOBS=8
+            echo RUST_TEST_THREADS=8
+            echo VITEST_MAX_WORKERS=6
+            echo GOMAXPROCS=8
+            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
+            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
+            echo TMPDIR=/tmp/t
+          } >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 
@@ -130,6 +148,12 @@ jobs:
       # rust-cache does not restore. Rerun its build script on each fresh runner.
       - name: Refresh ONNX Runtime download
         run: cargo clean -p ort-sys
+
+      # seam_contracts runs the real Go issuer and relay (pen/); hosted images ship a Go, a lidge slot does not.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pen/go.mod
+          cache: false
 
       # Host integration tests start the TypeScript helpers (tests/forge_helper.rs runs the forge
       # helper with node), so this job needs the repo's Node and pnpm like the Web & Desktop job.
@@ -182,13 +206,22 @@ jobs:
       # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
       # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
       # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419).
+      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
         run: |
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          { echo CARGO_BUILD_JOBS=8; echo RUST_TEST_THREADS=8; echo VITEST_MAX_WORKERS=6; } >> "$GITHUB_ENV"
+          mkdir -p /tmp/t
+          {
+            echo CARGO_BUILD_JOBS=8
+            echo RUST_TEST_THREADS=8
+            echo VITEST_MAX_WORKERS=6
+            echo GOMAXPROCS=8
+            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
+            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
+            echo TMPDIR=/tmp/t
+          } >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 
@@ -225,13 +258,22 @@ jobs:
       # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
       # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
       # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419).
+      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
         run: |
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          { echo CARGO_BUILD_JOBS=8; echo RUST_TEST_THREADS=8; echo VITEST_MAX_WORKERS=6; } >> "$GITHUB_ENV"
+          mkdir -p /tmp/t
+          {
+            echo CARGO_BUILD_JOBS=8
+            echo RUST_TEST_THREADS=8
+            echo VITEST_MAX_WORKERS=6
+            echo GOMAXPROCS=8
+            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
+            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
+            echo TMPDIR=/tmp/t
+          } >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 
@@ -291,13 +333,22 @@ jobs:
       # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
       # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
       # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419).
+      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
         run: |
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          { echo CARGO_BUILD_JOBS=8; echo RUST_TEST_THREADS=8; echo VITEST_MAX_WORKERS=6; } >> "$GITHUB_ENV"
+          mkdir -p /tmp/t
+          {
+            echo CARGO_BUILD_JOBS=8
+            echo RUST_TEST_THREADS=8
+            echo VITEST_MAX_WORKERS=6
+            echo GOMAXPROCS=8
+            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
+            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
+            echo TMPDIR=/tmp/t
+          } >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 
@@ -328,13 +379,22 @@ jobs:
       # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
       # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
       # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419).
+      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
         run: |
           find "$GITHUB_WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          { echo CARGO_BUILD_JOBS=8; echo RUST_TEST_THREADS=8; echo VITEST_MAX_WORKERS=6; } >> "$GITHUB_ENV"
+          mkdir -p /tmp/t
+          {
+            echo CARGO_BUILD_JOBS=8
+            echo RUST_TEST_THREADS=8
+            echo VITEST_MAX_WORKERS=6
+            echo GOMAXPROCS=8
+            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
+            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
+            echo TMPDIR=/tmp/t
+          } >> "$GITHUB_ENV"
 
       - uses: actions/checkout@v4
 
