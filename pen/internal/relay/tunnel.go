@@ -26,6 +26,8 @@ type Tunnels struct {
 	IdleClose time.Duration
 	// UnsupportedFor is how long a relay that refused a tunnel is not probed again (TunnelUnsupportedFor when zero).
 	UnsupportedFor time.Duration
+	// ProbeTimeout bounds a probe: the upgrade and its pong (DialRaceTimeout when zero).
+	ProbeTimeout time.Duration
 
 	mu     sync.Mutex
 	socks  map[string]*tunnelSock    // by socket URL
@@ -148,7 +150,11 @@ func (t *Tunnels) probe(u, relayURL string) {
 	}
 	t.socks[u] = s
 	t.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), DialRaceTimeout)
+	timeout := t.ProbeTimeout
+	if timeout <= 0 {
+		timeout = DialRaceTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	s.connect(ctx, true)
 	t.mu.Lock()
@@ -284,6 +290,8 @@ func (s *tunnelSock) connect(ctx context.Context, verify bool) {
 			return
 		case <-s.done:
 		case <-ctx.Done():
+			// Upgraded but no pong in time: not the contract's tunnel (or not usable), probed again after UnsupportedFor.
+			s.t.markUnsupported(s.relayURL)
 			s.end(wire.CodeNormal, ctx.Err())
 			fail(ctx.Err())
 			return

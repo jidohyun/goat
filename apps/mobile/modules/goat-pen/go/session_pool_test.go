@@ -1,6 +1,7 @@
 package penbridge
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +56,7 @@ type fakeTunnelHost struct {
 	srv       *http.Server
 	dials     atomic.Int32
 	dialDelay time.Duration
+	errMu     sync.Mutex
 	dialErr   error
 
 	mu      sync.Mutex
@@ -82,8 +84,11 @@ func (h *fakeTunnelHost) dial(_ *mobile.Identity, _ *mobile.Node, _ string, _ in
 	if h.dialDelay > 0 {
 		time.Sleep(h.dialDelay)
 	}
-	if h.dialErr != nil {
-		return nil, h.dialErr
+	h.errMu.Lock()
+	dialErr := h.dialErr
+	h.errMu.Unlock()
+	if dialErr != nil {
+		return nil, dialErr
 	}
 	phone, host := net.Pipe()
 	select {
@@ -96,6 +101,12 @@ func (h *fakeTunnelHost) dial(_ *mobile.Identity, _ *mobile.Node, _ string, _ in
 	h.streams = append(h.streams, s)
 	h.mu.Unlock()
 	return s, nil
+}
+
+func (h *fakeTunnelHost) setDialErr(err error) {
+	h.errMu.Lock()
+	h.dialErr = err
+	h.errMu.Unlock()
 }
 
 func (h *fakeTunnelHost) stream(i int) *fakeStream {
@@ -557,4 +568,179 @@ func TestMeasureTunnelSequentialMedia(t *testing.T) {
 		}
 	}
 	t.Logf("rtt %v: 10 sequential media requests took %v with %d dials", rtt, time.Since(start).Round(time.Millisecond), h.dials.Load())
+}
+
+func TestTunnelPoolUploadTheHostStartedIsNotRepeated(t *testing.T) {
+	// The reused session dies while the upload's body is being written, after the host read its head and part of the
+	// body: the host may already act on it, so the upload fails instead of starting again.
+	var started atomic.Int32
+	h := newFakeTunnelHost(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			started.Add(1)
+			_, _ = io.ReadFull(r.Body, make([]byte, 1024))
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		echoPathHandler(w, r)
+	})
+	useTestPool(t, h, time.Minute, time.Minute)
+	id, node := testPeers(t)
+	if _, _, err := fetchText(t, id, node, "/warm"); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 1<<20)
+	if _, err := NewOp().UploadBytes(id, node, "goat2", http.MethodPost, "/api/attachments/upload/t", "", payload, 10_000); err == nil {
+		t.Fatal("an upload cut while it was being sent reported success")
+	}
+	if got := started.Load(); got != 1 {
+		t.Fatalf("the host started the upload %d times, want 1", got)
+	}
+}
+
+// rawTunnelHost answers each fake session with a script: for request i on a session it writes responses[i] and then,
+// when extra[i] is set, writes those bytes after a pause (a host that sent more than the response it promised).
+func rawTunnelDial(t *testing.T, dials *atomic.Int32, script func(session int, path string) (resp, extra string)) tunnelDialFunc {
+	return func(_ *mobile.Identity, _ *mobile.Node, _ string, _ int) (penStream, error) {
+		n := int(dials.Add(1))
+		phone, host := net.Pipe()
+		go func() {
+			defer host.Close()
+			br := bufio.NewReader(host)
+			for {
+				req, err := http.ReadRequest(br)
+				if err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, req.Body)
+				resp, extra := script(n, req.URL.Path)
+				if _, err := io.WriteString(host, resp); err != nil {
+					return
+				}
+				if extra != "" {
+					time.Sleep(30 * time.Millisecond)
+					if _, err := io.WriteString(host, extra); err != nil {
+						return
+					}
+				}
+			}
+		}()
+		return &fakeStream{Conn: phone, host: host}, nil
+	}
+}
+
+func okResponse(body string) string {
+	return fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+}
+
+func TestTunnelPoolNeverReadsStrayBytesAsTheNextResponse(t *testing.T) {
+	var dials atomic.Int32
+	p := newSessionPool(rawTunnelDial(t, &dials, func(session int, path string) (string, string) {
+		if path == "/first" {
+			// A host bug: a second response nobody asked for, after the first.
+			return okResponse("first"), okResponse("STALE")
+		}
+		return okResponse(fmt.Sprintf("fresh from session %d", session)), ""
+	}))
+	p.busyGrace, p.idleTimeout = time.Minute, time.Minute
+	old := tunnelPool
+	tunnelPool = p
+	t.Cleanup(func() { p.evict(); tunnelPool = old })
+	id, node := testPeers(t)
+	if _, body, err := fetchText(t, id, node, "/first"); err != nil || body != "first" {
+		t.Fatalf("first: %q %v", body, err)
+	}
+	time.Sleep(100 * time.Millisecond) // the stray response arrives while the session is idle
+	_, body, err := fetchText(t, id, node, "/second")
+	if err != nil || body != "fresh from session 2" {
+		t.Fatalf("second request got %q (%v), want the answer of a fresh session", body, err)
+	}
+}
+
+func TestTunnelPoolEndsTheSessionAfterAResponseWithoutADelimiter(t *testing.T) {
+	h := newFakeTunnelHost(t, echoPathHandler)
+	useTestPool(t, h, time.Minute, time.Minute)
+	id, node := testPeers(t)
+	sink := filepath.Join(t.TempDir(), "sink")
+	if _, err := NewOp().FetchToSink(id, node, "goat2", http.MethodHead, "/h", "", sink, 0, 10_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fetchText(t, id, node, "/after-head"); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want a fresh session after HEAD (2)", got)
+	}
+}
+
+func TestTunnelPoolFreesItsIdleSlotBeforeAnotherDialToTheNode(t *testing.T) {
+	h := newFakeTunnelHost(t, echoPathHandler)
+	p := useTestPool(t, h, time.Minute, time.Minute)
+	id, node := testPeers(t)
+	if _, _, err := fetchText(t, id, node, "/a"); err != nil {
+		t.Fatal(err)
+	}
+	p.closeIdleForNode(id, node)
+	// Closed by the time it returns: the dial that follows never shares the node's phone slots with it.
+	if _, err := h.stream(0).Write([]byte("x")); err == nil {
+		t.Fatal("the idle session is still open after closeIdleForNode returned")
+	}
+	if _, _, err := fetchText(t, id, node, "/b"); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want 2", got)
+	}
+}
+
+func TestTunnelPoolSecondDialFailureAnswersTheRequestThatAskedForIt(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{})
+	h := newFakeTunnelHost(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/busy" {
+			close(started)
+			<-release
+		}
+		echoPathHandler(w, r)
+	})
+	useTestPool(t, h, 50*time.Millisecond, time.Minute)
+	id, node := testPeers(t)
+	busy := make(chan error, 1)
+	go func() { _, _, err := fetchText(t, id, node, "/busy"); busy <- err }()
+	<-started
+	h.setDialErr(errors.New("the node is offline (4404)"))
+	second := make(chan error, 1)
+	go func() { _, _, err := fetchText(t, id, node, "/second"); second <- err }()
+	select {
+	case err := <-second:
+		if err == nil || !strings.Contains(err.Error(), "offline") {
+			t.Fatalf("second request: %v, want the failed dial's error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the request whose dial failed still waits behind the busy session")
+	}
+	close(release)
+	if err := <-busy; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTunnelPoolDropsASessionDialedBeforeAnEviction(t *testing.T) {
+	h := newFakeTunnelHost(t, echoPathHandler)
+	h.dialDelay = 150 * time.Millisecond
+	useTestPool(t, h, time.Minute, time.Minute)
+	id, node := testPeers(t)
+	done := make(chan error, 1)
+	go func() { _, _, err := fetchText(t, id, node, "/x"); done <- err }()
+	waitFor(t, "the dial to start", func() bool { return h.dials.Load() == 1 })
+	EvictTunnelSessions() // the network path changed while the dial was on its way
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := h.dials.Load(); got != 2 {
+		t.Fatalf("dials = %d, want 2 (the pre-eviction session dropped, a fresh one dialed)", got)
+	}
+	waitFor(t, "the pre-eviction session to close", func() bool { return h.closedConns() >= 1 })
 }

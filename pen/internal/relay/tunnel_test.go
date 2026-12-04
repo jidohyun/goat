@@ -40,6 +40,14 @@ func newTunnelRelay(t *testing.T, mode string) *tunnelRelay {
 				}
 				return
 			}
+			if mode == "nopong" {
+				if ws, err := websocket.Accept(w, r, nil); err == nil {
+					_, _, _ = ws.Read(r.Context()) // takes the ping, never answers
+					<-r.Context().Done()
+					ws.CloseNow()
+				}
+				return
+			}
 			tr.live.Add(1)
 			defer tr.live.Add(-1)
 		}
@@ -233,4 +241,24 @@ func TestRetiredAndIdleTunnelsClose(t *testing.T) {
 	eventually(t, "the retired tunnel to close with its last session", func() bool { return tr.live.Load() == 1 })
 	_ = c2.Close(wire.CodeNormal)
 	eventually(t, "the idle tunnel to close", func() bool { return tr.live.Load() == 0 })
+}
+
+func TestATunnelThatNeverAnswersPongIsNotProbedForAnHour(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tr := newTunnelRelay(t, "nopong")
+	id := newID(t)
+	u, _, _ := startUplink(t, ctx, tr.rs, id)
+	tunnels := relay.NewTunnels()
+	tunnels.ProbeTimeout = 300 * time.Millisecond
+	tctx := relay.WithTunnels(ctx, tunnels)
+	session(t, tctx, tr.rs.URL, id.NodeID(), u)
+	eventually(t, "the probe to give up", func() bool { return !relay.TunnelRetryAfter(tunnels, tr.rs.URL).IsZero() })
+	if left := time.Until(relay.TunnelRetryAfter(tunnels, tr.rs.URL)); left < 50*time.Minute {
+		t.Fatalf("a relay that upgraded without answering pong is probed again in %v, want the hour", left)
+	}
+	session(t, tctx, tr.rs.URL, id.NodeID(), u)
+	if s, tn := tr.sockets.Load(), tr.tunnels.Load(); s != 2 || tn != 1 {
+		t.Fatalf("client sockets %d, tunnel attempts %d; want 2 and the one probe", s, tn)
+	}
 }

@@ -659,6 +659,9 @@ func fetchToSinkOverConn(
 		Body:       http.NoBody,
 		Close:      !keepAlive,
 	}
+	if err := c.startRequest(); err != nil {
+		return nil, err
+	}
 	if err := req.Write(c); err != nil {
 		c.writeFailed = true
 		if watchdog.TimedOut() {
@@ -668,6 +671,9 @@ func fetchToSinkOverConn(
 			return nil, fmt.Errorf("penbridge: http fetch cancelled: %w", ctxErr)
 		}
 		return nil, fmt.Errorf("penbridge: http fetch request: %w", err)
+	}
+	if err := c.awaitResponse(); err != nil {
+		return nil, err
 	}
 	resp, err := http.ReadResponse(c.br, req)
 	if err != nil {
@@ -683,7 +689,7 @@ func fetchToSinkOverConn(
 	defer func() {
 		// Decide before the body is released: a kept connection needs the whole body read; any other is closed first so
 		// releasing the body never drains it.
-		if retErr == nil && keepAlive && !resp.Close && body.eof && !watchdog.TimedOut() && ctx.Err() == nil {
+		if retErr == nil && keepAlive && keepAfter(method, resp) && body.eof && !watchdog.TimedOut() && ctx.Err() == nil {
 			c.reusable = true
 		} else {
 			c.reusable = false
@@ -900,9 +906,19 @@ func uploadStreamOverStream(
 	return uploadOverConn(ctx, c, false, host, method, path, headersJSON, body, contentLength)
 }
 
-// uploadRetryable allows an upload to move to a fresh session only when its request could not be written: the host
-// then never had a whole request to act on. A request that went out and then lost its answer is not repeated.
-func uploadRetryable(c *tunnelConn) bool { return c.writeFailed }
+// uploadRetryable allows an upload to move to a fresh session only when the stream took none of its bytes: a host that
+// saw part of a request may already have acted on it, and a request that went out and lost its answer is not repeated.
+func uploadRetryable(c *tunnelConn) bool { return c.writeFailed && c.wrote == 0 }
+
+// keepAfter reports whether a connection may carry another request after resp (GOAT 1 penFetch.ts H40-H41): a body
+// delimited by its length or by chunks, and no close asked. HEAD, 204 and 304 carry no delimiter, so a stray body after
+// them could not be told from the next response: the connection ends, as in GOAT 1.
+func keepAfter(method string, resp *http.Response) bool {
+	if resp.Close || method == http.MethodHead || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
+		return false
+	}
+	return resp.ContentLength >= 0 || (len(resp.TransferEncoding) > 0 && resp.TransferEncoding[0] == "chunked")
+}
 
 // uploadOverConn runs one POST/PUT/PATCH exchange on c; keepAlive and c.reusable work as in fetchToSinkOverConn.
 func uploadOverConn(
@@ -960,12 +976,18 @@ func uploadOverConn(
 		ContentLength: contentLength,
 		Close:         !keepAlive,
 	}
+	if err := c.startRequest(); err != nil {
+		return nil, err
+	}
 	if err := req.Write(c); err != nil {
 		c.writeFailed = true
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("penbridge: http upload cancelled: %w", ctxErr)
 		}
 		return nil, fmt.Errorf("penbridge: http upload request: %w", err)
+	}
+	if err := c.awaitResponse(); err != nil {
+		return nil, err
 	}
 	resp, err := http.ReadResponse(c.br, req)
 	if err != nil {
@@ -976,7 +998,7 @@ func uploadOverConn(
 	}
 	respBody := &eofTracker{r: resp.Body}
 	defer func() {
-		if retErr == nil && keepAlive && !resp.Close && respBody.eof && ctx.Err() == nil {
+		if retErr == nil && keepAlive && keepAfter(method, resp) && respBody.eof && ctx.Err() == nil {
 			c.reusable = true
 		} else {
 			c.reusable = false

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,7 +32,11 @@ const (
 	tunnelPoolSleepGap = 2 * time.Second
 )
 
-var errPoolCancelled = errors.New("cancelled")
+var (
+	errPoolCancelled = errors.New("cancelled")
+	// errSpoiled: the host sent a byte, or the stream ended, while no request was being written on it (GOAT 1 H42).
+	errSpoiled = errors.New("penbridge: the pooled session sent bytes or ended before the request was written")
+)
 
 // penStream is a Pen service stream as the pool sees it: a byte stream that can say whether it is still fit to carry
 // another request (open in both directions, nothing unread).
@@ -62,17 +67,28 @@ func EvictTunnelSessions() int {
 	return tunnelPool.evict()
 }
 
-// tunnelConn is one HTTP/1.1 connection over a Pen stream. Its buffered reader lives as long as the stream, because a
-// keep-alive response may leave bytes of the next one in the buffer.
+// tunnelConn is one HTTP/1.1 connection over a Pen stream. Its buffered reader lives as long as the stream.
+//
+// While no request is being written, one pending read (the idle watch, GOAT 1 penFetch.ts H42) waits for the next
+// byte: a byte, or the stream's end, that comes before this side starts writing spoils the connection, so bytes left
+// over from an earlier response can never be read as the next request's response, and a session that died while idle
+// is known before it is used. The exchange waits for that read to return before it reads the response itself.
 type tunnelConn struct {
 	rw   io.ReadWriteCloser
 	br   *bufio.Reader
 	read atomic.Int64
 
+	watch    chan struct{} // closes when the idle watch's read returned
+	sending  atomic.Bool   // this side began writing the current request
+	spoiled  atomic.Bool   // the watch returned while no request was being written
+	watchErr error         // the watch read's error (nil: a byte arrived); read after watch closed
+
 	// Set per exchange by its owner (one request at a time).
 	mark        int64
+	wrote       int64 // request bytes the stream accepted in this exchange
 	reusable    bool
 	writeFailed bool
+	notSent     bool // the exchange stopped before writing a byte (a spoiled connection)
 	timedOut    bool
 
 	// Guarded by sessionPool.mu.
@@ -97,10 +113,50 @@ func (r countingReader) Read(p []byte) (int, error) {
 func newTunnelConn(rw io.ReadWriteCloser) *tunnelConn {
 	c := &tunnelConn{rw: rw}
 	c.br = bufio.NewReader(countingReader{c})
+	c.startWatch()
 	return c
 }
 
-func (c *tunnelConn) Write(p []byte) (int, error) { return c.rw.Write(p) }
+// startWatch arms the idle watch; the previous one must have returned (the exchange waited for it).
+func (c *tunnelConn) startWatch() {
+	c.sending.Store(false)
+	ch := make(chan struct{})
+	c.watch = ch
+	go func() {
+		_, err := c.br.Peek(1)
+		c.watchErr = err
+		if !c.sending.Load() {
+			c.spoiled.Store(true)
+		}
+		close(ch)
+	}()
+}
+
+// startRequest is called before the first byte of a request: it refuses a spoiled connection.
+func (c *tunnelConn) startRequest() error {
+	if c.spoiled.Load() {
+		c.notSent = true
+		return errSpoiled
+	}
+	c.sending.Store(true)
+	return nil
+}
+
+// awaitResponse waits for the idle watch to see the response's first byte (or the stream's end) and reports a byte
+// that came before the request was being written.
+func (c *tunnelConn) awaitResponse() error {
+	<-c.watch
+	if c.spoiled.Load() {
+		return errSpoiled
+	}
+	return nil
+}
+
+func (c *tunnelConn) Write(p []byte) (int, error) {
+	n, err := c.rw.Write(p)
+	c.wrote += int64(n)
+	return n, err
+}
 
 func (c *tunnelConn) Close() error {
 	c.closeOnce.Do(func() { c.closeErr = c.rw.Close() })
@@ -110,16 +166,17 @@ func (c *tunnelConn) Close() error {
 // begin starts one request/response exchange.
 func (c *tunnelConn) begin() {
 	c.mark = c.read.Load()
-	c.reusable, c.writeFailed, c.timedOut = false, false, false
+	c.wrote = 0
+	c.reusable, c.writeFailed, c.notSent, c.timedOut = false, false, false, false
 }
 
 // gotResponseBytes reports whether the current exchange received any byte from the host.
 func (c *tunnelConn) gotResponseBytes() bool { return c.read.Load() > c.mark }
 
-// healthy reports whether an idle connection can carry another request: nothing buffered or unread, and a stream that
-// has neither ended nor broken.
+// healthy reports whether an idle connection can carry another request: its idle watch saw nothing, and the stream
+// has neither ended nor broken nor holds unread bytes.
 func (c *tunnelConn) healthy() bool {
-	if c.br.Buffered() > 0 {
+	if c.spoiled.Load() {
 		return false
 	}
 	s, ok := c.rw.(penStream)
@@ -273,17 +330,29 @@ func (p *sessionPool) maybeDialLocked(np *nodePool) {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		np.dialing = false
+		if err == nil && epoch != p.epoch {
+			// Dialed before an eviction (a network path change): it may sit on the old path. Dial again.
+			go s.Close()
+			p.maybeDialLocked(np)
+			p.gcLocked(np)
+			return
+		}
 		if err != nil {
-			if np.live == 0 {
-				// One dial answers every request waiting on it: a node that is offline fails them all at once.
-				for _, w := range np.waiters {
-					if !w.done {
-						w.done = true
-						w.ch <- poolResult{err: err}
-					}
+			// One dial answers every request waiting on it: a node that is offline fails them all at once. With a session
+			// still busy, the requests that asked for this dial (they waited out the busy grace) get its failure; the
+			// others keep waiting for that session.
+			kept := np.waiters[:0]
+			for _, w := range np.waiters {
+				switch {
+				case w.done:
+				case np.live == 0 || w.urgent:
+					w.done = true
+					w.ch <- poolResult{err: err}
+				default:
+					kept = append(kept, w)
 				}
-				np.waiters = nil
 			}
+			np.waiters = kept
 			p.gcLocked(np)
 			return
 		}
@@ -330,6 +399,7 @@ func (p *sessionPool) release(c *tunnelConn) {
 		return
 	}
 	c.reusable = false
+	c.startWatch()
 	if p.handLocked(np, c, true) {
 		return
 	}
@@ -430,6 +500,34 @@ func (p *sessionPool) evict() int {
 	return n
 }
 
+// closeIdleForNode closes, and waits for, every idle session the phone key id holds to node. A dial that needs a phone
+// slot of its own (the phone's WebSocket, a pairing) calls it first: an idle HTTP session must not be the slot that
+// makes the node refuse that dial (contract "Phone slots": 4 per phone key, and a racing dial holds one per path).
+func (p *sessionPool) closeIdleForNode(id *mobile.Identity, node *mobile.Node) {
+	prefix := id.NoisePub() + "|" + node.NodeID() + "|"
+	var closing []*tunnelConn
+	p.mu.Lock()
+	for key, np := range p.nodes {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		for _, c := range np.idle {
+			c.idleGen++
+			if c.idleTimer != nil {
+				c.idleTimer.Stop()
+			}
+			np.live--
+			closing = append(closing, c)
+		}
+		np.idle = nil
+		p.gcLocked(np)
+	}
+	p.mu.Unlock()
+	for _, c := range closing {
+		_ = c.Close()
+	}
+}
+
 // exchange runs one HTTP exchange for (id, node, service) on a pooled session. A reused session that fails before the
 // host sent a byte (it died while idle: the OS killed its socket in background, or the host closed it) is replaced by a
 // fresh dial once, when retry allows it for that failure. o's cancellation closes the session in use.
@@ -464,7 +562,10 @@ func (p *sessionPool) exchange(
 			// The op was cancelled meanwhile and its close of c may still be running.
 			c.reusable = false
 		}
-		retryable := runErr != nil && reused && attempt == 0 && !c.timedOut && !c.gotResponseBytes() && retry(c)
+		// A spoiled session never got a byte of the request: any request moves on. Otherwise only a reused session that
+		// died before the host answered, and only as far as retry allows for the request.
+		retryable := runErr != nil && attempt == 0 && !c.timedOut &&
+			(c.notSent || (reused && !c.gotResponseBytes() && retry(c)))
 		p.release(c)
 		if retryable && !o.isStopped() {
 			continue
@@ -477,5 +578,6 @@ func (p *sessionPool) exchange(
 }
 
 func (s *streamIO) idleOK() bool {
-	return len(s.pending) == 0 && !s.stream.Ended() && !s.stream.Unread()
+	// s.pending belongs to the reader (the idle watch may be in Read): the stream's own state says enough.
+	return !s.stream.Ended() && !s.stream.Unread()
 }
