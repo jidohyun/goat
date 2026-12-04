@@ -120,6 +120,10 @@ func (d *Daemon) handleOpen(ctx context.Context, c relay.Conn) {
 		// Taken before message 2 and held until the answer is sent (or the handshake failed).
 		defer d.svc.releasePhone(addrs.slot)
 		if err == nil {
+			// A listed client's key, admitted on this node's terms: a direct listener gives the token back.
+			if a, ok := c.(interface{ Authenticated() }); ok {
+				a.Authenticated()
+			}
 			d.serveAddrs(sec, *addrs)
 		}
 		return

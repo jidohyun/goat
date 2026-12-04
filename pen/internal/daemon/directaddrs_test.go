@@ -127,3 +127,40 @@ func TestDirectCandidatesArePrivateAddressesOnTheListenerPort(t *testing.T) {
 		t.Fatalf("%d candidates, want the cap %d", len(got), directaddrs.MaxAddrs)
 	}
 }
+
+// A listed phone's addrs sessions over the direct listener give their handshake tokens back like its service sessions,
+// so asking for addresses never uses up the phone's bucket.
+func TestAddrsSessionsOverTheDirectListenerGiveTheirTokensBack(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	rs := relaytest.New()
+	defer rs.Close()
+	frozen := time.Unix(1_000_000, 0)
+	a := hookedFounder(t, ctx, rs, func(o *Options) {
+		o.DirectListen = "127.0.0.1:0"
+		o.DirectPrivatePeersOnly = true
+		o.InterfaceAddrs = noInterfaces
+		o.DirectNow = func() time.Time { return frozen }
+	})
+	key := newKey(t)
+	prog := newProgram(t, "goat2", key)
+	prog.serve()
+	h := register(t, a, "goat2", prog.port(), key)
+	listed := phone(t)
+	h.setList(t, 1, listed)
+	direct := []string{directURL(a)}
+	for i := range 2 * relay.DirectHandshakeBurst {
+		sec, err := openMember(ctx, direct, listed, a.d.NodeID(), a.id.NoisePub, addrsPayload())
+		if err != nil {
+			t.Fatalf("addrs session %d: %v", i+1, err)
+		}
+		rec, err := sec.Recv(ctx)
+		if err != nil {
+			t.Fatalf("addrs session %d: %v", i+1, err)
+		}
+		if _, err := directaddrs.Decode(rec); err != nil {
+			t.Fatalf("addrs session %d: %v", i+1, err)
+		}
+		sec.Close(wire.CodeNormal)
+	}
+}
