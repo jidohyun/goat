@@ -8,16 +8,16 @@ use std::path::{Path, PathBuf};
 /// expansion and would treat literal ~/ paths as relative"); a remote launch is expanded on the
 /// receiving host, never with the sender's home. Any other relative path is refused, as v1 does
 /// for a linked host (remoteWorkspaceSelection.ts:57-58): a spawn would resolve it against the
-/// server's own folder. Surrounding whitespace is dropped (v1 trims); an empty value is left for
-/// the caller's default.
-pub fn requested_cwd(raw: &str) -> Result<String, String> {
+/// server's own folder. Surrounding whitespace is dropped (v1 trims); a blank value is None, so
+/// the caller uses its default folder as if no cwd had been given.
+pub fn requested_cwd(raw: &str) -> Result<Option<String>, String> {
     requested_cwd_with_home(raw, crate::config::home_dir().as_deref())
 }
 
-fn requested_cwd_with_home(raw: &str, home: Option<&Path>) -> Result<String, String> {
+fn requested_cwd_with_home(raw: &str, home: Option<&Path>) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(raw.to_owned());
+        return Ok(None);
     }
     let rest = if trimmed == "~" {
         Some("")
@@ -31,7 +31,12 @@ fn requested_cwd_with_home(raw: &str, home: Option<&Path>) -> Result<String, Str
             let home = home.ok_or_else(|| {
                 format!("cwd {trimmed} starts with ~, but this machine has no home folder set")
             })?;
-            home.join(rest.trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\')))
+            let rest = rest.trim_start_matches(|c| c == '/' || (cfg!(windows) && c == '\\'));
+            if rest.is_empty() {
+                home.to_path_buf()
+            } else {
+                home.join(rest)
+            }
         }
         None => PathBuf::from(trimmed),
     };
@@ -42,6 +47,7 @@ fn requested_cwd_with_home(raw: &str, home: Option<&Path>) -> Result<String, Str
     }
     path.into_os_string()
         .into_string()
+        .map(Some)
         .map_err(|_| format!("cwd {trimmed} is not valid UTF-8 on this machine"))
 }
 
@@ -58,7 +64,8 @@ mod tests {
         } else {
             Path::new("/Users/jun")
         };
-        let at = |raw: &str| requested_cwd_with_home(raw, Some(home));
+        let at =
+            |raw: &str| requested_cwd_with_home(raw, Some(home)).map(Option::unwrap_or_default);
         let joined = |rest: &str| home.join(rest).to_str().unwrap().to_owned();
         assert_eq!(at("~").unwrap(), home.to_str().unwrap());
         assert_eq!(
@@ -68,7 +75,13 @@ mod tests {
         assert_eq!(at("~//x").unwrap(), joined("x"));
         let absolute = if cfg!(windows) { r"C:\work" } else { "/work" };
         assert_eq!(at(absolute).unwrap(), absolute);
-        assert_eq!(at("").unwrap(), "");
+        for blank in ["", "   "] {
+            assert_eq!(
+                requested_cwd_with_home(blank, Some(home)),
+                Ok(None),
+                "{blank:?}"
+            );
+        }
         for relative in ["relative/repo", "~other/x", "./x"] {
             let error = at(relative).unwrap_err();
             assert!(error.contains("absolute"), "{relative}: {error}");

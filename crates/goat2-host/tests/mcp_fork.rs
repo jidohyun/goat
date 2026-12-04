@@ -46,10 +46,12 @@ async fn harness_with_script(script: FakeScript) -> Harness {
     caps.context.can_consume_handoff_summaries = true;
     caps.context.supports_full_thread_handoff = true;
     fake.set_fork_capabilities(caps);
-    let card: ThreadCard = serde_json::from_str(include_str!(
+    let mut card: ThreadCard = serde_json::from_str(include_str!(
         "../../goat2-contracts/tests/fixtures/thread_card/example.json"
     ))
     .unwrap();
+    // The engine starts in a real folder (the fixture's cwd is a placeholder).
+    card.engine.cwd = dir.path().display().to_string();
     let source = ThreadId::new("fork-source");
     store
         .create(

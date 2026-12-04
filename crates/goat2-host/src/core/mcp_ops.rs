@@ -4349,7 +4349,7 @@ impl McpHost for Host {
             .map(crate::worktree::requested_cwd::requested_cwd)
             .transpose()
         {
-            Ok(cwd) => cwd,
+            Ok(cwd) => cwd.flatten(),
             Err(message) => return err(ErrorCode::InvalidRequest, "invalid_cwd", message),
         };
         let selection = match child_selection(self, &parent_card, &args) {

@@ -8835,7 +8835,11 @@ mod fork_guard_tests {
                     workspace: None,
                     client_request_id: None,
                     request_hash: None,
-                    engine: card.engine,
+                    // The engine starts in a real folder (the fixture's cwd is a placeholder).
+                    engine: goat2_contracts::EngineConfig {
+                        cwd: dir.path().display().to_string(),
+                        ..card.engine
+                    },
                     follow_up_mode: FollowUpMode::Followup,
                 },
             )
@@ -9054,7 +9058,11 @@ mod fork_guard_tests {
                     workspace: None,
                     client_request_id: None,
                     request_hash: None,
-                    engine: card.engine,
+                    // The engine starts in a real folder (the fixture's cwd is a placeholder).
+                    engine: goat2_contracts::EngineConfig {
+                        cwd: dir.path().display().to_string(),
+                        ..card.engine
+                    },
                     follow_up_mode: goat2_contracts::FollowUpMode::Steer,
                 },
             )
@@ -9182,7 +9190,11 @@ mod external_mcp_session_tests {
                     workspace: None,
                     client_request_id: None,
                     request_hash: None,
-                    engine: card.engine,
+                    // The engine starts in a real folder (the fixture's cwd is a placeholder).
+                    engine: goat2_contracts::EngineConfig {
+                        cwd: dir.path().display().to_string(),
+                        ..card.engine
+                    },
                     follow_up_mode: FollowUpMode::Followup,
                 },
             )

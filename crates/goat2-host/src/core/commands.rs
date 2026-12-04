@@ -4536,6 +4536,7 @@ async fn execute_1(
                 .map_err(|message| -> Refused {
                     command_error(Reason::InvalidRequest, message).into()
                 })?
+                .flatten()
                 .or_else(|| {
                     project
                         .as_ref()
@@ -10015,7 +10016,11 @@ mod dedupe_tests {
             workspace: None,
             client_request_id: None,
             request_hash: None,
-            engine: example.engine.clone(),
+            // The engine starts in a real folder (the fixture's cwd is a placeholder).
+            engine: goat2_contracts::EngineConfig {
+                cwd: dir.path().display().to_string(),
+                ..example.engine.clone()
+            },
             follow_up_mode: FollowUpMode::Followup,
         };
         if case.starts_with("fence-") && case != "fence-self" {

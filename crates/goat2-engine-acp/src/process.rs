@@ -114,13 +114,22 @@ impl Launch {
         self
     }
 
-    /// What a failed spawn says after the program's name: a bare name found on no PATH entry
-    /// names the PATH that was searched (the provider's own PATH, this GOAT server's PATH, or
-    /// none), so a missing binary reads apart from a working folder or loader problem. Any
-    /// other error is said as is.
+    /// What a failed spawn says after the program's name: a bare name that the PATH search
+    /// finds nowhere names the PATH that was searched (the provider's own PATH, this GOAT
+    /// server's PATH, or none). Any other error, including ENOENT from a program that was found
+    /// but could not run (a missing interpreter or loader, a folder gone after the check), is
+    /// said as is.
     pub fn spawn_error_detail(&self, error: &io::Error) -> String {
         let bare = self.program.components().count() == 1 && !self.program.is_absolute();
-        if error.kind() != io::ErrorKind::NotFound || !bare {
+        let not_found_on_path = bare
+            && error.kind() == io::ErrorKind::NotFound
+            && resolve_program(
+                &self.program,
+                self.child_path().as_deref(),
+                self.cwd.as_deref(),
+            )
+            .is_err_and(|lookup| lookup.kind() == io::ErrorKind::NotFound);
+        if !not_found_on_path {
             return error.to_string();
         }
         let searched = if self.env_set.iter().any(|(name, _)| name == "PATH") {
@@ -1410,7 +1419,14 @@ mod spawn_error_detail_tests {
     async fn a_missing_bare_program_names_the_path_it_searched() {
         let empty =
             std::env::temp_dir().join(format!("goat2-spawn-detail-acp-{}", std::process::id()));
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         std::fs::create_dir_all(&empty).unwrap();
+        let _cleanup = RemoveOnDrop(empty.clone());
         let mut own_path = Launch::new("goat2-missing-agent");
         own_path
             .env_set
@@ -1434,6 +1450,26 @@ mod spawn_error_detail_tests {
         let named = Launch::new(empty.join("goat2-missing-agent"));
         let error = ChildProcess::spawn(&named).err().expect("nothing to spawn");
         assert_eq!(named.spawn_error_detail(&error), error.to_string());
-        std::fs::remove_dir_all(&empty).unwrap();
+
+        // Found on PATH but its interpreter is missing: ENOENT from the exec, not from the
+        // search, so the PATH is not blamed.
+        use std::os::unix::fs::PermissionsExt;
+        let script = empty.join("goat2-bad-interpreter");
+        std::fs::write(
+            &script,
+            b"#!/goat2/missing/interpreter
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut found = Launch::new("goat2-bad-interpreter");
+        found
+            .env_set
+            .push(("PATH".into(), empty.clone().into_os_string()));
+        let error = ChildProcess::spawn(&found)
+            .err()
+            .expect("the interpreter is missing");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        assert_eq!(found.spawn_error_detail(&error), error.to_string());
     }
 }

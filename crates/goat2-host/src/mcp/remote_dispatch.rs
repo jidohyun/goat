@@ -1938,7 +1938,7 @@ pub async fn thread_launch(host: &Host, caller: &Caller, args: ThreadLaunchArgs)
         .map(crate::worktree::requested_cwd::requested_cwd)
         .transpose()
     {
-        Ok(cwd) => cwd,
+        Ok(cwd) => cwd.flatten(),
         Err(message) => {
             return SurfaceResult::err(ErrorCode::InvalidRequest, "invalid_cwd", message, false);
         }
@@ -4966,7 +4966,7 @@ async fn execute_remote_launch(
         .map(crate::worktree::requested_cwd::requested_cwd)
         .transpose()
     {
-        Ok(cwd) => cwd,
+        Ok(cwd) => cwd.flatten(),
         Err(message) => {
             return SurfaceResult::err(ErrorCode::InvalidRequest, "invalid_cwd", message, false);
         }
