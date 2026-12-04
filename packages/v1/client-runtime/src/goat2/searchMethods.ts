@@ -1,3 +1,4 @@
+import { encodeRemoteMachineThreadId, rememberRemoteMachine } from "./remoteThreadIdentity.ts";
 import {
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -94,8 +95,11 @@ export function searchGoat2Threads(
               continue;
             }
           }
+          // A federated hit from another machine names that machine (host): keep it, as every other remote thread id
+          // on the phone does, so opening it reaches the owner and never a same-id thread on the paired host.
+          if (hit.host) rememberRemoteMachine(wire, { nodeId: hit.host, name: hit.hostName ?? hit.host });
           filtered.push({
-            threadId: ThreadId.make(hit.threadId),
+            threadId: ThreadId.make(hit.host ? encodeRemoteMachineThreadId(hit.host, hit.threadId) : hit.threadId),
             projectId: resolved.projectId,
             source: hit.source === "assistant" ? "assistant" : "user",
             snippet: hit.snippet.slice(0, 240),

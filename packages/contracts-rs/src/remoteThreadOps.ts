@@ -38,7 +38,9 @@ export const REMOTE_THREAD_OPS = {
   // control and thread view
   send_input: OWNER, stop_thread: OWNER, resolve_request: OWNER, mark_read: OWNER, subscribe_thread: OWNER, read_page: OWNER,
   // panels: files
-  workspace_list_entries: OWNER, workspace_read_file: OWNER, workspace_write_file: OWNER, workspace_asset_url: OWNER,
+  // workspace_asset_url carries machine, but the forwarding layer refuses binary/media previews of another machine
+  // (crates/goat2-host-ws/src/ws/remote_panel/stream.rs WorkspaceAssetUrl): no authenticated byte proxy yet.
+  workspace_list_entries: OWNER, workspace_read_file: OWNER, workspace_write_file: OWNER, workspace_asset_url: no("Previewing images and binary files of"),
   workspace_git_status: OWNER, workspace_search_entries: OWNER, workspace_search_contents: OWNER, subscribe_workspace: OWNER,
   // panels: terminal
   terminal_open: OWNER, terminal_open_tui: OWNER, terminal_list: OWNER, terminal_close: OWNER, terminal_clear: OWNER,
@@ -72,6 +74,9 @@ export const REMOTE_THREAD_OPS = {
   revoke_computer_use_app: no("Revoking computer use apps of"), rescan_global_skills: no("Rescanning skills of"),
   memory_search: { remote: "local", why: "Memory is shared across machines (memory_sync/1); this host searches its copy." },
 } as const satisfies { readonly [T in ThreadScopedFrameType]: OpFor<T> };
+
+/** Frames that can carry the machine but that the host still refuses for another machine (see the entries' comments). */
+export const MACHINE_SCOPED_BUT_REFUSED: ReadonlyArray<ThreadScopedFrameType> = ["workspace_asset_url"];
 
 /** The declared remote behaviour of a frame type, or null when the type does not name a thread. */
 export function remoteThreadOp(type: string): RemoteThreadOp | null {

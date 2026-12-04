@@ -1530,11 +1530,7 @@ export class HostClient {
     if (typeof threadId !== "string") return null;
     const op = remoteThreadOp(body.type);
     if (op?.remote !== "unsupported") return null;
-    // Cards not yet published (a frame batch in flight) count too.
-    const cards = this.cardDraft?.cards ?? this.snapshot.state.cards;
-    const parts = threadKeyParts(threadId);
-    const machine = (body as { machine?: MachineRef }).machine
-      ?? (parts ? cards[threadId]?.machine ?? { nodeId: parts.nodeId, name: parts.nodeId } : findThreadCard(cards, threadId)?.machine);
+    const { machine } = this.resolveThreadTarget(threadId, (body as { machine?: MachineRef }).machine);
     if (!machine) return null;
     return { code: "failed_precondition", reason: "remote_unsupported", message: remoteThreadOpRefusal(op, machine.name || machine.nodeId), retryable: false };
   }
@@ -1719,13 +1715,15 @@ export class HostClient {
     threadId: string,
     explicitMachine?: MachineRef,
   ): { readonly threadId: string; readonly machine?: MachineRef } {
+    // Cards not yet published (a frame batch in flight) count too: a just-arrived remote card routes to its machine.
+    const cards = this.cardDraft?.cards ?? this.snapshot.state.cards;
     const parts = threadKeyParts(threadId);
     if (parts) {
-      const card = this.snapshot.state.cards[threadId];
+      const card = cards[threadId];
       const machine = explicitMachine ?? card?.machine ?? { nodeId: parts.nodeId, name: parts.nodeId };
       return { threadId: card?.id ?? parts.threadId, machine };
     }
-    const card = findThreadCard(this.snapshot.state.cards, threadId);
+    const card = findThreadCard(cards, threadId);
     const machine = explicitMachine ?? card?.machine;
     return { threadId: card?.id ?? threadId, ...(machine ? { machine } : {}) };
   }
@@ -2690,6 +2688,9 @@ export class HostClient {
     cb: (event: import("@goat2/contracts-rs").PreviewFrameEvent) => void,
     onDisconnect?: () => void,
   ): () => void {
+    // A thread on another machine: the host has no stream route for its preview frames (REMOTE_THREAD_OPS
+    // subscribe_preview_frames), and this host would answer for its own desktop. No subscription, no frames.
+    if (remoteThreadOp("subscribe_preview_frames")?.remote !== "owner" && this.resolveThreadTarget(input.threadId).machine) return () => {};
     const watch: PreviewFrameWatch = {
       threadId: input.threadId,
       ...(input.bundleId !== undefined ? { bundleId: input.bundleId } : {}),

@@ -4,7 +4,7 @@
 // ties the table to the wire schema the host is generated from.
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { REMOTE_THREAD_OPS, remoteThreadOp } from "@goat2/contracts-rs";
+import { MACHINE_SCOPED_BUT_REFUSED, REMOTE_THREAD_OPS, remoteThreadOp } from "@goat2/contracts-rs";
 import { HostClient } from "./client.ts";
 import { memoryStorage } from "./outbox.ts";
 import type { ConnectionState, Transport } from "./transport.ts";
@@ -21,8 +21,9 @@ describe("REMOTE_THREAD_OPS", () => {
     expect(Object.keys(REMOTE_THREAD_OPS).sort()).toEqual(threadScoped);
   });
 
-  it("routes to the owner exactly the frames that can carry the thread's machine", () => {
-    const machineScoped = variants.filter((v) => v.props.includes("threadId") && v.props.includes("machine")).map((v) => v.type).sort();
+  it("routes to the owner exactly the frames that can carry the thread's machine, minus the ones the host still refuses", () => {
+    const refused = new Set<string>(MACHINE_SCOPED_BUT_REFUSED);
+    const machineScoped = variants.filter((v) => v.props.includes("threadId") && v.props.includes("machine") && !refused.has(v.type)).map((v) => v.type).sort();
     const owner = Object.entries(REMOTE_THREAD_OPS).filter(([, op]) => op.remote === "owner").map(([type]) => type).sort();
     expect(owner).toEqual(machineScoped);
   });
@@ -47,7 +48,7 @@ class ScriptedTransport implements Transport {
 const card = (id: string, machine?: { nodeId: string; name: string }): ThreadCard => ({
   id, kind: "user", title: id, projectId: null, botId: null, parent: null, ...(machine ? { machine } : {}),
   engine: { providerInstanceId: "codex", modelSelection: { instanceId: "codex", model: "gpt-6.1-sol" }, runtimeMode: "full-access", cwd: "/tmp" },
-  engineRef: null, status: "idle", needsYou: null, latestAnswerExcerpt: null, latestRunCompletedAt: null, children: { running: 0, total: 0 },
+  engineRef: null, status: "idle", needsYou: null, latestAnswerExcerpt: "", latestRunCompletedAt: null, children: { running: 0, total: 0 },
   followUpMode: "steer", archivedAt: null, updatedAt: "2026-12-04T00:00:00Z", epoch: "e1", appliedSeq: 1, cardSeq: 1,
 } as ThreadCard);
 
@@ -69,6 +70,15 @@ describe("HostClient remote thread guard", () => {
     expect(result).toMatchObject({ ok: false, error: { code: "failed_precondition", reason: "remote_unsupported", message: "Renaming a thread on jun's MacBook Pro isn't available from here yet." } });
     expect(transport.sent.some((f) => f.type === "rename_thread")).toBe(false);
     client.close();
+  });
+
+  it("never subscribes to preview frames of a thread on another machine (this host would stream its own desktop)", () => {
+    const { transport, client } = connected();
+    const stopRemote = client.subscribePreviewFrames({ threadId: "t-remote" }, () => {});
+    expect(transport.sent.some((f) => f.type === "subscribe_preview_frames")).toBe(false);
+    const stopLocal = client.subscribePreviewFrames({ threadId: "t-local" }, () => {});
+    expect(transport.sent.filter((f) => f.type === "subscribe_preview_frames")).toHaveLength(1);
+    stopRemote(); stopLocal(); client.close();
   });
 
   it("still sends the same action for a local thread, and a forwarded one for the remote thread", () => {
