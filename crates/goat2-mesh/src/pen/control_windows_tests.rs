@@ -197,3 +197,75 @@ async fn a_socket_file_nobody_listens_on_is_no_node() {
     let err = connect(&d.node()).await.expect_err("no node");
     assert!(matches!(err, ControlError::NoNode(_)), "{err:?}");
 }
+/// A node that takes one connection, reads the request line and then neither answers nor closes; it reports
+/// when the connection ended on our side.
+fn serve_silent(listener: Socket, read_more: bool) -> std_mpsc::Receiver<()> {
+    let (tx, rx) = std_mpsc::channel();
+    std::thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut r = std::io::BufReader::new(conn.try_clone().unwrap());
+        let mut req = String::new();
+        r.read_line(&mut req).unwrap();
+        if read_more {
+            let mut rest = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut rest);
+        } else {
+            // stop reading: our writes fill the socket and block until the connection is shut down
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        let _ = tx.send(());
+    });
+    rx
+}
+
+async fn bridge_threads_end(threads: &std::sync::atomic::AtomicUsize) -> bool {
+    for _ in 0..100 {
+        if threads.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_stream_ends_the_bridge_while_the_node_stays_silent() {
+    let d = NodeDir::new("silent");
+    let listener = listen(&d.socket());
+    restrict_to_user(&d.socket());
+    let _served = serve_silent(listener, true);
+    let mut stream = connect(&d.node()).await.expect("connect");
+    let threads = stream.bridge_threads();
+    stream.write_all(b"{\"op\":\"status\"}\n").await.unwrap();
+    assert_eq!(threads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    drop(stream);
+    assert!(
+        bridge_threads_end(&threads).await,
+        "both bridge threads end within 5 s of the drop, though the node never answers"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_stream_ends_the_bridge_while_the_node_stops_reading() {
+    let d = NodeDir::new("full");
+    let listener = listen(&d.socket());
+    restrict_to_user(&d.socket());
+    let _served = serve_silent(listener, false);
+    let stream = connect(&d.node()).await.expect("connect");
+    let threads = stream.bridge_threads();
+    let writer = tokio::spawn(async move {
+        let mut stream = stream;
+        stream.write_all(b"{\"op\":\"status\"}\n").await.unwrap();
+        // far more than the socket and the bridge hold: this blocks until the connection is shut down
+        let _ = stream.write_all(&vec![b'x'; 16 << 20]).await;
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    writer.abort();
+    let _ = writer.await;
+    assert!(
+        bridge_threads_end(&threads).await,
+        "both bridge threads end within 5 s of the drop, though the node stopped reading"
+    );
+}

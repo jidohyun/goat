@@ -1,24 +1,89 @@
 //! The control socket on Windows. Pen listens there on an AF_UNIX socket too
 //! (pen/internal/daemon/control.go:146-157) whose file's DACL admits only its user (state.RestrictFile,
 //! pen/internal/state/private_windows.go:24-60). tokio has no AF_UNIX stream on Windows, so a blocking socket2
-//! socket is connected and bridged to a [DuplexStream] by two threads, one per direction.
+//! socket is connected and bridged to the caller's [ControlStream] by two threads, one per direction.
+//!
+//! The bridge lives exactly as long as the caller's stream: dropping it shuts the socket down both ways, which
+//! ends a thread blocked reading from a silent node or writing to one that stopped reading. Shutting the
+//! stream down for writing (a half-close) reaches the node as EOF and keeps the answer path open.
 
 use std::io::{Read as _, Write as _};
 use std::net::Shutdown;
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use socket2::{Domain, SockAddr, Socket, Type};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
+};
 
-/// Bytes in flight per direction between the socket and the stream the caller holds.
+/// Bytes in flight per direction between the socket and the caller's stream.
 const BRIDGE_BUFFER: usize = 64 * 1024;
 
+/// The caller's end of a control connection on Windows.
+pub struct ControlStream {
+    inner: DuplexStream,
+    /// A handle to the connection kept to shut it down when the caller drops the stream.
+    socket: Socket,
+    /// Bridge threads still running for this connection.
+    threads: Arc<AtomicUsize>,
+}
+
+impl ControlStream {
+    /// How many bridge threads of this connection are still running (tests check they end).
+    #[cfg(test)]
+    pub(super) fn bridge_threads(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.threads)
+    }
+}
+
+impl AsyncRead for ControlStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ControlStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Counts one running bridge thread from before it is spawned until its closure ends or is dropped unrun.
+struct ThreadSlot(Arc<AtomicUsize>);
+
+impl ThreadSlot {
+    fn take(threads: &Arc<AtomicUsize>) -> ThreadSlot {
+        threads.fetch_add(1, Ordering::SeqCst);
+        ThreadSlot(Arc::clone(threads))
+    }
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Connects to the AF_UNIX socket at `path` and returns the caller's end of the bridge.
-///
-/// When the caller's stream ends (it is dropped, or shut down for writing) the socket is half-closed, so the
-/// node reads EOF and ends what it held for this connection (a registration: CONTRACT "Registration"); when
-/// the node closes, the caller reads EOF.
-pub(super) async fn connect(path: &Path) -> std::io::Result<DuplexStream> {
+pub(super) async fn connect(path: &Path) -> std::io::Result<ControlStream> {
     let path = path.to_owned();
     let socket = tokio::task::spawn_blocking(move || -> std::io::Result<Socket> {
         let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
@@ -30,20 +95,23 @@ pub(super) async fn connect(path: &Path) -> std::io::Result<DuplexStream> {
     bridge(socket)
 }
 
-fn bridge(socket: Socket) -> std::io::Result<DuplexStream> {
+fn bridge(socket: Socket) -> std::io::Result<ControlStream> {
     let rt = tokio::runtime::Handle::current();
     let (caller, ours) = tokio::io::duplex(BRIDGE_BUFFER);
     let (mut from_caller, mut to_caller) = tokio::io::split(ours);
+    let threads = Arc::new(AtomicUsize::new(0));
     let mut from_node = socket.try_clone()?;
-    let mut to_node = socket;
+    let mut to_node = socket.try_clone()?;
     let rt_in = rt.clone();
+    let slot = ThreadSlot::take(&threads);
     std::thread::Builder::new()
         .name("goat2-pen-control-in".into())
         .spawn(move || {
+            let _slot = slot;
             let mut buf = vec![0u8; BRIDGE_BUFFER];
             loop {
                 match from_node.read(&mut buf) {
-                    // the node closed (or the socket failed): the caller reads EOF
+                    // the node closed, the socket failed or the caller dropped: the caller reads EOF
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if rt_in.block_on(to_caller.write_all(&buf[..n])).is_err() {
@@ -56,9 +124,11 @@ fn bridge(socket: Socket) -> std::io::Result<DuplexStream> {
             }
             let _ = rt_in.block_on(to_caller.shutdown());
         })?;
-    std::thread::Builder::new()
+    let slot = ThreadSlot::take(&threads);
+    let out = std::thread::Builder::new()
         .name("goat2-pen-control-out".into())
         .spawn(move || {
+            let _slot = slot;
             let mut buf = vec![0u8; BRIDGE_BUFFER];
             loop {
                 match rt.block_on(from_caller.read(&mut buf)) {
@@ -70,10 +140,19 @@ fn bridge(socket: Socket) -> std::io::Result<DuplexStream> {
                     }
                 }
             }
-            // The node reads EOF and closes, which ends the other thread.
+            // The caller's write side ended: the node reads EOF and ends what this connection held.
             let _ = to_node.shutdown(Shutdown::Write);
-        })?;
-    Ok(caller)
+        });
+    if let Err(e) = out {
+        // the other thread is running: end it before giving up
+        let _ = socket.shutdown(Shutdown::Both);
+        return Err(e);
+    }
+    Ok(ControlStream {
+        inner: caller,
+        socket,
+        threads,
+    })
 }
 
 /// Pen's state.OwnerOnly (pen/internal/state/private_windows.go:62-94): the file's DACL has at least one ACE and

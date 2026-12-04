@@ -61,7 +61,10 @@ pub async fn connect(node: &PenNode) -> Result<ControlStream, ControlError> {
         })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) type ControlStream = windows::ControlStream;
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) type ControlStream = tokio::io::DuplexStream;
 
 #[cfg(windows)]
