@@ -335,9 +335,8 @@ func (p *sessionPool) maybeDialLocked(np *nodePool) {
 		np.dialing = false
 		if err == nil && epoch != p.epoch {
 			// Dialed before an eviction (a network path change): it may sit on the old path. Dial again.
-			go s.Close()
-			p.maybeDialLocked(np)
-			p.gcLocked(np)
+			np.live++
+			p.dropLocked(np, newTunnelConn(s))
 			return
 		}
 		if err != nil {
@@ -409,9 +408,22 @@ func (p *sessionPool) release(c *tunnelConn) {
 	p.putIdleLocked(np, c)
 }
 
+// dropLocked closes c in the background. It stays counted in np.live until its Close returns, so a node never has
+// more than maxLive sessions open, closing ones included.
 func (p *sessionPool) dropLocked(np *nodePool, c *tunnelConn) {
+	go func() {
+		_ = c.Close()
+		p.closed(np)
+	}()
+}
+
+// closed uncounts a session whose Close returned and lets a waiting request dial in its place.
+func (p *sessionPool) closed(np *nodePool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	np.live--
-	go c.Close()
+	p.maybeDialLocked(np)
+	p.gcLocked(np)
 }
 
 func (p *sessionPool) putIdleLocked(np *nodePool, c *tunnelConn) {
@@ -508,7 +520,7 @@ func (p *sessionPool) evict() int {
 // makes the node refuse that dial (contract "Phone slots": 4 per phone key, and a racing dial holds one per path).
 func (p *sessionPool) closeIdleForNode(id *mobile.Identity, node *mobile.Node) {
 	prefix := id.NoisePub() + "|" + node.NodeID() + "|"
-	var closing []*tunnelConn
+	var closing []idleClose
 	p.mu.Lock()
 	for key, np := range p.nodes {
 		if !strings.HasPrefix(key, prefix) {
@@ -519,16 +531,20 @@ func (p *sessionPool) closeIdleForNode(id *mobile.Identity, node *mobile.Node) {
 			if c.idleTimer != nil {
 				c.idleTimer.Stop()
 			}
-			np.live--
-			closing = append(closing, c)
+			closing = append(closing, idleClose{np, c})
 		}
 		np.idle = nil
-		p.gcLocked(np)
 	}
 	p.mu.Unlock()
-	for _, c := range closing {
-		_ = c.Close()
+	for _, ic := range closing {
+		_ = ic.c.Close()
+		p.closed(ic.np)
 	}
+}
+
+type idleClose struct {
+	np *nodePool
+	c  *tunnelConn
 }
 
 // exchange runs one HTTP exchange for (id, node, service) on a pooled session. A reused session that fails before the

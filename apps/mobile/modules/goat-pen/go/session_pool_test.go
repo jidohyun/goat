@@ -39,11 +39,17 @@ func (l *chanListener) Addr() net.Addr { return dummyAddr("fake-host") }
 // fakeStream is the phone end of one fake Pen session.
 type fakeStream struct {
 	net.Conn
-	host net.Conn
-	dead atomic.Bool // the stream noticed its end (what mobile.Stream.Ended reports)
+	host       net.Conn
+	dead       atomic.Bool   // the stream noticed its end (what mobile.Stream.Ended reports)
+	closeDelay time.Duration // a close that takes this long (a closing handshake over a slow path)
 }
 
 func (f *fakeStream) idleOK() bool { return !f.dead.Load() }
+
+func (f *fakeStream) Close() error {
+	time.Sleep(f.closeDelay)
+	return f.Conn.Close()
+}
 
 // killUnnoticed ends the session from the far side without the phone end knowing yet: the OS killed the socket while
 // the app was in background.
@@ -56,8 +62,10 @@ type fakeTunnelHost struct {
 	srv       *http.Server
 	dials     atomic.Int32
 	dialDelay time.Duration
-	errMu     sync.Mutex
-	dialErr   error
+	// closeDelay is how long each session's Close takes.
+	closeDelay time.Duration
+	errMu      sync.Mutex
+	dialErr    error
 
 	mu      sync.Mutex
 	streams []*fakeStream
@@ -103,7 +111,7 @@ func (h *fakeTunnelHost) dial(_ *mobile.Identity, _ *mobile.Node, _ string, _ in
 	case <-h.ln.done:
 		return nil, net.ErrClosed
 	}
-	s := &fakeStream{Conn: phone, host: host}
+	s := &fakeStream{Conn: phone, host: host, closeDelay: h.closeDelay}
 	h.mu.Lock()
 	h.streams = append(h.streams, s)
 	h.mu.Unlock()
@@ -882,4 +890,22 @@ func TestMeasureTunnelBurst(t *testing.T) {
 	wg.Wait()
 	_, maxOpen := h.openStats()
 	t.Logf("rtt %v, at most %d at a time: 8 media requests took %v with %d dials, at most %d sessions open", rtt, capacity, time.Since(start).Round(time.Millisecond), h.dials.Load(), maxOpen)
+}
+
+// A session that is still closing counts against the node's cap: requests one after another never hold more than two
+// sessions at once, however slow each close is.
+func TestTunnelPoolCountsClosingSessionsAgainstTheCap(t *testing.T) {
+	h := newFakeTunnelHost(t, echoPathHandler)
+	h.closeDelay = 150 * time.Millisecond
+	useTestPool(t, h, tunnelPoolBusyGrace, tunnelPoolIdleTimeout)
+	id, node := testPeers(t)
+	for i := range 4 {
+		if _, _, err := fetchText(t, id, node, fmt.Sprintf("/next%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "every session to close", func() bool { open, _ := h.openStats(); return open == 0 })
+	if _, maxOpen := h.openStats(); maxOpen > tunnelPoolMaxLive {
+		t.Fatalf("4 requests in a row held %d sessions at once while earlier ones were closing, want at most %d", maxOpen, tunnelPoolMaxLive)
+	}
 }
