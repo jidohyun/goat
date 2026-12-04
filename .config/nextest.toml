@@ -18,11 +18,19 @@ success-output = "never"
 # target/nextest/ci/junit.xml: read for the job's step summary and uploaded as an artifact.
 path = "junit.xml"
 
-# Tests that must not share the machine with other tests. cargo test ran one binary at a time; nextest runs tests from
-# all binaries at once, so a test with a wall-clock deadline that the other tests' load can break runs alone here
-# (threads-required takes every test slot until it ends).
+# Tests that must not share the machine with other tests. cargo test ran one binary at a time and left cores idle
+# while a binary's last tests ran; nextest keeps every slot busy with tests from all binaries, so a test with a short
+# wall-clock window that the other tests' load can break runs alone here (threads-required takes every test slot until
+# it ends). These are test bugs (AGENTS.md "Tests with a fake child and a short deadline"); remove an entry when its
+# test waits for readiness instead of a fixed window.
 [[profile.default.overrides]]
 # Starts the runner's real Chrome and waits at most 20 s for the page (browser_capture.rs:177); next to three other
 # tests it missed that on CI run 47229123764 (crates/goat2-host-assets/src/html_render/browser_capture.rs:932).
 filter = "package(goat2-host-assets) and test(=html_render::browser_capture::tests::real_browser_capture_when_configured)"
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+# Snoozes 300 ms ahead of the clock read before the call (thread_actions.rs:1983, :2029); under load the host saw that
+# time already past and refused the snooze on CI run 47231131777 (thread_actions.rs:1992).
+filter = "package(goat2-host) and binary(thread_actions) and test(=an_unsnooze_before_the_deadline_leaves_the_timer_nothing_to_do)"
 threads-required = "num-test-threads"
