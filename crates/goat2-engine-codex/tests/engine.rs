@@ -4207,6 +4207,58 @@ async fn goal_guard_refusal_after_preparing_paused_goal_has_unknown_outcome() {
 }
 
 #[tokio::test]
+async fn goal_process_exit_classifies_mutation_state() {
+    for phase in ["read", "mutation", "after"] {
+        let recording = load("codex-0.167.0/basic.json");
+        let thread = recorded_thread(&recording);
+        let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+        entries.push(expect(
+            json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+        ));
+        if phase != "read" {
+            entries.push(emit(json!({"id": 3, "result": {"goal": null}})));
+            entries.push(expect(json!({"id": 4, "method": "thread/goal/set", "params": {"threadId": thread, "objective": "new", "status": "paused"}})));
+            if phase == "after" {
+                entries.push(emit(
+                    json!({"id": 4, "result": {"goal": {"status": "paused"}}}),
+                ));
+                entries.push(expect(json!({"id": 5, "method": "config/read", "params": {"cwd": "ignored", "includeLayers": false}})));
+            }
+        }
+        entries.push(Entry::RuntimeExit {
+            status: goat2_engine_codex::transcript::ExitKind::Error,
+            error: None,
+        });
+        let mut h = start(
+            &synthetic("goal-exit", entries),
+            RuntimeMode::ApprovalRequired,
+            None,
+            |_| {},
+        )
+        .await;
+        let result = h
+            .session
+            .start_turn(
+                input("goal-input", "/goal new"),
+                &settings(RuntimeMode::ApprovalRequired),
+            )
+            .await;
+        if phase == "read" {
+            assert!(
+                matches!(result, TurnStartResult::Declined { .. }),
+                "{phase}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, TurnStartResult::Unknown { .. }),
+                "{phase}: {result:?}"
+            );
+        }
+        until(&mut h, |e| matches!(e, EngineEvent::Exited { .. })).await;
+    }
+}
+
+#[tokio::test]
 async fn goal_set_refuses_an_unnamed_busy_resumed_turn() {
     let (mut entries, thread) = busy_resume_prefix();
     entries.push(expect(

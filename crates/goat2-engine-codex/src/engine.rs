@@ -4820,14 +4820,15 @@ impl Actor {
         }
         // Only a start that wrote turn/start may have reached Codex; one still guarding or
         // reading its settings sent nothing (host: Declined holds the inputs for a safe retry).
-        let sent = matches!(
-            self.dispatch.as_ref().map(|d| &d.phase),
-            Some(
-                DispatchPhase::Sending
-                    | DispatchPhase::CompactWaiting { .. }
-                    | DispatchPhase::Adopting { .. }
-            )
-        );
+        let sent = self.dispatch.as_ref().is_some_and(|d| d.goal_mutated)
+            || matches!(
+                self.dispatch.as_ref().map(|d| &d.phase),
+                Some(
+                    DispatchPhase::Sending
+                        | DispatchPhase::CompactWaiting { .. }
+                        | DispatchPhase::Adopting { .. }
+                )
+            );
         self.finish_dispatch(if sent {
             TurnStartResult::Unknown {
                 reason: reason.to_string(),
