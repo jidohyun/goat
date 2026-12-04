@@ -22,7 +22,7 @@ export function SettingsPageLead() {
     <>
       <h1 className="sr-only">{m(SETTINGS_SECTION_LABELS[path])}</h1>
       {lead ? (
-        <p className="max-w-[80ch] px-3 text-sm text-pretty text-muted-foreground sm:px-4">
+        <p className="max-w-[80ch] px-3 text-sm text-pretty text-foreground sm:px-4">
           {m(lead.text)}
           {lead.related?.length ? (
             <>

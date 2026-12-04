@@ -27,6 +27,7 @@ import { primaryServerConfigAtom, primaryServerWelcomeAtom } from "../../state/s
 import { environmentShell } from "../../state/shell";
 import { environmentThreadShells } from "../../state/threads";
 import { Button } from "../ui/button";
+import { Skeleton } from "../ui/skeleton";
 
 /** Pending blocks all rendering, including EventRouter welcome navigation. */
 
@@ -176,9 +177,23 @@ export function FirstRunGate({
     return children;
   }
   if (decision !== "app") {
-    return stalled ? <FirstRunRecovery reason="connection" /> : null;
+    return stalled ? <FirstRunRecovery reason="connection" /> : <FirstRunPending />;
   }
   return children;
+}
+
+function FirstRunPending() {
+  return (
+    <main className="flex h-dvh min-h-0 gap-3 bg-background p-3" aria-busy="true">
+      <Skeleton shape="card" className="hidden w-64 shrink-0 md:block" />
+      <div className="flex min-w-0 flex-1 flex-col gap-3">
+        <Skeleton className="h-8 w-48" />
+        <Skeleton shape="card" className="h-16 w-3/5" />
+        <Skeleton shape="card" className="ml-auto h-12 w-2/5" />
+        <Skeleton shape="card" className="h-24 w-4/5" />
+      </div>
+    </main>
+  );
 }
 
 function FirstRunRecovery({
