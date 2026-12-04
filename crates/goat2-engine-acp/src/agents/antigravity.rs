@@ -446,7 +446,7 @@ impl AcpFlavor for Antigravity {
         };
         let profile = AntigravityProfile {
             user_home: launch.profile.user_home.clone(),
-            goat1_sign_in_home: launch.profile.goat1_sign_in_home.clone(),
+            goat1_homes: launch.profile.goat1_homes.clone(),
             ..AntigravityProfile::new(home, launch.profile.browser_command.clone())
         };
         profile
@@ -496,7 +496,7 @@ impl AcpFlavor for Antigravity {
             Some(home) => (
                 AntigravityProfile {
                     user_home: launch.profile.user_home.clone(),
-                    goat1_sign_in_home: launch.profile.goat1_sign_in_home.clone(),
+                    goat1_homes: launch.profile.goat1_homes.clone(),
                     ..AntigravityProfile::new(home, launch.profile.browser_command.clone())
                 },
                 None,
@@ -513,10 +513,15 @@ impl AcpFlavor for Antigravity {
             .prepare(&auth)
             .map_err(|message| EngineError::Unavailable(message.to_owned()))?;
         let _not_linked = profile.link_user_files();
-        if target.home.is_some() {
-            // An instance's own profile: its GOAT 1 sign-in, once (best effort; the default
-            // profile's outcome is logged by the host when the factory is built).
-            let _adopted = profile.adopt_goat1_sign_in(target.instance_id.as_str());
+        if target.home.is_some()
+            && let Some(Ok(crate::agents::antigravity_goat1_sign_in::Adoption::Adopted)) =
+                profile.adopt_goat1_sign_in(target.instance_id.as_str())
+        {
+            // An instance's own profile took its GOAT 1 sign-in: what an earlier check saw of
+            // this profile (a "Sign in") no longer holds. A failed adoption leaves no marker and
+            // is tried again at the instance's next session; this crate has no log, and the
+            // default profile's outcome is logged by the host when the factory is built.
+            self.accounts.credentials_changed(&profile.gemini_home);
         }
         self.accounts.sync_auth_config(&profile.gemini_home, &auth);
         Ok(Some(std::sync::Arc::new(Antigravity {
