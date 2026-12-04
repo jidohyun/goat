@@ -3,19 +3,23 @@
 //! pen/internal/state/private_windows.go:24-60). tokio has no AF_UNIX stream on Windows, so a socket2 socket
 //! is connected and bridged to the caller's [ControlStream] by two threads, one per direction.
 //!
-//! The bridge lives exactly as long as the caller's stream. The socket is non-blocking and each thread waits on
-//! it with WSAPoll in short slices, checking whether the caller dropped the stream: a blocked send on Windows
-//! is not ended by a shutdown from another handle, so a node that stopped reading would otherwise hold the
-//! thread forever. Dropping the stream marks it closed and shuts the socket down both ways. Shutting the
-//! stream down for writing (a half-close) reaches the node as EOF and keeps the answer path open.
+//! The bridge lives as long as the caller's stream, plus a short grace for bytes the caller already wrote. The
+//! socket is non-blocking and each thread waits on it with WSAPoll in short slices, checking whether the
+//! caller dropped the stream: a blocked send on Windows is not ended by a shutdown from another handle, so a
+//! node that stopped reading would otherwise hold the thread forever. After a drop the node-to-caller thread
+//! stops at once; the caller-to-node thread still delivers what the caller wrote (a Unix socket has those
+//! bytes in the kernel already) for up to SEND_GRACE, then half-closes. Shutting the stream down for writing
+//! (a half-close) reaches the node as EOF and keeps the answer path open.
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::Shutdown;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, SockAddr, Socket, Type};
 use tokio::io::{
@@ -26,14 +30,15 @@ use tokio::io::{
 const BRIDGE_BUFFER: usize = 64 * 1024;
 /// How long a bridge thread waits on the socket before it looks whether the caller dropped the stream.
 const POLL_SLICE_MS: i32 = 100;
+/// How long after a drop the bytes the caller already wrote may take to reach a slow node.
+const SEND_GRACE: Duration = Duration::from_secs(2);
 
 /// The caller's end of a control connection on Windows.
 pub struct ControlStream {
     inner: DuplexStream,
-    /// A handle to the connection kept to shut it down when the caller drops the stream.
-    socket: Socket,
-    /// Set when the caller drops the stream; the bridge threads stop at their next poll slice.
-    closed: Arc<AtomicBool>,
+    /// When the caller dropped the stream; the bridge threads stop at their next poll slice (sending after
+    /// SEND_GRACE).
+    closed: Arc<OnceLock<Instant>>,
     /// Bridge threads still running for this connection.
     #[cfg(test)]
     threads: Arc<AtomicUsize>,
@@ -47,8 +52,7 @@ impl std::fmt::Debug for ControlStream {
 
 impl Drop for ControlStream {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let _ = self.socket.shutdown(Shutdown::Both);
+        let _ = self.closed.set(Instant::now());
     }
 }
 
@@ -102,12 +106,19 @@ impl Drop for ThreadSlot {
     }
 }
 
-/// Waits until the socket is ready for `events`; Ok(false) once the caller dropped the stream.
-fn wait(socket: &Socket, events: i16, closed: &AtomicBool) -> std::io::Result<bool> {
+/// Waits until the socket is ready for `events`; Ok(false) once the caller dropped the stream `grace` ago.
+fn wait(
+    socket: &Socket,
+    events: i16,
+    closed: &OnceLock<Instant>,
+    grace: Duration,
+) -> std::io::Result<bool> {
     use std::os::windows::io::AsRawSocket as _;
-    use windows_sys::Win32::Networking::WinSock::{SOCKET, SOCKET_ERROR, WSAPOLLFD, WSAPoll};
+    use windows_sys::Win32::Networking::WinSock::{
+        SOCKET, SOCKET_ERROR, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    };
     loop {
-        if closed.load(Ordering::SeqCst) {
+        if closed.get().is_some_and(|at| at.elapsed() >= grace) {
             return Ok(false);
         }
         let mut fd = WSAPOLLFD {
@@ -118,7 +129,10 @@ fn wait(socket: &Socket, events: i16, closed: &AtomicBool) -> std::io::Result<bo
         // SAFETY: one valid WSAPOLLFD for a socket this thread holds open.
         let n = unsafe { WSAPoll(&mut fd, 1, POLL_SLICE_MS) };
         if n == SOCKET_ERROR {
-            return Err(std::io::Error::last_os_error());
+            // SAFETY: reads this thread's Winsock error right after the failed call.
+            return Err(std::io::Error::from_raw_os_error(unsafe {
+                WSAGetLastError()
+            }));
         }
         if n > 0 {
             return Ok(true);
@@ -126,15 +140,20 @@ fn wait(socket: &Socket, events: i16, closed: &AtomicBool) -> std::io::Result<bo
     }
 }
 
-/// Writes all of `data` to the non-blocking socket; BrokenPipe once the caller dropped the stream.
-fn send_all(socket: &mut Socket, mut data: &[u8], closed: &AtomicBool) -> std::io::Result<()> {
+/// Writes all of `data` to the non-blocking socket; BrokenPipe when the node has not taken it SEND_GRACE after
+/// the caller dropped the stream.
+fn send_all(
+    socket: &mut Socket,
+    mut data: &[u8],
+    closed: &OnceLock<Instant>,
+) -> std::io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::POLLWRNORM;
     while !data.is_empty() {
         match socket.write(data) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
             Ok(n) => data = &data[n..],
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                if !wait(socket, POLLWRNORM, closed)? {
+                if !wait(socket, POLLWRNORM, closed, SEND_GRACE)? {
                     return Err(ErrorKind::BrokenPipe.into());
                 }
             }
@@ -165,7 +184,7 @@ fn bridge(socket: Socket) -> std::io::Result<ControlStream> {
     let (caller, ours) = tokio::io::duplex(BRIDGE_BUFFER);
     let (mut from_caller, mut to_caller) = tokio::io::split(ours);
     let threads = Arc::new(AtomicUsize::new(0));
-    let closed = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(OnceLock::new());
     let mut from_node = socket.try_clone()?;
     let mut to_node = socket.try_clone()?;
     let rt_in = rt.clone();
@@ -188,7 +207,7 @@ fn bridge(socket: Socket) -> std::io::Result<ControlStream> {
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        match wait(&from_node, POLLRDNORM, &closed_in) {
+                        match wait(&from_node, POLLRDNORM, &closed_in, Duration::ZERO) {
                             Ok(true) => {}
                             // the caller dropped the stream, or the socket failed
                             Ok(false) | Err(_) => break,
@@ -222,13 +241,12 @@ fn bridge(socket: Socket) -> std::io::Result<ControlStream> {
         });
     if let Err(e) = out {
         // the other thread is running: end it before giving up
-        closed.store(true, Ordering::SeqCst);
+        let _ = closed.set(Instant::now());
         let _ = socket.shutdown(Shutdown::Both);
         return Err(e);
     }
     Ok(ControlStream {
         inner: caller,
-        socket,
         closed,
         #[cfg(test)]
         threads,
