@@ -1,27 +1,6 @@
 use super::*;
+use crate::device::test_exec::output_when_runnable;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
-
-/// Runs `command`, waiting (bounded, 10 s) while its spawn fails with ETXTBSY. The shim is
-/// published by rename only after its temp file is closed, but on Linux a child that another test
-/// thread forked while that temp file was open keeps a copy of its write handle until the child
-/// execs, and exec of that inode fails with "Text file busy" until then. No in-process lock covers
-/// every spawner (std, tokio, other crates), so the test waits for the shim to become runnable;
-/// every other error, and ETXTBSY past the deadline, fails the test.
-async fn output_when_runnable(command: &mut Command) -> std::process::Output {
-    let until = Instant::now() + Duration::from_secs(10);
-    loop {
-        match command.output().await {
-            Err(err)
-                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && Instant::now() < until =>
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            done => return done.unwrap(),
-        }
-    }
-}
 
 #[test]
 fn deterministic_session_and_config_hashing() {
