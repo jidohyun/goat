@@ -29,6 +29,13 @@ jobs:
   # ubuntu-latest (the scaler also cancels an untrusted run that asks for lidge). The box keeps pnpm, Go and cargo
   # registry caches in the slot HOME, so the GitHub caches for those are hosted-only; rust-cache keeps a separate
   # "lidge" key because the box (Ubuntu 26.04) links build scripts against a newer glibc than ubuntu-latest has.
+  # "Prepare the lidge slot" (self-hosted only, before checkout): a slot keeps _work between jobs (GOAT 1 dev checkouts
+  # with .repos/ included) and checkout cannot always switch such a tree (CI run 47241826743), so the workspace is
+  # emptied. The box's 32 cores serve up to 14 jobs, so each job is sized like a large hosted runner (CARGO_BUILD_JOBS,
+  # RUST_TEST_THREADS, VITEST_MAX_WORKERS, GOMAXPROCS): with the whole box visible Vitest started ~31 workers beside five
+  # cargo builds and three web tests hit their 5 s timeout (CI run 47243291419). TMPDIR=/tmp/t keeps temp paths short
+  # and inside the unit's private /tmp, away from the runner's XDG_RUNTIME_DIR /tmp/x that core_behaviour's
+  # an_unsafe_instance_id_is_refused_before_any_folder_exists would see beside its temp dir.
   # Rust is three jobs so landing waits on the slowest test shard instead of one 27-minute job (CI run
   # 47138377133: clippy 4 min, then 11m45s compiling and 9m15s running tests, nearly all goat2-host).
   # "Rust" stays the required check name (scripts/goat2-release.ts REQUIRED_CI_JOBS, goat2-release.yml).
@@ -40,11 +47,7 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: "0"
     steps:
-      # A lidge slot keeps _work between jobs (GOAT 1 dev checkouts with .repos/ included), and git cannot always
-      # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
-      # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
-      # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
+      # Self-hosted only: see "Prepare the lidge slot" above jobs.
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
@@ -56,8 +59,6 @@ jobs:
             echo RUST_TEST_THREADS=8
             echo VITEST_MAX_WORKERS=6
             echo GOMAXPROCS=8
-            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
-            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
             echo TMPDIR=/tmp/t
           } >> "$GITHUB_ENV"
 
@@ -105,11 +106,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
     steps:
-      # A lidge slot keeps _work between jobs (GOAT 1 dev checkouts with .repos/ included), and git cannot always
-      # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
-      # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
-      # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
+      # Self-hosted only: see "Prepare the lidge slot" above jobs.
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
@@ -121,8 +118,6 @@ jobs:
             echo RUST_TEST_THREADS=8
             echo VITEST_MAX_WORKERS=6
             echo GOMAXPROCS=8
-            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
-            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
             echo TMPDIR=/tmp/t
           } >> "$GITHUB_ENV"
 
@@ -202,11 +197,7 @@ jobs:
       run:
         working-directory: pen
     steps:
-      # A lidge slot keeps _work between jobs (GOAT 1 dev checkouts with .repos/ included), and git cannot always
-      # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
-      # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
-      # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
+      # Self-hosted only: see "Prepare the lidge slot" above jobs.
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
@@ -218,8 +209,6 @@ jobs:
             echo RUST_TEST_THREADS=8
             echo VITEST_MAX_WORKERS=6
             echo GOMAXPROCS=8
-            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
-            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
             echo TMPDIR=/tmp/t
           } >> "$GITHUB_ENV"
 
@@ -254,11 +243,7 @@ jobs:
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
     steps:
-      # A lidge slot keeps _work between jobs (GOAT 1 dev checkouts with .repos/ included), and git cannot always
-      # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
-      # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
-      # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
+      # Self-hosted only: see "Prepare the lidge slot" above jobs.
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
@@ -270,8 +255,6 @@ jobs:
             echo RUST_TEST_THREADS=8
             echo VITEST_MAX_WORKERS=6
             echo GOMAXPROCS=8
-            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
-            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
             echo TMPDIR=/tmp/t
           } >> "$GITHUB_ENV"
 
@@ -329,11 +312,7 @@ jobs:
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
     steps:
-      # A lidge slot keeps _work between jobs (GOAT 1 dev checkouts with .repos/ included), and git cannot always
-      # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
-      # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
-      # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
+      # Self-hosted only: see "Prepare the lidge slot" above jobs.
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
@@ -345,8 +324,6 @@ jobs:
             echo RUST_TEST_THREADS=8
             echo VITEST_MAX_WORKERS=6
             echo GOMAXPROCS=8
-            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
-            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
             echo TMPDIR=/tmp/t
           } >> "$GITHUB_ENV"
 
@@ -375,11 +352,7 @@ jobs:
     runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      # A lidge slot keeps _work between jobs (GOAT 1 dev checkouts with .repos/ included), and git cannot always
-      # switch such a tree cleanly, so every self-hosted job starts from an empty workspace. The box's 32 cores are
-      # shared by up to 14 jobs, so each job is sized like a large hosted runner instead of taking the whole box:
-      # with every core to itself, Vitest started ~31 workers beside five cargo builds and three web tests hit their
-      # 5 s timeout (CI run 47243291419). TMPDIR stays short and inside the unit's private /tmp (Unix socket paths).
+      # Self-hosted only: see "Prepare the lidge slot" above jobs.
       - name: Prepare the lidge slot
         if: ${{ runner.environment == 'self-hosted' }}
         working-directory: ${{ github.workspace }}
@@ -391,8 +364,6 @@ jobs:
             echo RUST_TEST_THREADS=8
             echo VITEST_MAX_WORKERS=6
             echo GOMAXPROCS=8
-            # The unit's private /tmp holds the runner's XDG_RUNTIME_DIR /tmp/x; core_behaviour's
-            # an_unsafe_instance_id_is_refused_before_any_folder_exists asserts no "x" beside its temp dir.
             echo TMPDIR=/tmp/t
           } >> "$GITHUB_ENV"
 
