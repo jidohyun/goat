@@ -1,4 +1,5 @@
 import { useEffect, useImperativeHandle, useRef, useState, type RefObject } from "react";
+import { msg, useGT, useMessages } from "gt-react";
 import { parseDelimitedPreview } from "@goat/shared/delimitedPreview";
 import { formatAttachmentSize } from "@goat/client-runtime/state/attachments";
 import { useClientSettings } from "~/hooks/useSettings";
@@ -11,10 +12,6 @@ import {
 import VirtualTablePreview from "./VirtualTablePreview";
 
 const FIRST_SCREEN_BYTES = 16 * 1024;
-
-function countLabel(count: number, noun: string) {
-  return `${count.toLocaleString()} ${noun}${count === 1 ? "" : "s"}`;
-}
 
 function firstScreen(text: string, delimiter: "," | "\t" | null, complete: boolean) {
   if (!text || text.includes("\0")) return [];
@@ -47,6 +44,8 @@ export default function LargeTextViewer(props: {
   /** A preview's own wrap toggle; omitted follows the word wrap setting. */
   readonly wordWrap?: boolean;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const [meta, setMeta] = useState<Extract<TextPreviewResult, { type: "meta" }> | null>(null);
   const [pages, setPages] = useState(new Map<number, string[][]>());
   const [error, setError] = useState<string | null>(null);
@@ -138,7 +137,7 @@ export default function LargeTextViewer(props: {
       engine.addEventListener("error", () => {
         copyPending.current?.reject(new Error("The text viewer stopped."));
         copyPending.current = null;
-        setError("Could not load the text viewer. Close the file and try again.");
+        setError(msg("Could not load the text viewer. Close the file and try again."));
       });
       engine.postMessage(
         {
@@ -216,7 +215,10 @@ export default function LargeTextViewer(props: {
   );
   if (error)
     return (
-      <FileSurfaceFailure message={error} {...(props.onRetry ? { onRetry: props.onRetry } : {})} />
+      <FileSurfaceFailure
+        message={m(error)}
+        {...(props.onRetry ? { onRetry: props.onRetry } : {})}
+      />
     );
   if (!meta || (meta.count > 0 && !pages.has(0))) return <FileSurfaceLoading />;
   const header = props.delimiter ? pages.get(0)?.[0] : undefined;
@@ -227,20 +229,26 @@ export default function LargeTextViewer(props: {
         role="status"
       >
         {props.delimiter
-          ? `${countLabel(Math.max(0, meta.count - 1), "row")} · ${countLabel(meta.count ? meta.columns : 0, "column")}`
-          : countLabel(meta.count, "line")}
+          ? gt(
+              "{rows, plural, one {# row} other {# rows}} · {columns, plural, one {# column} other {# columns}}",
+              {
+                rows: Math.max(0, meta.count - 1),
+                columns: meta.count ? meta.columns : 0,
+              },
+            )
+          : gt("{count, plural, one {# line} other {# lines}}", { count: meta.count })}
         {meta.complete && meta.sizeBytes !== undefined
-          ? ` · ${meta.sizeBytes === 0 ? "0 bytes" : formatAttachmentSize(meta.sizeBytes)}`
-          : " · Indexing…"}
+          ? ` · ${meta.sizeBytes === 0 ? gt("0 bytes") : formatAttachmentSize(meta.sizeBytes)}`
+          : ` · ${gt("Indexing…")}`}
       </div>
       {!meta.complete ? (
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20">
-          <FileSurfaceNotice>Loading the rest of the file…</FileSurfaceNotice>
+          <FileSurfaceNotice>{gt("Loading the rest of the file…")}</FileSurfaceNotice>
         </div>
       ) : null}
       {meta.columnsTruncated ? (
         <FileSurfaceNotice>
-          Showing the first 1,024 columns. Source and Save retain every column.
+          {gt("Showing the first 1,024 columns. Source and Save retain every column.")}
         </FileSurfaceNotice>
       ) : null}
       {meta.count > 0 ? (
@@ -262,7 +270,7 @@ export default function LargeTextViewer(props: {
         />
       ) : (
         <div className="flex flex-1 items-center justify-center p-6 text-xs text-muted-foreground">
-          This file is empty.
+          {gt("This file is empty.")}
         </div>
       )}
     </div>

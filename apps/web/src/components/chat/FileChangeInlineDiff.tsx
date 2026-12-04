@@ -10,6 +10,7 @@ import { turnItemDetailRevision } from "@goat/client-runtime/work-log/item-detai
 import { workspaceRelativeFilePath } from "@goat/shared/path";
 import { FileDiff } from "@pierre/diffs/react";
 import type { FileDiffMetadata } from "@pierre/diffs";
+import { useGT } from "gt-react";
 import { memo, type ReactNode } from "react";
 
 import { useClientSettings } from "../../hooks/useSettings";
@@ -80,6 +81,7 @@ export const FileChangeInlineDiff = memo(function FileChangeInlineDiff(props: {
   readonly onOpenTurnDiff: OpenTurnDiff;
 }) {
   const { threadRef, projectedItem, runId, workspaceRoot, resolvedTheme, onOpenTurnDiff } = props;
+  const gt = useGT();
   const wireItem = projectedItem.item;
   const paths = wireItem.type === "file_change" ? fileChangeTargetPaths(wireItem) : [];
   const hasOwnPatch = wireItem.type === "file_change" && wireItem.patchOmitted === true;
@@ -131,21 +133,23 @@ export const FileChangeInlineDiff = memo(function FileChangeInlineDiff(props: {
       />
     );
   }
-  if (awaitingOwnPatch) return <InlineDiffNote>Loading diff…</InlineDiffNote>;
+  if (awaitingOwnPatch) return <InlineDiffNote>{gt("Loading diff…")}</InlineDiffNote>;
   if (summary === undefined) {
-    return <InlineDiffNote>The diff appears when this turn finishes.</InlineDiffNote>;
+    return <InlineDiffNote>{gt("The diff appears when this turn finishes.")}</InlineDiffNote>;
   }
   const patch = diff.data?.diff;
   if (patch === undefined) {
     return diff.error ? (
       <InlineDiffNote>{diff.error}</InlineDiffNote>
     ) : (
-      <InlineDiffNote>Loading diff…</InlineDiffNote>
+      <InlineDiffNote>{gt("Loading diff…")}</InlineDiffNote>
     );
   }
   const matched = matchPatchFiles(parsePatch(patch, scope), paths, workspaceRoot);
   if (matched.length === 0) {
-    return <InlineDiffNote>No net change to this file by the end of the turn.</InlineDiffNote>;
+    return (
+      <InlineDiffNote>{gt("No net change to this file by the end of the turn.")}</InlineDiffNote>
+    );
   }
   return (
     <FileDiffCards
@@ -170,6 +174,7 @@ function FileDiffCards(props: {
   readonly onOpenTurnDiff: OpenTurnDiff;
 }) {
   const { files, patch, runId, sourceItem, workspaceRoot, resolvedTheme, onOpenTurnDiff } = props;
+  const gt = useGT();
   return (
     // The row toggles on Enter and Space; keys pressed on the card's buttons stay here.
     <div className="flex flex-col gap-2" onKeyDown={(event) => event.stopPropagation()}>
@@ -206,7 +211,7 @@ function FileDiffCards(props: {
               {filePatch.length > 0 ? (
                 <MessageCopyButton
                   text={filePatch}
-                  label="Copy diff"
+                  label={gt("Copy diff")}
                   size="icon-xs"
                   variant="ghost"
                 />
@@ -214,9 +219,14 @@ function FileDiffCards(props: {
             </div>
             {tooLarge ? (
               <div className="flex items-center gap-2 px-2.5 py-2 text-xs text-muted-foreground">
-                <span>{lineCount.toLocaleString()} lines is too long to show here.</span>
+                <span>
+                  {gt(
+                    "{count, plural, one {# line is too long to show here.} other {# lines is too long to show here.}}",
+                    { count: lineCount },
+                  )}
+                </span>
                 <InlineButton onClick={() => onOpenTurnDiff(runId, filePath, sourceItem)}>
-                  Show full diff in panel
+                  {gt("Show full diff in panel")}
                 </InlineButton>
               </div>
             ) : (
