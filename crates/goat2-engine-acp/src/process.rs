@@ -145,6 +145,19 @@ impl Launch {
         )
     }
 
+    /// The engine's spawn error, `<program>: <detail>`, with a leading home folder of the program
+    /// and of the working folder written as `~` (final review 7-1 finding 2; the D2 rule for probe
+    /// errors).
+    pub fn spawn_error_message(&self, error: &io::Error, homes: &[String]) -> String {
+        use crate::probe::support::redact_home;
+        let mut detail = self.spawn_error_detail(error);
+        if let Some(cwd) = self.cwd.as_ref().map(|cwd| cwd.display().to_string()) {
+            detail = detail.replace(&cwd, &redact_home(&cwd, homes));
+        }
+        let program = redact_home(&self.program.display().to_string(), homes);
+        format!("{program}: {detail}")
+    }
+
     /// The `PATH` the child will see: `env_set`'s, else the inherited one unless it is removed
     /// (None: no `PATH`, which `execvp` searches as `/usr/bin:/bin`).
     fn child_path(&self) -> Option<OsString> {
@@ -1488,5 +1501,11 @@ mod spawn_error_detail_tests {
             empty.join("gone").display()
         );
         assert!(detail.starts_with(&expected), "{detail}");
+        // The engine's message writes a home folder as ~, in the working folder too.
+        let homes = vec![empty.display().to_string()];
+        let message = gone.spawn_error_message(&error, &homes);
+        let expected = "goat2-bad-interpreter: the working folder ~/gone cannot be used";
+        assert!(message.starts_with(expected), "{message}");
+        assert!(!message.contains(&homes[0]), "{message}");
     }
 }
