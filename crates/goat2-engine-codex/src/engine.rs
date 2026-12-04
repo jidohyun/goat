@@ -1524,6 +1524,11 @@ async fn read_usage(conn: Connection, internal: mpsc::UnboundedSender<Internal>,
 }
 
 enum Internal {
+    GoalControlAnswer {
+        attempt: u64,
+        mutation: bool,
+        result: Result<Value, CallError>,
+    },
     /// `status_gen` when the list was asked for: a status change since then makes it stale.
     TurnsListed {
         status_gen: u64,
@@ -1606,6 +1611,12 @@ struct Owned {
 }
 
 enum DispatchPhase {
+    GoalRead {
+        command: GoalControl,
+    },
+    GoalMutation {
+        command: GoalControl,
+    },
     /// Deciding whether the thread is free (may be listing turns or waiting for a stopped turn).
     Guarding {
         listed: bool,
@@ -1623,13 +1634,25 @@ enum DispatchPhase {
     },
     /// turn/steer sent into a running turn GOAT did not start; the start adopts that turn when
     /// Codex takes the input (v1 CodexTurnStartGuard.ts:163-213).
-    Adopting { turn: String },
+    Adopting {
+        turn: String,
+    },
     /// The thread is free; reading the reasoning-summary setting. Nothing sent yet.
     Configuring,
     /// turn/start sent.
     Sending,
     /// Compaction was accepted but its turn id arrives only in turn/started.
-    CompactWaiting { ticket: u64, deadline: Instant },
+    CompactWaiting {
+        ticket: u64,
+        deadline: Instant,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum GoalControl {
+    Show,
+    Pause,
+    Clear,
 }
 
 struct Dispatch {
@@ -2006,19 +2029,16 @@ impl Actor {
             });
             return;
         }
-        if inputs.len() == 1
-            && inputs[0].attachments.is_empty()
-            && let Some(command) = goat2_engine_api::codex_goal_command(&inputs[0].text)
-            && matches!(
-                command,
-                goat2_engine_api::CodexGoalCommand::Show
-                    | goat2_engine_api::CodexGoalCommand::Pause
-                    | goat2_engine_api::CodexGoalCommand::Clear
-            )
-        {
-            self.goal_control(command, settings, reply).await;
-            return;
-        }
+        let goal_control = if inputs.len() == 1 && inputs[0].attachments.is_empty() {
+            match goat2_engine_api::codex_goal_command(&inputs[0].text) {
+                Some(goat2_engine_api::CodexGoalCommand::Show) => Some(GoalControl::Show),
+                Some(goat2_engine_api::CodexGoalCommand::Pause) => Some(GoalControl::Pause),
+                Some(goat2_engine_api::CodexGoalCommand::Clear) => Some(GoalControl::Clear),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let input = match attachments::codex_input(
             &self.spec_thread,
             &inputs,
@@ -2056,79 +2076,67 @@ impl Actor {
             input,
             settings,
             reply: Some(reply),
-            phase: DispatchPhase::Guarding {
-                listed: false,
-                quiet_wait: None,
-                refused_steer: None,
-                recheck: None,
-                failed_reads: 0,
+            phase: if let Some(command) = goal_control {
+                DispatchPhase::GoalRead { command }
+            } else {
+                DispatchPhase::Guarding {
+                    listed: false,
+                    quiet_wait: None,
+                    refused_steer: None,
+                    recheck: None,
+                    failed_reads: 0,
+                }
             },
         });
+        if goal_control.is_some() {
+            self.spawn_goal_control(false);
+            return;
+        }
         self.advance_dispatch().await;
     }
 
-    async fn goal_control(
-        &mut self,
-        command: goat2_engine_api::CodexGoalCommand<'_>,
-        settings: TurnSettings,
-        reply: oneshot::Sender<TurnStartResult>,
-    ) {
-        use goat2_engine_api::CodexGoalCommand;
-        let params = json!({"threadId": self.codex_thread});
-        let result = async {
-            let current = self.conn.request_value("thread/goal/get", &params).await?;
-            let goal = current.get("goal").filter(|v| !v.is_null());
-            let answer = match command {
-                CodexGoalCommand::Show => match goal {
-                    None => "No goal is set.".to_owned(),
-                    Some(goal) => format!(
-                        "Goal {}: {}",
-                        goal["status"]
-                            .as_str()
-                            .unwrap_or("unknown")
-                            .replace('_', " "),
-                        goal["objective"].as_str().unwrap_or("")
-                    ),
-                },
-                CodexGoalCommand::Clear => {
-                    let result = self
-                        .conn
-                        .request_value("thread/goal/clear", &params)
-                        .await?;
-                    self.goal_active = false;
-                    if result.get("cleared").and_then(Value::as_bool) == Some(true) {
-                        "Goal cleared."
-                    } else {
-                        "No goal is set."
-                    }
-                    .to_owned()
-                }
-                CodexGoalCommand::Pause if goal.is_some() => {
-                    self.conn
-                        .request_value(
-                            "thread/goal/set",
-                            &json!({"threadId": self.codex_thread, "status": "paused"}),
-                        )
-                        .await?;
-                    self.goal_active = false;
-                    "Goal paused.".to_owned()
-                }
-                _ => "No goal is set.".to_owned(),
-            };
-            Ok::<_, CallError>(answer)
-        }
-        .await;
-        let text = match result {
-            Ok(text) => text,
-            Err(error) => {
-                let _ = reply.send(TurnStartResult::Declined {
-                    reason: format!("Goal command failed: {error}"),
-                });
-                return;
-            }
+    fn spawn_goal_control(&self, mutation: bool) {
+        let Some(dispatch) = &self.dispatch else {
+            return;
         };
-        self.next_attempt += 1;
-        let turn = format!("goat-goal-{}", self.next_attempt);
+        let command = match dispatch.phase {
+            DispatchPhase::GoalRead { command } | DispatchPhase::GoalMutation { command } => {
+                command
+            }
+            _ => return,
+        };
+        let attempt = dispatch.attempt;
+        let conn = self.conn.clone();
+        let internal = self.internal.clone();
+        let thread = self.codex_thread.clone();
+        tokio::spawn(async move {
+            let (method, params) = if !mutation {
+                ("thread/goal/get", json!({"threadId": thread}))
+            } else {
+                match command {
+                    GoalControl::Clear => ("thread/goal/clear", json!({"threadId": thread})),
+                    GoalControl::Pause => (
+                        "thread/goal/set",
+                        json!({"threadId": thread, "status": "paused"}),
+                    ),
+                    GoalControl::Show => return,
+                }
+            };
+            let result = conn.request_value(method, &params).await;
+            let _ = internal.send(Internal::GoalControlAnswer {
+                attempt,
+                mutation,
+                result,
+            });
+        });
+    }
+
+    fn complete_goal_control(&mut self, text: String) {
+        let Some(dispatch) = self.dispatch.as_ref() else {
+            return;
+        };
+        let settings = dispatch.settings.clone();
+        let turn = format!("goat-goal-{}", dispatch.attempt);
         if let Some(run_id) = settings.run_id.clone() {
             self.emit(EngineEvent::TurnStarted {
                 run_id,
@@ -2171,7 +2179,7 @@ impl Actor {
             turn_id: turn.clone(),
             outcome: TurnOutcome::Done,
         });
-        let _ = reply.send(TurnStartResult::Accepted { turn_id: turn });
+        self.finish_dispatch(TurnStartResult::Accepted { turn_id: turn });
     }
 
     /// v1 CodexTurnStartGuard.ts:77-105 classify + 113-172 dispatch, for a start (not a steer).
@@ -2548,9 +2556,18 @@ impl Actor {
         }
         match self.dispatch.as_ref().map(|d| &d.phase) {
             // Nothing was sent yet: the stop cancels the start; there is nothing to kill.
-            Some(DispatchPhase::Guarding { .. } | DispatchPhase::Configuring) => {
+            Some(
+                DispatchPhase::Guarding { .. }
+                | DispatchPhase::Configuring
+                | DispatchPhase::GoalRead { .. },
+            ) => {
                 self.finish_dispatch(TurnStartResult::Declined {
                     reason: "GOAT stopped this before it was sent to Codex".into(),
+                });
+            }
+            Some(DispatchPhase::GoalMutation { .. }) => {
+                self.finish_dispatch(TurnStartResult::Unknown {
+                    reason: "Goal change was sent before Stop; its result is unknown".into(),
                 });
             }
             // turn/start (or the adopting steer) is out: stop the turn once Codex answers, or end
@@ -3990,6 +4007,104 @@ impl Actor {
 
     async fn on_internal(&mut self, internal: Internal) {
         match internal {
+            Internal::GoalControlAnswer {
+                attempt,
+                mutation,
+                result,
+            } => {
+                let command = match self.dispatch.as_ref() {
+                    Some(Dispatch {
+                        attempt: current,
+                        phase: DispatchPhase::GoalRead { command },
+                        ..
+                    }) if *current == attempt && !mutation => *command,
+                    Some(Dispatch {
+                        attempt: current,
+                        phase: DispatchPhase::GoalMutation { command },
+                        ..
+                    }) if *current == attempt && mutation => *command,
+                    _ => return,
+                };
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let reason = format!("Goal command failed: {error}");
+                        let result = if mutation && !matches!(error, CallError::Rpc(_)) {
+                            TurnStartResult::Unknown { reason }
+                        } else {
+                            TurnStartResult::Declined { reason }
+                        };
+                        self.finish_dispatch(result);
+                        return;
+                    }
+                };
+                if !mutation {
+                    let Some(goal) = value.get("goal") else {
+                        self.finish_dispatch(TurnStartResult::Declined {
+                            reason: "Malformed goal read".into(),
+                        });
+                        return;
+                    };
+                    if !goal.is_null()
+                        && (goal.get("status").and_then(Value::as_str).is_none()
+                            || goal.get("objective").and_then(Value::as_str).is_none())
+                    {
+                        self.finish_dispatch(TurnStartResult::Declined {
+                            reason: "Malformed goal read".into(),
+                        });
+                        return;
+                    }
+                    if matches!(command, GoalControl::Show) {
+                        let text = if goal.is_null() {
+                            "No goal is set.".into()
+                        } else {
+                            format!(
+                                "Goal {}: {}",
+                                goal["status"]
+                                    .as_str()
+                                    .expect("validated")
+                                    .replace('_', " "),
+                                goal["objective"].as_str().expect("validated")
+                            )
+                        };
+                        self.complete_goal_control(text);
+                    } else if goal.is_null() && matches!(command, GoalControl::Pause) {
+                        self.complete_goal_control("No goal is set.".into());
+                    } else {
+                        if let Some(dispatch) = self.dispatch.as_mut() {
+                            dispatch.phase = DispatchPhase::GoalMutation { command };
+                        }
+                        self.spawn_goal_control(true);
+                    }
+                } else {
+                    let text = match command {
+                        GoalControl::Clear => match value.get("cleared").and_then(Value::as_bool) {
+                            Some(true) => "Goal cleared.",
+                            Some(false) => "No goal is set.",
+                            None => {
+                                self.finish_dispatch(TurnStartResult::Unknown {
+                                    reason: "Malformed goal clear response".into(),
+                                });
+                                return;
+                            }
+                        },
+                        GoalControl::Pause
+                            if value.pointer("/goal/status").and_then(Value::as_str)
+                                == Some("paused") =>
+                        {
+                            "Goal paused."
+                        }
+                        _ => {
+                            self.finish_dispatch(TurnStartResult::Unknown {
+                                reason: "Malformed goal pause response".into(),
+                            });
+                            return;
+                        }
+                    };
+                    self.goal_active = false;
+                    self.complete_goal_control(text.into());
+                }
+            }
             Internal::TurnsListed { status_gen, result } => {
                 // Notifications Codex sent before answering the list are queued: apply them
                 // first, so the list is judged against the state at its answer (v1 re-checks

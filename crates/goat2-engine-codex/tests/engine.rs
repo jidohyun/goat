@@ -3905,6 +3905,34 @@ async fn goal_show_returns_a_completed_message_without_starting_a_native_turn() 
 }
 
 #[tokio::test]
+async fn goal_show_rejects_a_malformed_goal_read() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 3, "result": {}})));
+    let h = start(
+        &synthetic("malformed-goal", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(matches!(
+        h.session
+            .start_turn(
+                input("goal-input", "/goal"),
+                &settings(RuntimeMode::ApprovalRequired)
+            )
+            .await,
+        TurnStartResult::Declined { .. }
+    ));
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_pause_and_clear_use_goal_rpcs() {
     for command in ["pause", "clear"] {
         let recording = load("codex-0.167.0/basic.json");
