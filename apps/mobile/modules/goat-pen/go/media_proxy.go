@@ -99,7 +99,7 @@ func defaultProxyDial(ctx context.Context, id *mobile.Identity, node *mobile.Nod
 	}
 	ch := make(chan dialResult, 1)
 	go func() {
-		s, err := mobile.Dial(id, node, service, timeoutMs)
+		s, err := dial(id, node, service, timeoutMs)
 		ch <- dialResult{stream: s, err: err}
 	}()
 	select {

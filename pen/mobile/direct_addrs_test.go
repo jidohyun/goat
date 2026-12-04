@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -509,4 +510,69 @@ func TestTheCacheLoadsOnlyWellFormedEntries(t *testing.T) {
 	if NewDirectAddrCache(path).Len() != 0 {
 		t.Fatal("a damaged file gave entries")
 	}
+}
+
+// TestMeasureSecondConnection prints the time from Dial to the first echoed byte of a phone's second connection to a
+// Mac-like node (mDNS off, so LAN discovery finds nothing), on loopback with the relay holding each client message
+// 40 ms: before this change it goes over the relay, after it the node's answer from the first connection makes it
+// direct. It only measures; run it with GOAT2_PEN_MEASURE=1 go test -run TestMeasureSecondConnection -v ./mobile.
+func TestMeasureSecondConnection(t *testing.T) {
+	if os.Getenv("GOAT2_PEN_MEASURE") != "1" {
+		t.Skip("measurement only: set GOAT2_PEN_MEASURE=1")
+	}
+	allowLoopbackDirect.Store(true)
+	defer allowLoopbackDirect.Store(false)
+	defer pathrace.ForgetRelayWinners()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rs := relaytest.NewUnstarted()
+	rs.ForwardDelay = 40 * time.Millisecond
+	rs.Start()
+	defer rs.Close()
+	phone, err := NewIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := startMacNode(t, ctx, rs, phone)
+	ttfb := func(hints string) (time.Duration, string) {
+		node, err := NodeFromHints(mac.nodeID, mac.noisePub, hints, rs.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		d, err := Dial(phone, node, "goat2", 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		if err := d.Send([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Recv(); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(start), d.Path()
+	}
+	cache := NewDirectAddrCache("")
+	first, _ := dialWithCache(t, cache, phone, mac.nodeID, mac.noisePub, "", rs.URL)
+	first.Close()
+	cache.wait()
+	learned := cache.Hints(mac.nodeID, mac.noisePub)
+	if learned == "" {
+		t.Fatal("the node told the phone nothing")
+	}
+	const runs = 21
+	median := func(name, hints string) {
+		var ds []time.Duration
+		path := ""
+		for range runs {
+			d, p := ttfb(hints)
+			ds = append(ds, d)
+			path = p
+		}
+		slices.Sort(ds)
+		t.Logf("%-58s median %6.1f ms  p90 %6.1f ms  path %s", name, ms(ds[runs/2]), ms(ds[runs*9/10]), path)
+	}
+	median("second connection, relay only (before: no addrs stream)", "")
+	median("second connection, the node's answer cached (after)", learned)
 }

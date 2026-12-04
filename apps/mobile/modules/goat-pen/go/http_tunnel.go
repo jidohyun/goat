@@ -218,7 +218,7 @@ func (o *Op) FetchToSinkResume(
 
 	idleTimeout := time.Duration(timeout) * time.Millisecond
 	v, err := o.runWithIdleTimeout(timeout, int(maxHTTPTransferDuration/time.Millisecond), func(touch func()) openResult {
-		stream, dialErr := mobile.Dial(id, node, service, timeout)
+		stream, dialErr := dial(id, node, service, timeout)
 		if dialErr != nil {
 			return openResult{err: classifyOpen(dialErr)}
 		}
@@ -311,7 +311,7 @@ func (o *Op) UploadFile(
 		if stat.Size() > maxUploadRequestBytes {
 			return openResult{err: fmt.Errorf("penbridge: upload source exceeds %d bytes", maxUploadRequestBytes)}
 		}
-		stream, dialErr := mobile.Dial(id, node, service, timeout)
+		stream, dialErr := dial(id, node, service, timeout)
 		if dialErr != nil {
 			return openResult{err: classifyOpen(dialErr)}
 		}
@@ -369,7 +369,7 @@ func (o *Op) UploadBytes(
 	bodyCopy := bytes.Clone(payload)
 
 	v, err := o.run(timeout, func() openResult {
-		stream, dialErr := mobile.Dial(id, node, service, timeout)
+		stream, dialErr := dial(id, node, service, timeout)
 		if dialErr != nil {
 			return openResult{err: classifyOpen(dialErr)}
 		}

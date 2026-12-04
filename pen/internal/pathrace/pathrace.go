@@ -365,7 +365,8 @@ func NodeRefused(err error) bool {
 var ControlServices = map[string]bool{"goat2": true, "goat2-raft": true}
 
 // ControlStream reports whether a session with payload is control: mesh sync, a join, an account
-// session, a pairing or a control service. tcp and every other service are metered.
+// session, a pairing, a phone's ask for direct addresses or a control service. tcp and every other
+// service are metered.
 func ControlStream(p session.Payload) bool {
 	switch p.Stream {
 	case "mesh", "join", "account", "service-pair", "addrs":

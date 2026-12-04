@@ -145,21 +145,26 @@ class GoatPenModule : Module() {
   private fun target(options: Map<String, Any>): Target {
     val identity = makeIdentity(decode(options["noiseKey"] as String))
     val nodeId = options["nodeId"] as String
-    // Direct candidates come from LAN discovery (the first call starts it); Go drops any that cannot be dialed and the
-    // relays stay in the race.
+    // Direct candidates come from LAN discovery (the first call starts it) and from what the node itself told this
+    // phone on an earlier session (penbridge's cache, contract "Direct addresses"); Go drops any that cannot be dialed
+    // and the relays stay in the race.
     val discovery = lanDiscovery
     discovery?.start()
     val hints = discovery?.candidates(nodeId) ?: ""
-    val node = Mobile.nodeFromHints(nodeId, options["noisePub"] as String, hints, (options["relays"] as List<*>).joinToString("\n"))
+    val node = Penbridge.nodeWithDirectHints(nodeId, options["noisePub"] as String, hints, (options["relays"] as List<*>).joinToString("\n"))
     return Target(identity, node, options["service"] as String, (options["timeoutMs"] as Number).toLong())
   }
   override fun definition() = ModuleDefinition {
     Name("GoatPen")
     Events("onSocketMessage", "onSocketMessages", "onSocketClose", "onAccountRoomPresence", "onAccountRoomState", "onAccountRoomError")
     OnCreate {
+      // No-backup storage: the entries are hints for this device only.
+      appContext.reactContext?.let { Penbridge.setDirectAddrCacheFile(java.io.File(it.noBackupFilesDir, "goat-pen-direct-addrs.json").path) }
       lanDiscovery?.startIfUsedBefore()
     }
     AsyncFunction("allowedRelays") { Mobile.allowedRelays().split("\n").filter { it.isNotEmpty() } }
+    AsyncFunction("forgetDirectAddrs") { nodeId: String -> Penbridge.forgetDirectAddrs(nodeId) }
+    AsyncFunction("clearDirectAddrs") { Penbridge.clearDirectAddrs() }
     AsyncFunction("newIdentity") {
       val key = Penbridge.newNoiseKey()
       mapOf("noiseKey" to encode(key), "noisePub" to makeIdentity(key).noisePub())
