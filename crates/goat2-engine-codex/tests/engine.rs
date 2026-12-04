@@ -4023,6 +4023,120 @@ async fn goal_set_does_not_mutate_while_an_unowned_turn_runs() {
 }
 
 #[tokio::test]
+async fn stopping_during_goal_read_cancels_without_a_mutation() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(marker(1));
+    // The next start proves Stop settled the first while its read remains unanswered.
+    entries.push(expect(
+        json!({"id": 4, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 3, "result": {"goal": null}})));
+    entries.push(emit(json!({"id": 4, "result": {"goal": null}})));
+    let mut h = start(
+        &synthetic("stop-goal-read", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let approval = settings(RuntimeMode::ApprovalRequired);
+    let EngineHandle {
+        session, events, ..
+    } = &mut h;
+    let (result, ()) = tokio::join!(
+        session.start_turn(input("first", "/goal objective"), &approval),
+        async {
+            loop {
+                if matches!(
+                    tokio::time::timeout(Duration::from_secs(10), events.recv())
+                        .await
+                        .expect("marker in time"),
+                    Some(EngineEvent::ProviderUsage { .. })
+                ) {
+                    break;
+                }
+            }
+            session.interrupt("any").await.unwrap();
+        }
+    );
+    assert!(
+        matches!(result, TurnStartResult::Declined { .. }),
+        "{result:?}"
+    );
+    accepted(
+        h.session
+            .start_turn(input("second", "/goal"), &approval)
+            .await,
+    );
+    until(&mut h, is_finished).await;
+    finish(h).await;
+}
+
+#[tokio::test]
+async fn stopping_during_goal_mutation_sends_nothing_further() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 3, "result": {"goal": null}})));
+    entries.push(expect(json!({"id": 4, "method": "thread/goal/set", "params": {"threadId": thread, "objective": "objective", "status": "paused"}})));
+    entries.push(marker(1));
+    entries.push(expect(
+        json!({"id": 5, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(
+        json!({"id": 4, "result": {"goal": {"status": "paused"}}}),
+    ));
+    entries.push(emit(json!({"id": 5, "result": {"goal": null}})));
+    let mut h = start(
+        &synthetic("stop-goal-mutation", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let approval = settings(RuntimeMode::ApprovalRequired);
+    let EngineHandle {
+        session, events, ..
+    } = &mut h;
+    let (result, ()) = tokio::join!(
+        session.start_turn(input("first", "/goal objective"), &approval),
+        async {
+            loop {
+                if matches!(
+                    tokio::time::timeout(Duration::from_secs(10), events.recv())
+                        .await
+                        .expect("marker in time"),
+                    Some(EngineEvent::ProviderUsage { .. })
+                ) {
+                    break;
+                }
+            }
+            session.interrupt("any").await.unwrap();
+        }
+    );
+    // The mutation was already written and may have taken effect before its reply.
+    assert!(
+        matches!(result, TurnStartResult::Unknown { .. }),
+        "{result:?}"
+    );
+    accepted(
+        h.session
+            .start_turn(input("second", "/goal"), &approval)
+            .await,
+    );
+    until(&mut h, is_finished).await;
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_resume_starts_a_configured_turn_before_activation() {
     let recording = load("codex-0.167.0/basic.json");
     let thread = recorded_thread(&recording);
