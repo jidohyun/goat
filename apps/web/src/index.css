@@ -1380,7 +1380,7 @@ html[data-glass-solid] {
   /* A raised field on the canvas, as in Grok: white with a hairline in light. */
   --goat-composer-fill: #ffffff;
   --goat-hairline: rgb(0 0 0 / 8%);
-  --radius: 0.5rem;
+  --radius: 0.625rem;
   /* Neutral grays without a cool cast and an ink primary, after the ChatGPT
      desktop palette. Every blue in the default look (links, focus, info,
      updates, unread) is this one token. */
@@ -1399,7 +1399,7 @@ html[data-glass-solid] {
   --card-foreground: var(--foreground);
   --popover: var(--color-white);
   --popover-foreground: var(--foreground);
-  --primary: var(--foreground);
+  --primary: #ff5b16;
   --primary-foreground: var(--color-white);
   --secondary: #f9f9f9;
   --secondary-foreground: var(--foreground);
@@ -1408,7 +1408,7 @@ html[data-glass-solid] {
   --placeholder: var(--muted-foreground);
   --secondary-label: var(--muted-foreground);
   --icon-muted: var(--muted-foreground);
-  --message-surface: #f3f3f3;
+  --message-surface: #fff4ee;
   --message-foreground: var(--foreground);
   --message-action: var(--primary);
   --message-action-foreground: var(--primary-foreground);
@@ -1423,7 +1423,7 @@ html[data-glass-solid] {
   --destructive: var(--error);
   --border: #ececec;
   --input: #dfdfdf;
-  --ring: var(--blue);
+  --ring: #ff5b16;
   --destructive-foreground: var(--error-foreground);
   --info: var(--blue);
   --info-foreground: var(--blue);
@@ -1465,6 +1465,11 @@ html[data-glass-solid] {
   --terminal-foreground: var(--foreground);
   --terminal-cursor: rgb(38 56 78);
   --terminal-selection-background: rgb(37 63 99 / 20%);
+
+  /* The Chamini hover for message actions; dark keeps the derived mix. */
+  @variant light {
+    --message-action-hover: #e84a08;
+  }
 
   @variant dark {
     color-scheme: dark;
