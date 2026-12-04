@@ -1,3 +1,4 @@
+import { T, useGT, Var } from "gt-react";
 import { Button } from "~/components/ui/button";
 import { DownloadIcon, CopyIcon, CheckIcon } from "~/components/solar";
 import { CodeIcon, EyeIcon, TableIcon } from "~/components/solar";
@@ -45,7 +46,6 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@goat/client-runtime/state/runtime";
-import { mediaFileReference } from "@goat/client-runtime/media-reference";
 import {
   FolderTreeIcon as FolderTree,
   GlobeIcon as Globe2,
@@ -58,9 +58,6 @@ import { isBrowserPreviewFile, openFileInPreview } from "~/browser/openFileInPre
 import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
 import { useFileOpenInTarget } from "~/components/chat/OpenInPicker.logic";
 import { OpenInPicker } from "~/components/chat/OpenInPicker";
-import { MediaVideoPlayer } from "~/components/media/MediaVideoPlayer";
-import { MediaImagePreview } from "~/components/media/MediaImagePreview";
-import { MediaActions, type MediaActionSource } from "~/components/media/MediaActions";
 import { useClientSettings } from "~/hooks/useSettings";
 import { useTheme } from "~/hooks/useTheme";
 import { getLocalStorageItem, setLocalStorageItem, useLocalStorage } from "~/hooks/useLocalStorage";
@@ -82,14 +79,13 @@ import { previewEnvironment } from "~/state/preview";
 import { projectEnvironment } from "~/state/projects";
 import { useEnvironmentQuery } from "~/state/query";
 import { serverEnvironment } from "~/state/server";
-import { useEnvironmentScope, usePreparedConnection } from "~/state/session";
+import { useEnvironmentScope } from "~/state/session";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
 import { WorkspaceDocumentPreview } from "./WorkspaceDocumentPreview";
 import { selectRenderedContentOnSelectAll } from "./selectRenderedContent";
-import { AudioPreview } from "./AudioPreview";
 import { isPdfPreviewFile } from "./BrowserDocumentFrame";
 import { DelimitedTablePreview } from "./DelimitedTablePreview";
 import FileBrowserPanel from "./FileBrowserPanel";
@@ -128,12 +124,14 @@ import {
   resolveFilePreviewPath,
   setMarkdownTaskChecked,
   shouldShowFileExplorer,
-  workspaceAssetResource,
   refreshedRevision,
-  workspaceMediaPreviewUrl,
-  workspacePreviewAssetResource,
 } from "./filePreviewMode";
 import { useFileSaveCoordinator } from "./useFileSaveCoordinator";
+import {
+  WorkspaceAudioPreview,
+  WorkspaceImagePreview,
+  WorkspaceVideoPreview,
+} from "./WorkspaceMediaPreviews";
 import {
   getOptimisticProjectFileQueryData,
   getProjectFileContents,
@@ -179,184 +177,6 @@ type FilePostRender = <LAnnotation>(
   instance: FileInstance<LAnnotation, undefined>,
   phase: PostRenderPhase,
 ) => void;
-
-function WorkspaceImagePreview(props: {
-  readonly environmentId: EnvironmentId;
-  readonly threadRef: ScopedThreadRef;
-  readonly draft: boolean;
-  readonly absolutePath: string;
-  readonly workspaceRoot: string;
-  readonly alt: string;
-  readonly workspaceMutationId: string | null;
-  readonly refreshRequestId: number;
-}) {
-  const resource = workspacePreviewAssetResource({
-    threadRef: props.threadRef,
-    draft: props.draft,
-    workspaceRoot: props.workspaceRoot,
-    absolutePath: props.absolutePath,
-  });
-  const assetUrl = useAssetUrlState(
-    props.environmentId,
-    resource,
-    refreshedRevision(props.workspaceMutationId, props.refreshRequestId),
-  );
-  const refreshAssetUrl = useAssetUrlRefresh(props.environmentId, resource);
-  const connection = usePreparedConnection(props.environmentId);
-  const wasDisconnected = useRef(false);
-  const [retryId, setRetryId] = useState(0);
-  useEffect(() => {
-    if (connection._tag === "None") {
-      wasDisconnected.current = true;
-    } else if (wasDisconnected.current) {
-      wasDisconnected.current = false;
-      void refreshAssetUrl()
-        .then(() => {
-          setRetryId((current) => current + 1);
-        })
-        .catch(() => undefined);
-    }
-  }, [connection._tag, refreshAssetUrl]);
-  const imageUrl =
-    assetUrl._tag === "Success"
-      ? workspaceMediaPreviewUrl(
-          assetUrl.url,
-          props.workspaceMutationId,
-          `${props.refreshRequestId}-${retryId}`,
-        )
-      : null;
-  const actionsSource: MediaActionSource = {
-    kind: "image",
-    name: props.alt,
-    src: imageUrl,
-    reference: mediaFileReference(props.absolutePath, props.workspaceRoot),
-    asset: { environmentId: props.environmentId, resource },
-  };
-
-  return (
-    <MediaActions source={actionsSource}>
-      <div className="flex min-h-0 flex-1">
-        <MediaImagePreview
-          src={imageUrl}
-          name={props.alt}
-          sourceFailed={assetUrl._tag === "Failure"}
-          onRetry={async () => {
-            await refreshAssetUrl();
-            setRetryId((current) => current + 1);
-          }}
-        />
-      </div>
-    </MediaActions>
-  );
-}
-
-function WorkspaceVideoPreview(props: {
-  readonly environmentId: EnvironmentId;
-  readonly threadRef: ScopedThreadRef;
-  readonly draft: boolean;
-  readonly absolutePath: string;
-  readonly workspaceRoot: string;
-  readonly name: string;
-  readonly workspaceMutationId: string | null;
-  readonly refreshRequestId: number;
-}) {
-  const resource = workspaceAssetResource({
-    kind: "media-file",
-    threadRef: props.threadRef,
-    draft: props.draft,
-    workspaceRoot: props.workspaceRoot,
-    absolutePath: props.absolutePath,
-  });
-  const assetUrl = useAssetUrlState(
-    props.environmentId,
-    resource,
-    refreshedRevision(props.workspaceMutationId, props.refreshRequestId),
-  );
-  const refreshAssetUrl = useAssetUrlRefresh(props.environmentId, resource);
-  // Servers that report the file's revision let an unchanged file stay loaded; older ones
-  // only offer the workspace mutation, which changes after every command.
-  const fileRevision = assetUrl._tag === "Success" ? assetUrl.fileRevision : undefined;
-  const revision = fileRevision ?? props.workspaceMutationId;
-  const latestUrl =
-    assetUrl._tag === "Success"
-      ? workspaceMediaPreviewUrl(assetUrl.url, revision, props.refreshRequestId)
-      : null;
-
-  return (
-    <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4">
-      <MediaVideoPlayer
-        src={latestUrl}
-        sourceFailed={assetUrl._tag === "Failure"}
-        label={props.name}
-        revision={refreshedRevision(revision, props.refreshRequestId)}
-        preload="metadata"
-        className="flex h-full min-h-0 w-full max-w-5xl items-center justify-center"
-        onRetry={refreshAssetUrl}
-        actionsSource={{
-          kind: "video",
-          name: props.name,
-          src: latestUrl,
-          reference: mediaFileReference(props.absolutePath, props.workspaceRoot),
-          asset: { environmentId: props.environmentId, resource },
-        }}
-      />
-    </div>
-  );
-}
-
-function WorkspaceAudioPreview(props: {
-  readonly environmentId: EnvironmentId;
-  readonly threadRef: ScopedThreadRef;
-  readonly draft: boolean;
-  readonly absolutePath: string;
-  readonly workspaceRoot: string;
-  readonly name: string;
-  readonly workspaceMutationId: string | null;
-  readonly refreshRequestId: number;
-}) {
-  const resource = workspaceAssetResource({
-    kind: "media-file",
-    threadRef: props.threadRef,
-    draft: props.draft,
-    workspaceRoot: props.workspaceRoot,
-    absolutePath: props.absolutePath,
-  });
-  const assetUrl = useAssetUrlState(
-    props.environmentId,
-    resource,
-    refreshedRevision(props.workspaceMutationId, props.refreshRequestId),
-  );
-  const refreshAssetUrl = useAssetUrlRefresh(props.environmentId, resource);
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
-  // Servers that report the file's revision let an unchanged file stay loaded; older ones
-  // only offer the workspace mutation, which changes after every command.
-  const fileRevision = assetUrl._tag === "Success" ? assetUrl.fileRevision : undefined;
-  const revision = fileRevision ?? props.workspaceMutationId;
-  const url =
-    assetUrl._tag === "Success"
-      ? workspaceMediaPreviewUrl(assetUrl.url, revision, props.refreshRequestId)
-      : null;
-  if (assetUrl._tag === "Failure" || (url !== null && failedUrl === url)) {
-    return (
-      <FileSurfaceFailure
-        message="Unable to load audio."
-        onRetry={() => {
-          setFailedUrl(null);
-          void refreshAssetUrl().catch(() => undefined);
-        }}
-      />
-    );
-  }
-  if (url === null) return <FileSurfaceLoading />;
-  return (
-    <AudioPreview
-      src={url}
-      name={props.name}
-      revision={revision}
-      onError={() => setFailedUrl(url)}
-    />
-  );
-}
 
 const REVEAL_MAX_ATTEMPTS = 30;
 /** Hold the reveal target against late focus/restoration scroll resets. */
@@ -592,6 +412,7 @@ function FileSaveStatus({
 }: {
   coordinator: ReturnType<typeof useFileSaveCoordinator>;
 }) {
+  const gt = useGT();
   const { status, canWriteFiles } = coordinator;
   const conflict = status === "changed" || status === "deleted" || status === "reloadFailed";
   // Routine autosave states stay quiet (the file tab already marks unsaved
@@ -604,19 +425,21 @@ function FileSaveStatus({
     >
       <span className="min-w-48 flex-1">
         {status === "changed"
-          ? "File changed on disk. Your unsaved edits are kept."
+          ? gt("File changed on disk. Your unsaved edits are kept.")
           : status === "deleted"
-            ? "File was deleted on disk. Your unsaved edits are kept; Overwrite will recreate it."
+            ? gt(
+                "File was deleted on disk. Your unsaved edits are kept; Overwrite will recreate it.",
+              )
             : status === "reloadFailed"
-              ? "Could not reload from disk. Your unsaved edits are kept."
+              ? gt("Could not reload from disk. Your unsaved edits are kept.")
               : status === "failed"
-                ? "Save failed. Your unsaved edits are kept."
-                : "Reloading from disk…"}
+                ? gt("Save failed. Your unsaved edits are kept.")
+                : gt("Reloading from disk…")}
       </span>
       {conflict ? (
         <>
           <Button size="xs" variant="outline" onClick={() => void coordinator.reload()}>
-            Reload from disk
+            {gt("Reload from disk")}
           </Button>
           <Button
             size="xs"
@@ -624,12 +447,12 @@ function FileSaveStatus({
             disabled={!canWriteFiles}
             onClick={coordinator.overwrite}
           >
-            Overwrite
+            {gt("Overwrite")}
           </Button>
         </>
       ) : status === "failed" ? (
         <Button size="xs" variant="outline" disabled={!canWriteFiles} onClick={coordinator.retry}>
-          Retry
+          {gt("Retry")}
         </Button>
       ) : null}
     </div>
@@ -999,6 +822,7 @@ export default function FilePreviewPanel({
   selectedFilePending,
   workspaceMutationId,
 }: FilePreviewPanelProps) {
+  const gt = useGT();
   const relativePath =
     attachment === undefined ? resolveFilePreviewPath(requestedPath, cwd) : requestedPath;
   const draft = typeof composerDraftTarget === "string";
@@ -1233,8 +1057,8 @@ export default function FilePreviewPanel({
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Unable to open file in browser",
-          description: error instanceof Error ? error.message : "An error occurred.",
+          title: gt("Unable to open file in browser"),
+          description: error instanceof Error ? error.message : gt("An error occurred."),
         }),
       );
     })();
@@ -1245,13 +1069,13 @@ export default function FilePreviewPanel({
       return (
         <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">
           <Spinner className="size-4" />
-          Checking file access...
+          {gt("Checking file access...")}
         </div>
       );
     }
     return (
       <div className="p-4 text-sm text-muted-foreground">
-        {fileAccess.error ?? "This connection cannot read host files."}
+        {fileAccess.error ?? gt("This connection cannot read host files.")}
       </div>
     );
   }
@@ -1331,7 +1155,7 @@ export default function FilePreviewPanel({
           ) : null}
           {showsRawText ? (
             <FileSurfaceAction
-              label={wordWrap ? "Disable word wrap" : "Enable word wrap"}
+              label={wordWrap ? gt("Disable word wrap") : gt("Enable word wrap")}
               pressed={wordWrap}
               onPress={() => setWordWrapOverride(!wordWrap)}
             >
@@ -1339,13 +1163,16 @@ export default function FilePreviewPanel({
             </FileSurfaceAction>
           ) : null}
           {canOpenInBrowser ? (
-            <FileSurfaceAction label="Open file in preview browser" onPress={handleOpenInBrowser}>
+            <FileSurfaceAction
+              label={gt("Open file in preview browser")}
+              onPress={handleOpenInBrowser}
+            >
               <Globe2 className="size-3.5" />
             </FileSurfaceAction>
           ) : null}
           {!isHostFile && previewPath !== null ? (
             <FileSurfaceAction
-              label={explorerOpen ? "Hide file explorer" : "Show file explorer"}
+              label={explorerOpen ? gt("Hide file explorer") : gt("Show file explorer")}
               pressed={explorerOpen}
               onPress={toggleExplorer}
             >
@@ -1356,7 +1183,7 @@ export default function FilePreviewPanel({
       ) : null}
       {relativePath && !attachment && !isHostFile && !canWriteFiles && !fileAccess.isPending ? (
         <div className="shrink-0 border-b px-3 py-1.5 text-2xs text-muted-foreground">
-          Read-only connection. Unsaved edits are kept until write access returns.
+          {gt("Read-only connection. Unsaved edits are kept until write access returns.")}
         </div>
       ) : null}
       {previewPath &&
@@ -1366,7 +1193,9 @@ export default function FilePreviewPanel({
       file.data?.truncated &&
       (draft || isMarkdown || isMermaid || isHtml) ? (
         <div className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-2xs text-warning-foreground">
-          Preview limited to the first 1 MB of a {file.data.byteLength.toLocaleString()} byte file.
+          {gt("Preview limited to the first 1 MB of a {size} byte file.", {
+            size: file.data.byteLength.toLocaleString(),
+          })}
         </div>
       ) : null}
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -1477,7 +1306,7 @@ export default function FilePreviewPanel({
                 </p>
                 {attemptedPath ? (
                   <p className="text-muted-foreground">
-                    Attempted path
+                    {gt("Attempted path")}
                     <code className="block break-all font-mono text-foreground select-all">
                       {attemptedPath}
                     </code>
@@ -1485,11 +1314,15 @@ export default function FilePreviewPanel({
                 ) : null}
                 {!isHostFile ? (
                   <p className="text-muted-foreground">
-                    Workspace folder:{" "}
-                    <code className="break-all font-mono select-all">
-                      {file.readError?.cwd ?? cwd}
-                    </code>
-                    . Check the link's path or locate the file in Files.
+                    <T>
+                      Workspace folder:{" "}
+                      <Var>
+                        <code className="break-all font-mono select-all">
+                          {file.readError?.cwd ?? cwd}
+                        </code>
+                      </Var>
+                      . Check the link's path or locate the file in Files.
+                    </T>
                   </p>
                 ) : null}
               </div>
@@ -1606,6 +1439,7 @@ export function WorkspaceLargeTextPreview(props: {
   revealRequestId: number;
   wordWrap: boolean;
 }) {
+  const gt = useGT();
   const resource = {
     _tag: "media-file",
     threadId: props.threadRef.threadId,
@@ -1619,8 +1453,8 @@ export function WorkspaceLargeTextPreview(props: {
   const showError = (cause: unknown) => {
     toastManager.add({
       type: "error",
-      title: "Could not read file",
-      description: cause instanceof Error ? cause.message : "Try again.",
+      title: gt("Could not read file"),
+      description: cause instanceof Error ? cause.message : gt("Try again."),
     });
   };
   const assetUrl = useAssetUrlState(props.environmentId, resource, props.workspaceMutationId);
@@ -1638,7 +1472,7 @@ export function WorkspaceLargeTextPreview(props: {
   if (assetUrl._tag === "Failure")
     return (
       <FileSurfaceFailure
-        message="Unable to load file preview."
+        message={gt("Unable to load file preview.")}
         onRetry={() => {
           setRevision((value) => value + 1);
           void refreshAssetUrl().catch(showError);
@@ -1646,14 +1480,14 @@ export function WorkspaceLargeTextPreview(props: {
       />
     );
   if (assetUrl._tag !== "Success" || loaded === null)
-    return <div className="p-6 text-xs text-muted-foreground">Loading…</div>;
+    return <div className="p-6 text-xs text-muted-foreground">{gt("Loading…")}</div>;
   const src = `${loaded.url}${loaded.url.includes("?") ? "&" : "?"}revision=${encodeURIComponent(loaded.revision)}`;
   return (
     <>
       <div className={FILE_SURFACE_SUBHEADER_CLASS} data-glass-layer>
-        <span className="min-w-0 flex-1 text-xs text-muted-foreground">Full file</span>
+        <span className="min-w-0 flex-1 text-xs text-muted-foreground">{gt("Full file")}</span>
         <FileSurfaceAction
-          label={isCopied ? "Copied" : "Copy contents"}
+          label={isCopied ? gt("Copied") : gt("Copy contents")}
           onPress={() => {
             const copy = copyContents.current;
             if (!copy) return;
@@ -1665,15 +1499,15 @@ export function WorkspaceLargeTextPreview(props: {
           {isCopied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
         </FileSurfaceAction>
         <FileSurfaceAction
-          label={saving ? "Preparing file…" : "Save file"}
+          label={saving ? gt("Preparing file…") : gt("Save file")}
           disabled={saving}
           onPress={() => {
             setSaving(true);
             void (async () => {
               const url = await refreshAssetUrl();
-              if (!url) throw new Error("Reconnect to the environment and try again.");
+              if (!url) throw new Error(gt("Reconnect to the environment and try again."));
               const response = await fetch(url);
-              if (!response.ok) throw new Error("The file could not be loaded. Try again.");
+              if (!response.ok) throw new Error(gt("The file could not be loaded. Try again."));
               const downloadUrl = URL.createObjectURL(await response.blob());
               setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
               const anchor = document.createElement("a");
@@ -1688,7 +1522,9 @@ export function WorkspaceLargeTextPreview(props: {
           <DownloadIcon className="size-3.5" />
         </FileSurfaceAction>
       </div>
-      <Suspense fallback={<div className="p-6 text-xs text-muted-foreground">Loading…</div>}>
+      <Suspense
+        fallback={<div className="p-6 text-xs text-muted-foreground">{gt("Loading…")}</div>}
+      >
         <LargeTextViewer
           key={`${src}:${revision}`}
           name={props.name}

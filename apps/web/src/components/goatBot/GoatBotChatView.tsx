@@ -9,7 +9,7 @@ import {
   type OrchestrationV2ProjectedTurnItem,
   type ScopedThreadRef,
 } from "@goat/contracts";
-import { Link } from "@tanstack/react-router";
+import { t, type useGT } from "gt-react";
 import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { goatBotHomeKey } from "./goatBotHomeRequest";
 import {
@@ -33,7 +33,6 @@ import { GoatBotWorkPanel } from "./GoatBotWorkPanel";
 import { useGoatBotRoutineLanding } from "./useGoatBotRoutineLanding";
 import { useRetainedNoteWordings } from "./useRetainedNoteWordings";
 
-import { APP_DISPLAY_NAME } from "~/branding";
 import { isElectron } from "~/env";
 import { type GlobalAgentLegacyRoute } from "~/globalAgentRoute";
 import { useStableCallback } from "~/hooks/useStableCallback";
@@ -41,10 +40,9 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { WorkspaceFileDropOverlay } from "../chat/TimelineOverlays";
 import { makeWorkspaceFileDropHandlers } from "../chat/workspaceFileDrop";
 import { Button } from "../ui/button";
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
 import { toastManager } from "../ui/toast";
 import { WorkspacePageHeader } from "../WorkspacePageHeader";
-import { GoatBotAvatar, GoatBotMainAvatar, GoatBotSessionAvatar } from "./GoatBotAvatar";
+import { GoatBotMainAvatar, GoatBotSessionAvatar } from "./GoatBotAvatar";
 import {
   useGoatBotAccentStyle,
   useGoatBotPicture,
@@ -52,6 +50,7 @@ import {
   useGoatBotMember,
   useGoatBotName,
 } from "./goatBotMemberContext";
+import { GoatBotNotice, offlineHomeCopy, statusLine } from "./GoatBotNotice";
 import { useGoatBotMemberWaitingCount } from "./useGoatBotMemberStatus";
 import { scopeThreadRef } from "@goat/client-runtime/environment";
 import type { GoatBotAttachmentSupport, GoatBotDraftAttachment } from "./goatBotAttachments";
@@ -86,11 +85,6 @@ import {
   type GoatBotRemoval,
 } from "@goat/client-runtime/goatBot";
 const NO_ITEMS: ReadonlyArray<OrchestrationV2ProjectedTurnItem> = [];
-const EXAMPLES = [
-  "Fix the flaky test in my project",
-  "Review the latest changes",
-  "How is the work going?",
-] as const;
 
 export interface GoatBotChatViewProps {
   readonly source?: ReturnType<typeof useGoatBotSource> | undefined;
@@ -209,6 +203,8 @@ function GoatBotChatViewContent({
   onHomeHandled,
   panelControls,
 }: GoatBotChatViewProps & { readonly source: ReturnType<typeof useGoatBotSource> }) {
+  // useGT would subscribe this whole view to GT lookups and redraw the work panel on chat updates.
+  const gt: ReturnType<typeof useGT> = t;
   const member = useGoatBotMember();
   const [panelOpen, setPanelOpen] = useState(false);
   const noteWordings = useRetainedNoteWordings(
@@ -343,7 +339,9 @@ function GoatBotChatViewContent({
           if (!composer.offerDraft(text)) {
             toastManager.add({
               type: "info",
-              title: "Your message box already has a message. Send or clear it, then try again.",
+              title: gt(
+                "Your message box already has a message. Send or clear it, then try again.",
+              ),
             });
             return false;
           }
@@ -427,7 +425,7 @@ function GoatBotChatViewContent({
     addFolders: () =>
       toastManager.add({
         type: "error",
-        title: `Folders can't be attached to ${title}. Drop the files instead.`,
+        title: gt("Folders can't be attached to {title}. Drop the files instead.", { title }),
       }),
   });
   const { seed, setSeed, draftFor, routeDraft } = useGoatBotDraftSeed(
@@ -439,14 +437,14 @@ function GoatBotChatViewContent({
   const reading = useGoatBotReading(replyingSince);
   const headerStatus =
     removal === "archived"
-      ? "Archived"
+      ? gt("Archived")
       : removal === "deleted"
-        ? "Deleted"
+        ? gt("Deleted")
         : removal === "unchecked"
-          ? "Couldn't check this chat"
+          ? gt("Couldn't check this chat")
           : availability.kind === "ready"
             ? null
-            : statusLine(availability);
+            : statusLine(availability, gt);
   const refusedBy = goatBotRefusedBy(availability);
   const refusalStep = goatBotRefusalStep(availability);
   return (
@@ -471,7 +469,7 @@ function GoatBotChatViewContent({
               <button
                 type="button"
                 ref={homeRef}
-                aria-label={`${title} home`}
+                aria-label={gt("{title} home", { title })}
                 aria-expanded={panelOpen}
                 disabled={!bot}
                 onClick={() => {
@@ -522,10 +520,13 @@ function GoatBotChatViewContent({
             {refusedBy !== null
               ? goatBotRefusedText(refusedBy)
               : availability.kind === "home_offline"
-                ? offlineHomeCopy(availability, mainName)
+                ? offlineHomeCopy(availability, mainName, gt)
                 : availability.kind === "offline"
-                  ? `${mainName}'s computer is offline. You can send messages again once it reconnects.`
-                  : `Connecting to ${mainName}…`}
+                  ? gt(
+                      "{mainName}'s computer is offline. You can send messages again once it reconnects.",
+                      { mainName },
+                    )
+                  : gt("Connecting to {mainName}…", { mainName })}
             {refusalStep === null ? null : <span className="block">{refusalStep}</span>}
             {/* With no history the notice below carries the same action. */}
             {availability.kind === "home_offline" && homeMove && rows.length > 0 ? (
@@ -536,7 +537,7 @@ function GoatBotChatViewContent({
                   disabled={homeMove.busy}
                   onClick={homeMove.onMove}
                 >
-                  Move {mainName} to {homeMove.label}
+                  {gt("Move {mainName} to {label}", { mainName, label: homeMove.label })}
                 </Button>
               </div>
             ) : null}
@@ -686,7 +687,7 @@ function GoatBotChatViewContent({
           )}
           {ready && !canOperate ? (
             <p className="mx-auto w-full max-w-3xl px-4 pb-2 text-xs text-muted-foreground">
-              You can read this chat but can't send messages.
+              {gt("You can read this chat but can't send messages.")}
             </p>
           ) : null}
           <GoatBotComposer
@@ -698,8 +699,8 @@ function GoatBotChatViewContent({
             botName={title}
             placeholder={
               canSend
-                ? (goatBotOpenQuestionPlaceholder(rows) ?? `Message ${title}`)
-                : `${title} isn't available`
+                ? (goatBotOpenQuestionPlaceholder(rows) ?? gt("Message {title}", { title }))
+                : gt("{title} isn't available", { title })
             }
             attachmentSupport={attachmentSupport}
             modelPicker={
@@ -722,7 +723,7 @@ function GoatBotChatViewContent({
         <aside
           ref={registerHomeDocked}
           data-goat-bot-home-docked
-          aria-label={`${title} work`}
+          aria-label={gt("{title} work", { title })}
           className="flex shrink-0 border-l border-border"
           style={{ width: GOAT_BOT_HOME_DOCKED_WIDTH }}
         >
@@ -767,7 +768,7 @@ function GoatBotChatViewContent({
             showCloseButton={false}
             className="max-sm:w-full max-sm:max-w-none"
           >
-            <SheetTitle className="sr-only">{title} work</SheetTitle>
+            <SheetTitle className="sr-only">{gt("{title} work", { title })}</SheetTitle>
             <GoatBotRunInChat value={showRunInChat}>
               <GoatBotWorkPanel
                 key={homeKey}
@@ -795,206 +796,4 @@ function GoatBotChatViewContent({
       )}
     </div>
   );
-}
-
-function statusLine(availability: GoatBotAvailability): string {
-  switch (availability.kind) {
-    case "ready":
-      return "Answers here, works in its own threads";
-    case "connecting":
-      return "Connecting…";
-    case "offline":
-    case "home_offline":
-      return availability.refused === true ? "Not accepted" : "Offline";
-    case "legacy_active":
-      return "Waiting for the global agent";
-    case "error":
-      return "Couldn't connect";
-    case "unsupported":
-      return "Not available on this server";
-  }
-}
-
-function GoatBotNotice({
-  availability,
-  homeMove,
-  onRetryAvailability,
-  legacyAgentRoute,
-  onSelectExample,
-}: {
-  readonly availability: GoatBotAvailability;
-  readonly onRetryAvailability: (() => void) | undefined;
-  readonly legacyAgentRoute: GlobalAgentLegacyRoute | null;
-  readonly homeMove?: GoatBotChatViewProps["homeMove"];
-  readonly onSelectExample?: ((text: string) => void) | undefined;
-}) {
-  const member = useGoatBotMember();
-  const picture = useGoatBotPicture();
-  const openName = useGoatBotName();
-  const mainName = useGoatBotMainName();
-  const copy = noticeCopy(availability, mainName, openName);
-  // A member introduces itself by its own name and purpose.
-  const { title, description, retryLabel } =
-    member !== null && availability.kind === "ready"
-      ? {
-          ...copy,
-          title: member.name,
-          description: member.purpose || "It answers here and does the work in its own threads.",
-        }
-      : copy;
-  const actions: ReactNode[] = [];
-  if (availability.kind === "home_offline" && homeMove)
-    actions.push(
-      <Button
-        key="move"
-        size="sm"
-        variant="outline"
-        disabled={homeMove.busy}
-        onClick={homeMove.onMove}
-      >
-        Move {mainName} to {homeMove.label}
-      </Button>,
-    );
-  if (retryLabel !== null && onRetryAvailability !== undefined) {
-    actions.push(
-      <Button key="retry" size="sm" variant="outline" onClick={onRetryAvailability}>
-        {retryLabel}
-      </Button>,
-    );
-  }
-  if (legacyAgentRoute !== null && availability.kind !== "ready") {
-    actions.push(
-      <Button
-        key="legacy"
-        size="sm"
-        variant="outline"
-        render={
-          legacyAgentRoute.kind === "thread" ? (
-            <Link
-              to="/$environmentId/$threadId"
-              params={{
-                environmentId: legacyAgentRoute.environmentId,
-                threadId: legacyAgentRoute.threadId,
-              }}
-            />
-          ) : (
-            <Link to="/draft/$draftId" params={{ draftId: legacyAgentRoute.draftId }} />
-          )
-        }
-      >
-        Open global agent
-      </Button>,
-    );
-  }
-  return (
-    <Empty size="compact" className="min-h-0 flex-1">
-      <EmptyHeader className="max-w-md">
-        <GoatBotAvatar
-          size="lg"
-          emoji={picture.emoji}
-          accent={picture.accent}
-          className="mx-auto mb-4"
-        />
-        <EmptyTitle>{title}</EmptyTitle>
-        <EmptyDescription>{description}</EmptyDescription>
-      </EmptyHeader>
-      {/* The examples are coding requests for the main bot; a member's purpose says what it does. */}
-      {availability.kind === "ready" && onSelectExample && member === null ? (
-        <EmptyContent>
-          <div className="flex flex-col items-center gap-2">
-            {EXAMPLES.map((example) => (
-              <button
-                key={example}
-                type="button"
-                className="rounded-full border border-border bg-transparent px-3 py-1.5 text-sm hover:bg-accent"
-                onClick={() => onSelectExample(example)}
-              >
-                {example}
-              </button>
-            ))}
-          </div>
-        </EmptyContent>
-      ) : null}
-      {actions.length > 0 ? (
-        <EmptyContent>
-          <div className="flex flex-wrap justify-center gap-2">{actions}</div>
-        </EmptyContent>
-      ) : null}
-    </Empty>
-  );
-}
-
-function noticeCopy(
-  availability: GoatBotAvailability,
-  mainName: string,
-  openName: string,
-): {
-  title: string;
-  description: string;
-  retryLabel: string | null;
-} {
-  const refusedBy = goatBotRefusedBy(availability);
-  if (refusedBy !== null)
-    return {
-      title: goatBotRefusedText(refusedBy),
-      // A browser whose session ended pairs again through a reload.
-      description:
-        goatBotRefusalStep(availability) ??
-        `Pair this device with ${refusedBy} again to send messages.`,
-      retryLabel: null,
-    };
-  switch (availability.kind) {
-    case "ready":
-      return {
-        title: mainName,
-        description: "Text it like a person. It answers here and does the work in its own threads.",
-        retryLabel: null,
-      };
-    case "connecting":
-      return {
-        title: `Connecting to ${mainName}…`,
-        description: "This takes a moment.",
-        retryLabel: null,
-      };
-    case "home_offline":
-      return {
-        title: `Waiting for ${mainName}'s computer`,
-        description: offlineHomeCopy(availability, mainName),
-        retryLabel: null,
-      };
-    case "offline":
-      return {
-        title: `${mainName}'s computer is offline`,
-        description: "You can send messages again once it reconnects.",
-        retryLabel: null,
-      };
-    case "legacy_active":
-      return {
-        title: "Your global agent is still working",
-        description:
-          "This becomes GOAT Bot when it finishes. Its history stays in the global agent.",
-        retryLabel: "Check again",
-      };
-    case "error":
-      return {
-        title: `Couldn't reach ${openName}`,
-        description: availability.message ?? `Couldn't reach ${openName}`,
-        retryLabel: "Try again",
-      };
-    case "unsupported":
-      return {
-        title: "GOAT Bot isn't available here yet",
-        description: `This server doesn't support GOAT Bot. Update ${APP_DISPLAY_NAME} on the server to chat with it.`,
-        retryLabel: null,
-      };
-  }
-}
-
-function offlineHomeCopy(
-  availability: Extract<GoatBotAvailability, { kind: "home_offline" }>,
-  mainName: string,
-) {
-  return availability.known
-    ? `${mainName} runs on ${availability.label}, which isn't connected.`
-    : `${mainName}'s home (${availability.label}) isn't a computer this app knows.`;
 }
