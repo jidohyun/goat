@@ -368,7 +368,7 @@ var ControlServices = map[string]bool{"goat2": true, "goat2-raft": true}
 // session, a pairing or a control service. tcp and every other service are metered.
 func ControlStream(p session.Payload) bool {
 	switch p.Stream {
-	case "mesh", "join", "account", "service-pair":
+	case "mesh", "join", "account", "service-pair", "addrs":
 		return true
 	case "service":
 		return ControlServices[p.Name]
