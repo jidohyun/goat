@@ -1667,6 +1667,7 @@ dependencies = [
  "goat2-host-peer",
  "goat2-host-search",
  "goat2-host-secrets",
+ "goat2-host-testkit",
  "goat2-mesh",
  "libc",
  "rand 0.9.5",
