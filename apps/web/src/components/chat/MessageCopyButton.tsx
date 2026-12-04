@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { CheckIcon, CopyIcon, type IconComponent } from "~/components/solar";
 import { memo, useRef } from "react";
 import { Button } from "../ui/button";
@@ -10,7 +11,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 export const MessageCopyButton = memo(function MessageCopyButton({
   text,
-  label = "Copy message",
+  label,
   icon: Icon = CopyIcon,
   extraFlavors,
   size = "xs",
@@ -25,6 +26,8 @@ export const MessageCopyButton = memo(function MessageCopyButton({
   variant?: "outline" | "ghost";
   className?: string;
 }) {
+  const gt = useGT();
+  const resolvedLabel = label ?? gt("Copy message");
   const ref = useRef<HTMLButtonElement>(null);
   const { copyToClipboard, isCopied } = useCopyToClipboard<void>({
     onError: (error: Error) => showAnchoredCopyErrorToast(ref, error),
@@ -37,7 +40,7 @@ export const MessageCopyButton = memo(function MessageCopyButton({
       <TooltipTrigger
         render={
           <Button
-            aria-label={label}
+            aria-label={resolvedLabel}
             disabled={isCopied}
             onClick={() => copyToClipboard(text)}
             ref={ref}
@@ -51,7 +54,7 @@ export const MessageCopyButton = memo(function MessageCopyButton({
         {isCopied ? <CheckIcon className="size-3 text-primary" /> : <Icon className="size-3" />}
       </TooltipTrigger>
       <TooltipPopup>
-        <p>{label}</p>
+        <p>{resolvedLabel}</p>
       </TooltipPopup>
     </Tooltip>
   );

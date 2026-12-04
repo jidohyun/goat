@@ -1101,17 +1101,17 @@ export function PullRequestsPage() {
   const listBody = (
     <>
       {!capabilityKnown ? (
-        <PullRequestListGhost rows={7} caption="Loading pull requests…" />
+        <PullRequestListGhost rows={7} caption={gt("Loading pull requests…")} />
       ) : !pullRequestsSupported ? (
         <PullRequestsUnavailableState
-          title="Pull requests unavailable"
-          error="Update your GOAT servers to browse pull requests."
+          title={gt("Pull requests unavailable")}
+          error={gt("Update your GOAT servers to browse pull requests.")}
         />
       ) : firstLoad ? (
-        <PullRequestListGhost rows={7} caption="Loading pull requests…" />
+        <PullRequestListGhost rows={7} caption={gt("Loading pull requests…")} />
       ) : listQuery.error && shownCount === 0 ? (
         <PullRequestsUnavailableState
-          error={`${environmentLabels.get(listQuery.error.environmentId) || "Environment"}: ${listQuery.error.message}`}
+          error={`${environmentLabels.get(listQuery.error.environmentId) || gt("Environment")}: ${listQuery.error.message}`}
           refreshing={listQuery.isPending}
           onRetry={listQuery.retry}
         />
@@ -1156,9 +1156,9 @@ export function PullRequestsPage() {
 
       {listQuery.error && shownCount > 0 ? (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs">
-          <span>{`${environmentLabels.get(listQuery.error.environmentId) || "Environment"}: ${listQuery.error.message} Showing the last pull requests loaded.`}</span>
+          <span>{`${environmentLabels.get(listQuery.error.environmentId) || gt("Environment")}: ${listQuery.error.message} ${gt("Showing the last pull requests loaded.")}`}</span>
           <Button size="xs" variant="outline" onClick={listQuery.retry}>
-            Retry
+            {gt("Retry")}
           </Button>
         </div>
       ) : null}
@@ -1167,7 +1167,7 @@ export function PullRequestsPage() {
           {loadingMore ? (
             <span className="flex items-center gap-2">
               <Spinner aria-hidden size="sm" />
-              {sentCursors === null ? "Updating pull requests" : "Loading more"}
+              {sentCursors === null ? gt("Updating pull requests") : gt("Loading more")}
             </span>
           ) : canContinue || pageSize < MAX_PAGE_SIZE ? (
             <Button
@@ -1176,10 +1176,10 @@ export function PullRequestsPage() {
               onClick={loadMore}
               disabled={listQuery.isPending || showingCarried}
             >
-              Load more pull requests
+              {gt("Load more pull requests")}
             </Button>
           ) : (
-            <span>Narrow your search to find more pull requests.</span>
+            <span>{gt("Narrow your search to find more pull requests.")}</span>
           )}
         </div>
       ) : null}
@@ -1373,15 +1373,15 @@ export function PullRequestsPage() {
         if (didCopy)
           toastManager.add({
             type: "success",
-            title: `${shortLabel} link copied`,
+            title: gt("{label} link copied", { label: shortLabel }),
             description: url,
           });
       },
       (error) => {
         toastManager.add({
           type: "error",
-          title: `Failed to copy ${shortLabel} link`,
-          description: error instanceof Error ? error.message : "An error occurred.",
+          title: gt("Failed to copy {label} link", { label: shortLabel }),
+          description: error instanceof Error ? error.message : gt("An error occurred."),
         });
       },
     );

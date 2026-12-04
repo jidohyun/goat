@@ -1,4 +1,4 @@
-import { useGT } from "gt-react";
+import { msg, useGT, useMessages } from "gt-react";
 import type { ScopedThreadRef } from "@goat/contracts";
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { urlNeedsEnvironmentRoute } from "~/browser/openEnvironmentUrl";
@@ -23,6 +23,10 @@ import { PdfIconButton, PdfToolbar } from "./PdfToolbar";
 import { isPdfFindShortcut } from "./pdfShortcuts";
 import { usePdfViewState, type PdfViewState, type PdfReadingPosition } from "./usePdfViewState";
 import "./pdfViewer.css";
+
+const RECONNECT_PDF_MESSAGE = msg("Reconnect to the environment and try again.");
+const RELOAD_PDF_ERROR = msg("Could not reload this PDF.");
+const READ_PDF_PAGES_ERROR = msg("Could not read PDF pages.");
 
 interface PdfFilePreviewProps {
   src: string;
@@ -53,6 +57,7 @@ interface PdfViewProps {
 }
 
 function PdfResource(props: PdfFilePreviewProps & PdfViewProps) {
+  const m = useMessages();
   const [resource, setResource] = useState({ url: props.src, revision: 0 });
   const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -61,16 +66,28 @@ function PdfResource(props: PdfFilePreviewProps & PdfViewProps) {
     setError(null);
     void (async () => {
       const url = props.onRetry ? await props.onRetry() : resource.url;
-      if (!url) throw new Error("Reconnect to the environment and try again.");
+      if (!url) throw new Error(RECONNECT_PDF_MESSAGE);
       setResource((previous) => ({ url, revision: previous.revision + 1 }));
     })()
       .catch((cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : "Could not reload this PDF.");
+        setError(cause instanceof Error ? cause.message : RELOAD_PDF_ERROR);
       })
       .finally(() => setRetrying(false));
   };
   if (retrying) return <FileSurfaceLoading />;
-  if (error) return <FileSurfaceFailure message={error} onRetry={retry} />;
+  if (error)
+    return (
+      <FileSurfaceFailure
+        message={
+          error === RECONNECT_PDF_MESSAGE
+            ? m(RECONNECT_PDF_MESSAGE)
+            : error === RELOAD_PDF_ERROR
+              ? m(RELOAD_PDF_ERROR)
+              : error
+        }
+        onRetry={retry}
+      />
+    );
   return (
     <PdfSession
       key={resource.revision}
@@ -92,10 +109,14 @@ function PdfSession(props: {
   initialView: PdfViewState;
   onViewChange: (view: PdfViewState) => void;
 }) {
+  const gt = useGT();
   const pdf = usePdfDocument(props.url);
   if (pdf.status === "error")
     return (
-      <FileSurfaceFailure message={pdf.error ?? "Could not open this PDF."} onRetry={props.retry} />
+      <FileSurfaceFailure
+        message={pdf.error ?? gt("Could not open this PDF.")}
+        onRetry={props.retry}
+      />
     );
   if (!pdf.document) return <FileSurfaceLoading />;
   return (
@@ -118,6 +139,8 @@ function PdfDocument(props: {
   initialView: PdfViewState;
   onViewChange: (view: PdfViewState) => void;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const scroll = useRef<HTMLDivElement>(null);
   const findInput = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -147,8 +170,7 @@ function PdfDocument(props: {
       }
       if (!cancelled) setSizes(dimensions);
     })().catch((cause: unknown) => {
-      if (!cancelled)
-        setError(cause instanceof Error ? cause.message : "Could not read PDF pages.");
+      if (!cancelled) setError(cause instanceof Error ? cause.message : READ_PDF_PAGES_ERROR);
     });
     return () => {
       cancelled = true;
@@ -230,13 +252,19 @@ function PdfDocument(props: {
     findInput.current?.select();
   };
 
-  if (error) return <FileSurfaceFailure message={error} onRetry={props.retry} />;
+  if (error)
+    return (
+      <FileSurfaceFailure
+        message={error === READ_PDF_PAGES_ERROR ? m(READ_PDF_PAGES_ERROR) : error}
+        onRetry={props.retry}
+      />
+    );
   return (
     <div
       ref={root}
       data-pdf-viewer=""
       role="region"
-      aria-label={`${props.title} PDF viewer`}
+      aria-label={gt("{title} PDF viewer", { title: props.title })}
       tabIndex={0}
       className="flex min-h-0 min-w-0 flex-1 flex-col outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       onKeyDownCapture={(event) => {
@@ -318,7 +346,7 @@ function PdfDocument(props: {
       >
         {!pages.length ? (
           <p role="status" className="p-4 text-xs text-muted-foreground">
-            Loading PDF pages…
+            {gt("Loading PDF pages…")}
           </p>
         ) : null}
         <div className="relative" style={{ width, height }}>

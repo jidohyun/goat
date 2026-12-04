@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
   AuthProvidersManageScope,
@@ -127,6 +128,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   getModelDisabledReason?: (instanceId: ProviderInstanceId, model: string) => string | null;
   onInstanceModelChange: (instanceId: ProviderInstanceId, model: string) => void;
 }) {
+  const gt = useGT();
   const composerFloatingLayerProps = useComposerMenuProps();
   const [uncontrolledIsMenuOpen, setUncontrolledIsMenuOpen] = useState(false);
   const isMenuOpen = props.open ?? uncontrolledIsMenuOpen;
@@ -166,7 +168,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     addProviderEnvironmentId,
     AuthProvidersManageScope,
   );
-  const environmentLabel = useEnvironment(addProviderEnvironmentId)?.label ?? "this environment";
+  const environmentLabel =
+    useEnvironment(addProviderEnvironmentId)?.label ?? gt("this environment");
   const [isAddProviderOpen, setIsAddProviderOpen] = useState(false);
   const [addedInstanceId, setAddedInstanceId] = useState<ProviderInstanceId | null>(null);
 
@@ -190,10 +193,12 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   const triggerTitle = selectedModel
     ? getTriggerDisplayModelName(selectedModel, activeEntry?.driverKind)
     : props.model === ANTIGRAVITY_DEFAULT_MODEL
-      ? "Choose model"
-      : props.model || "Choose model";
+      ? gt("Choose model")
+      : props.model || gt("Choose model");
   const triggerLabel = selectedModel
-    ? `${getDisplayModelName(selectedModel)}${selectedModel.isUnavailable ? " (Unavailable)" : ""}`
+    ? selectedModel.isUnavailable
+      ? gt("{model} (Unavailable)", { model: getDisplayModelName(selectedModel) })
+      : getDisplayModelName(selectedModel)
     : triggerTitle;
   const showInstanceBadge =
     activeEntry !== null && shouldShowInstanceBadge(activeEntry, props.instanceEntries);
@@ -239,23 +244,34 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       ...selection,
       entry,
       label: model
-        ? `${getTriggerDisplayModelName(model, entry?.driverKind)}${model.isUnavailable ? " (Unavailable)" : ""}`
+        ? model.isUnavailable
+          ? gt("{model} (Unavailable)", {
+              model: getTriggerDisplayModelName(model, entry?.driverKind),
+            })
+          : getTriggerDisplayModelName(model, entry?.driverKind)
         : selection.model,
       fullLabel: model
-        ? `${getDisplayModelName(model)}${model.isUnavailable ? " (Unavailable)" : ""}`
+        ? model.isUnavailable
+          ? gt("{model} (Unavailable)", { model: getDisplayModelName(model) })
+          : getDisplayModelName(model)
         : selection.model,
     };
   });
   const multipleLabel = selectedEntries
     ? selectedEntries.length === 0
-      ? "Choose models"
-      : `${selectedEntries
-          .slice(0, 2)
-          .map((selection) => selection.label)
-          .join(", ")}${selectedEntries.length > 2 ? `, ${selectedEntries.length - 2} more` : ""}`
+      ? gt("Choose models")
+      : selectedEntries.length > 2
+        ? gt("{models}, {count} more", {
+            models: selectedEntries
+              .slice(0, 2)
+              .map((selection) => selection.label)
+              .join(", "),
+            count: selectedEntries.length - 2,
+          })
+        : selectedEntries.map((selection) => selection.label).join(", ")
     : undefined;
   const allModelNames = selectedEntries
-    ? selectedEntries.map((selection) => selection.fullLabel).join(", ") || "Choose models"
+    ? selectedEntries.map((selection) => selection.fullLabel).join(", ") || gt("Choose models")
     : undefined;
   const triggerTooltipContent = shortcutLabel
     ? `${props.triggerLabel ?? allModelNames ?? triggerLabel} · ${shortcutLabel}`
@@ -348,7 +364,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           </Tooltip>
           {selectedModel?.isUnavailable && !selectedEntries && props.triggerLabel === undefined ? (
             <Badge variant="outline" size="sm">
-              Unavailable
+              {gt("Unavailable")}
             </Badge>
           ) : null}
         </span>
@@ -393,14 +409,16 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                 onAddProvider: openAddProvider,
                 addProviderDisabledReason: canManageProviders
                   ? null
-                  : `You don't have permission to manage providers on ${environmentLabel}.`,
+                  : gt("You don't have permission to manage providers on {environment}.", {
+                      environment: environmentLabel,
+                    }),
                 initialSelectedInstanceId: addedInstanceId,
               }
             : {})}
           {...(props.onOpenProviderSetup ? { onOpenProviderSetup: props.onOpenProviderSetup } : {})}
           getModelDisabledReason={(instanceId, model) =>
             props.disabled
-              ? "Model picker is disabled"
+              ? gt("Model picker is disabled")
               : (props.getModelDisabledReason?.(instanceId, model) ?? null)
           }
           onInstanceModelChange={handleInstanceModelChange}

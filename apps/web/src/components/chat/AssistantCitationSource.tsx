@@ -1,6 +1,7 @@
+import { gtFallback, useGT } from "gt-react";
 import type { LegendListRef } from "@legendapp/list/react";
 import type { AssistantCitation, MessageId, ScopedThreadRef } from "@goat/contracts";
-import { useEffect, useRef, type ReactNode, type RefObject } from "react";
+import { useEffect, useEffectEvent, useRef, type ReactNode, type RefObject } from "react";
 import {
   resolveAssistantCitationRange,
   type AssistantCitationSourceAnchor,
@@ -104,11 +105,13 @@ export function observeAssistantCitationSource({
   itemKey,
   request,
   list,
+  gt = gtFallback,
 }: {
   root: HTMLElement;
   itemKey: string;
   request: AssistantCitationTarget;
   list: LegendListRef;
+  gt?: ReturnType<typeof useGT>;
 }) {
   const activation = request.activationRef.current;
   if (activation.dismissed) return;
@@ -194,8 +197,8 @@ export function observeAssistantCitationSource({
             request.onComplete();
             toastManager.add({
               type: "warning",
-              title: "Could not open the cited response",
-              description: "Click the citation to try again.",
+              title: gt("Could not open the cited response"),
+              description: gt("Click the citation to try again."),
             });
           },
         );
@@ -215,8 +218,8 @@ export function observeAssistantCitationSource({
       if (!range) {
         toastManager.add({
           type: "warning",
-          title: "The quoted text has changed",
-          description: "Showing the source response. The saved quote is unchanged.",
+          title: gt("The quoted text has changed"),
+          description: gt("Showing the source response. The saved quote is unchanged."),
         });
       }
     }
@@ -355,12 +358,28 @@ export function AssistantCitationSource({
   listRef: RefObject<LegendListRef | null>;
   children: ReactNode;
 }) {
+  const gt = useGT();
   const rootRef = useRef<HTMLDivElement>(null);
+  const observeCitation = useEffectEvent(
+    (
+      root: HTMLElement,
+      list: LegendListRef,
+      currentItemKey: string,
+      currentRequest: AssistantCitationTarget,
+    ) =>
+      observeAssistantCitationSource({
+        root,
+        itemKey: currentItemKey,
+        request: currentRequest,
+        list,
+        gt,
+      }),
+  );
   useEffect(() => {
     const root = rootRef.current;
     const list = listRef.current;
     if (!root || !list || !request || request.citation.messageId !== messageId) return;
-    return observeAssistantCitationSource({ root, itemKey, request, list });
+    return observeCitation(root, list, itemKey, request);
   }, [itemKey, listRef, messageId, request]);
 
   return (
