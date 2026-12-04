@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import type { useComposerVoiceController } from "./useComposerVoiceController";
 import { useEffect } from "react";
 import { ArrowUpIcon, CheckIcon, XIcon } from "~/components/solar";
@@ -12,15 +13,16 @@ interface ComposerVoiceRecorderBarProps {
 }
 
 export function ComposerVoiceRecorderBar({ controller, disabled }: ComposerVoiceRecorderBarProps) {
+  const gt = useGT();
   const route = controller.transcriptionRoute;
   const environmentLabel = useEnvironment(
     route.kind === "environment" ? route.environmentId : null,
   )?.label;
   const transcribesOn =
     route.kind === "local"
-      ? "Sends audio to this computer"
+      ? gt("Sends audio to this computer")
       : environmentLabel
-        ? `Transcribes on ${environmentLabel}`
+        ? gt("Transcribes on {environment}", { environment: environmentLabel })
         : null;
   const props = {
     isStarting: controller.isVoiceStarting,
@@ -52,10 +54,10 @@ export function ComposerVoiceRecorderBar({ controller, disabled }: ComposerVoice
   }, [onCancel]);
   const busy = props.isStarting || props.isTranscribing;
   const status = props.isTranscribing
-    ? "Transcribing…"
+    ? gt("Transcribing…")
     : props.isStarting || props.isWaitingForAudio
-      ? "Preparing microphone…"
-      : `Listening live · ${props.durationLabel}`;
+      ? gt("Preparing microphone…")
+      : gt("Listening live · {duration}", { duration: props.durationLabel });
   return (
     <div data-composer-voice-recorder="true" className="flex min-w-0 flex-1 flex-col gap-2 py-1">
       <div className="flex min-w-0 items-center gap-2">
@@ -88,7 +90,7 @@ export function ComposerVoiceRecorderBar({ controller, disabled }: ComposerVoice
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                aria-label="Cancel voice recording (Escape)"
+                aria-label={gt("Cancel voice recording (Escape)")}
                 onPointerDown={(event) => event.preventDefault()}
                 onClick={onCancel}
               />
@@ -96,7 +98,7 @@ export function ComposerVoiceRecorderBar({ controller, disabled }: ComposerVoice
           >
             <XIcon aria-hidden="true" />
           </TooltipTrigger>
-          <TooltipPopup>Cancel (Esc)</TooltipPopup>
+          <TooltipPopup>{gt("Cancel (Esc)")}</TooltipPopup>
         </Tooltip>
         <Tooltip>
           <TooltipTrigger
@@ -105,7 +107,7 @@ export function ComposerVoiceRecorderBar({ controller, disabled }: ComposerVoice
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                aria-label="Confirm voice text"
+                aria-label={gt("Confirm voice text")}
                 disabled={busy || props.disabled}
                 onPointerDown={(event) => event.preventDefault()}
                 onClick={props.onConfirm}
@@ -114,7 +116,7 @@ export function ComposerVoiceRecorderBar({ controller, disabled }: ComposerVoice
           >
             <CheckIcon aria-hidden="true" />
           </TooltipTrigger>
-          <TooltipPopup>Insert voice text</TooltipPopup>
+          <TooltipPopup>{gt("Insert voice text")}</TooltipPopup>
         </Tooltip>
         <Tooltip>
           <TooltipTrigger
@@ -122,7 +124,7 @@ export function ComposerVoiceRecorderBar({ controller, disabled }: ComposerVoice
               <button
                 type="button"
                 className="flex size-6 shrink-0 items-center justify-center rounded-full bg-composer-send text-message-action-foreground disabled:opacity-50"
-                aria-label="Send voice message"
+                aria-label={gt("Send voice message")}
                 disabled={busy || props.disabled}
                 onPointerDown={(event) => event.preventDefault()}
                 onClick={props.onSend}
@@ -131,7 +133,7 @@ export function ComposerVoiceRecorderBar({ controller, disabled }: ComposerVoice
           >
             <ArrowUpIcon className="size-3.5" aria-hidden="true" />
           </TooltipTrigger>
-          <TooltipPopup>Transcribe and send</TooltipPopup>
+          <TooltipPopup>{gt("Transcribe and send")}</TooltipPopup>
         </Tooltip>
       </div>
       {props.streamingPreviewText ? (

@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { type EnvironmentId } from "@goat/contracts";
 import { type EnvironmentConnectionPresentation } from "@goat/client-runtime/connection";
@@ -79,6 +80,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     autoUpdateEnvironments,
   } = input;
   const navigate = useNavigate();
+  const gt = useGT();
   const copyConnectionDiagnostic = useCopyConnectionDiagnostic(activeEnvironment);
   const retryEnvironment = useAtomCommand(environmentCatalog.retryNow, { reportFailure: false });
   const setEnvironmentEnabled = useAtomCommand(environmentCatalog.setEnabled, {
@@ -107,8 +109,8 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Could not reconnect environment",
-          description: error instanceof Error ? error.message : "Failed to reconnect.",
+          title: gt("Could not reconnect environment"),
+          description: error instanceof Error ? error.message : gt("Failed to reconnect."),
         }),
       );
     }
@@ -135,8 +137,8 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: "Could not disconnect server",
-            description: error instanceof Error ? error.message : "Failed to disconnect.",
+            title: gt("Could not disconnect server"),
+            description: error instanceof Error ? error.message : gt("Failed to disconnect."),
           }),
         );
       }
@@ -163,8 +165,13 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     versionMismatch !== null && versionMismatchDismissKey !== null && !versionMismatchDismissed;
   const versionMismatchServerLabel =
     hasMultipleRegisteredEnvironments && activeThreadEnvironmentId !== null
-      ? `${activeEnvironment?.label ?? serverConfig?.environment.label ?? activeThreadEnvironmentId} server`
-      : "server";
+      ? gt("{label} server", {
+          label:
+            activeEnvironment?.label ??
+            serverConfig?.environment.label ??
+            activeThreadEnvironmentId,
+        })
+      : gt("server");
   const serverUpdateEnvironmentId = activeThreadEnvironmentId;
   const versionMismatchSelfUpdate = resolveServerSelfUpdateCapability(serverConfig);
   const versionMismatchInstallation = serverConfig?.environment.capabilities.serverInstallation;
@@ -192,14 +199,14 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           size="xs"
           variant="ghost"
           disabled={disconnectingEnvironment}
-          title="Hide this server's threads. Switch it on again in Connections."
+          title={gt("Hide this server's threads. Switch it on again in Connections.")}
           onClick={() =>
             void handleDisconnectActiveEnvironmentStable(
               activeEnvironmentUnavailableState.environmentId,
             )
           }
         >
-          Disconnect server
+          {gt("Disconnect server")}
         </Button>
       ) : undefined;
     const environmentReconnecting =
@@ -227,7 +234,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
           </>
         ),
         description: unavailableConnection.unreachable ? (
-          "The host may be asleep or off the network. GOAT keeps trying."
+          gt("The host may be asleep or off the network. GOAT keeps trying.")
         ) : (
           <>
             {activeEnvironment ? (
@@ -252,7 +259,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
                 )
               }
             >
-              {environmentReconnecting ? "Retry now" : "Reconnect"}
+              {environmentReconnecting ? gt("Retry now") : gt("Reconnect")}
             </Button>
             {disconnectAction}
             <Tooltip>
@@ -261,14 +268,14 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
                   <Button
                     size="icon-xs"
                     variant="ghost"
-                    aria-label="Copy diagnostic"
+                    aria-label={gt("Copy diagnostic")}
                     onClick={copyConnectionDiagnostic}
                   />
                 }
               >
                 <CopyIcon />
               </TooltipTrigger>
-              <TooltipPopup side="top">Copy diagnostic</TooltipPopup>
+              <TooltipPopup side="top">{gt("Copy diagnostic")}</TooltipPopup>
             </Tooltip>
           </>
         ),
@@ -283,6 +290,9 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
     ) {
       const updateInProgress = serverUpdateState.status === "running";
       const updateFailed = serverUpdateState.status === "failed";
+      const updateTitle = updateFailed
+        ? gt("Could not update {server}", { server: versionMismatchServerLabel })
+        : gt("Updating {server}", { server: versionMismatchServerLabel });
       items.push({
         id: `server-version:${serverUpdateEnvironmentId}`,
         variant: updateFailed ? "error" : "default",
@@ -290,7 +300,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
         icon: <ComposerServerUpdateIcon status={serverUpdateState.status} />,
         title:
           updateInProgress || updateFailed ? (
-            `${updateFailed ? "Could not update" : "Updating"} ${versionMismatchServerLabel}`
+            updateTitle
           ) : versionMismatch ? (
             <Tooltip>
               <TooltipTrigger
@@ -299,7 +309,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
                     type="button"
                     className="block max-w-full cursor-help truncate rounded-sm text-left"
                   >
-                    Server update available
+                    {gt("Server update available")}
                   </button>
                 }
               />
@@ -309,7 +319,7 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
               </TooltipPopup>
             </Tooltip>
           ) : (
-            "Server update available"
+            gt("Server update available")
           ),
         description:
           serverUpdateState.status === "failed"
@@ -334,14 +344,14 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
             desktopAppUpdate={versionMismatchDesktopAppUpdate}
             threadContinuation={versionMismatchThreadContinuation}
             targetVersion={versionMismatch.clientVersion}
-            label={updateFailed ? "Retry" : "Update"}
+            label={updateFailed ? gt("Retry") : gt("Update")}
             variant="ghost"
           />
         ),
         ...(updateInProgress || (!updateFailed && !versionMismatchDismissKey)
           ? {}
           : {
-              dismissLabel: "Dismiss update notice",
+              dismissLabel: gt("Dismiss update notice"),
               onDismiss: () => {
                 if (updateFailed) {
                   dismissServerUpdateFailure(serverUpdateState);
@@ -362,10 +372,17 @@ export function useSystemComposerBanners(input: SystemComposerBannersInput) {
         variant: "warning",
         priority: "urgent",
         icon: <ComposerServerUpdateIcon status="running" />,
-        title: `Restarting ${versionMismatchServerLabel} for GOAT ${runtimeDrain.targetVersion}`,
+        title: gt("Restarting {server} for GOAT {version}", {
+          server: versionMismatchServerLabel,
+          version: runtimeDrain.targetVersion,
+        }),
         description: runtimeDrain.forced
-          ? "You can send new messages once it reconnects. Work still running at the deadline resumes after the restart."
-          : "You can send new messages once it reconnects. Running work finishes first; if it runs too long, the restart is called off.",
+          ? gt(
+              "You can send new messages once it reconnects. Work still running at the deadline resumes after the restart.",
+            )
+          : gt(
+              "You can send new messages once it reconnects. Running work finishes first; if it runs too long, the restart is called off.",
+            ),
       });
     }
     return items;

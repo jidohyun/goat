@@ -669,7 +669,7 @@ function SidebarUpdateControl({ placement }: { placement: SidebarUpdatePlacement
         {showReleaseNotesPopover && state ? (
           <PopoverPopup
             align={inRail ? "end" : "center"}
-            aria-label="Update release notes"
+            aria-label={gt("Update release notes")}
             initialFocus={false}
             onKeyDownCapture={(event) => {
               if (

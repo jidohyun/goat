@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { MISSING_FILE_ACCESS_MESSAGE } from "@goat/client-runtime/state/assets";
 import {
   type AtomCommandResult,
@@ -126,11 +127,10 @@ const LinkedImageFailureContext = createContext<((url: string, loaded: boolean) 
 
 function expandableMarkdownImageProps(
   onImageExpand: ((preview: ExpandedImagePreview) => void) | undefined,
-  alt: string,
+  previewLabel: string,
   routeUrl: ((url: string) => EnvironmentLoopbackUrl) | null,
 ) {
   if (!onImageExpand) return {};
-  const previewName = alt.trim() || "image";
   const expand = (event: ReactMouseEvent | ReactKeyboardEvent) => {
     if (event.currentTarget.closest("a")) return;
     event.preventDefault();
@@ -141,7 +141,7 @@ function expandableMarkdownImageProps(
   return {
     role: "button" as const,
     tabIndex: 0,
-    "aria-label": `Preview ${previewName}`,
+    "aria-label": previewLabel,
     onClick: expand,
     onKeyDown: (event: ReactKeyboardEvent) => {
       if (event.key === "Enter" || event.key === " ") expand(event);
@@ -154,12 +154,13 @@ function ChatMarkdownMediaUnavailableLabel(props: {
   readonly kind?: "image" | "video" | "audio" | undefined;
   readonly detail?: string | undefined;
 }) {
+  const gt = useGT();
   const label =
     props.kind === "audio"
-      ? "Audio unavailable"
+      ? gt("Audio unavailable")
       : props.kind === "video"
-        ? "Video unavailable"
-        : "Image unavailable";
+        ? gt("Video unavailable")
+        : gt("Image unavailable");
   return (
     <span data-thread-find-ignore className="inline-flex items-center gap-1.5">
       <TriangleAlertIcon aria-hidden className="size-3.5 shrink-0" />
@@ -191,6 +192,7 @@ function linkedWebImageUrls(node: HastElement | undefined, theme: "light" | "dar
 }
 
 function OpenPageButton(props: { readonly onOpenPage: OpenPage }) {
+  const gt = useGT();
   return (
     <Button
       size="sm"
@@ -206,7 +208,7 @@ function OpenPageButton(props: { readonly onOpenPage: OpenPage }) {
       }}
     >
       <ExternalLinkIcon />
-      Open page
+      {gt("Open page")}
     </Button>
   );
 }
@@ -221,6 +223,7 @@ export function ChatMarkdownImageFallback(props: {
   readonly retrying?: boolean | undefined;
   readonly onOpenPage?: OpenPage | undefined;
 }) {
+  const gt = useGT();
   const content = (
     <span
       data-markdown-copy={props.copyMarkdown}
@@ -233,7 +236,7 @@ export function ChatMarkdownImageFallback(props: {
       {props.onRetry && (
         <Button size="sm" variant="secondary" disabled={props.retrying} onClick={props.onRetry}>
           <RotateCwIcon />
-          {props.retrying ? "Retrying…" : "Retry image"}
+          {props.retrying ? gt("Retrying…") : gt("Retry image")}
         </Button>
       )}
       {props.onOpenPage && <OpenPageButton onOpenPage={props.onOpenPage} />}
@@ -278,6 +281,7 @@ function ChatMarkdownImage(props: {
   readonly onOpenPage?: OpenPage | undefined;
   readonly onLoadResult?: ((loaded: boolean) => void) | undefined;
 }) {
+  const gt = useGT();
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
@@ -347,8 +351,10 @@ function ChatMarkdownImage(props: {
             props.onImageExpand && "cursor-zoom-in",
           )}
           style={props.style}
-          {...expandableMarkdownImageProps(props.onImageExpand, props.alt, (url) =>
-            readEnvironmentMediaRoute(environmentId, url),
+          {...expandableMarkdownImageProps(
+            props.onImageExpand,
+            gt("Preview {name}", { name: props.alt.trim() || gt("image") }),
+            (url) => readEnvironmentMediaRoute(environmentId, url),
           )}
           {...imageEvents(src)}
         />
@@ -371,7 +377,7 @@ function ChatMarkdownImage(props: {
         id={props.imageProps?.id}
         data-markdown-copy={props.copyMarkdown}
         role="status"
-        aria-label="Loading image"
+        aria-label={gt("Loading image")}
         className={CHAT_MARKDOWN_MEDIA_LAYOUT_CLASS_NAME}
       />
     );
@@ -389,7 +395,7 @@ function ChatMarkdownImage(props: {
         style={props.style}
         {...(failed
           ? { role: "alert" as const }
-          : { role: "status" as const, "aria-label": "Loading image" })}
+          : { role: "status" as const, "aria-label": gt("Loading image") })}
       >
         {failed ? (
           <span className="flex size-full flex-wrap items-center justify-center gap-2 p-2 text-center text-xs text-muted-foreground">
@@ -402,7 +408,7 @@ function ChatMarkdownImage(props: {
                 onClick={() => void retry()}
               >
                 <RotateCwIcon />
-                {retrying ? "Retrying…" : "Retry image"}
+                {retrying ? gt("Retrying…") : gt("Retry image")}
               </Button>
             )}
             {props.onOpenPage && <OpenPageButton onOpenPage={props.onOpenPage} />}

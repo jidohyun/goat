@@ -120,13 +120,13 @@ function HandoffCardContent(props: HandoffCardProps) {
   const resolvedLabel =
     isSsh || isProvider
       ? {
-          completed: "Approved",
-          declined: "Declined",
-          cancelled: "Cancelled",
-          expired: "Expired",
-          failed: "Failed",
-          pending: "Pending",
-          opened: "Opened",
+          completed: gt("Approved"),
+          declined: gt("Declined"),
+          cancelled: gt("Cancelled"),
+          expired: gt("Expired"),
+          failed: gt("Failed"),
+          pending: gt("Pending"),
+          opened: gt("Opened"),
         }[handoff.state]
       : handoff.state;
   const isRuntimeUpdate =
@@ -189,7 +189,7 @@ function HandoffCardContent(props: HandoffCardProps) {
   };
   const [human, setHuman] = useState<HandoffHuman | null>(null);
   const [isSetupOpen, setIsSetupOpen] = useState(false);
-  const targetLabel = useEnvironment(handoff.target.environmentId)?.label ?? "this environment";
+  const targetLabel = useEnvironment(handoff.target.environmentId)?.label ?? gt("this environment");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
@@ -229,7 +229,9 @@ function HandoffCardContent(props: HandoffCardProps) {
         if (result._tag === "Success") setHuman(result.value.human);
         else
           setError(
-            "Could not open this handoff. It may have expired or require additional permissions.",
+            gt(
+              "Could not open this handoff. It may have expired or require additional permissions.",
+            ),
           );
       } else {
         const result = await respond({
@@ -294,7 +296,7 @@ function HandoffCardContent(props: HandoffCardProps) {
                   disabled={busy || offline || !canRespond}
                   onClick={() => void act("cancelled")}
                 >
-                  End computer use
+                  {gt("End computer use")}
                 </Button>
               </div>
             ) : null}
@@ -302,7 +304,9 @@ function HandoffCardContent(props: HandoffCardProps) {
         ) : (
           <p className="text-sm text-muted-foreground">
             {(isBrowserClaim ? handoff.resultMessage : undefined) ??
-              (handoff.resolvedBy ? `${resolvedLabel} by ${handoff.resolvedBy}` : resolvedLabel)}
+              (handoff.resolvedBy
+                ? gt("{status} by {person}", { status: resolvedLabel, person: handoff.resolvedBy })
+                : resolvedLabel)}
           </p>
         )
       ) : props.inherited ? (
@@ -342,27 +346,27 @@ function HandoffCardContent(props: HandoffCardProps) {
                 approveAllowed={!isBrowserClaim || canWriteSettings}
                 approveLabel={
                   isAppRequest
-                    ? "Allow for this conversation"
+                    ? gt("Allow for this conversation")
                     : isRuntimeUpdate
-                      ? "Update now"
+                      ? gt("Update now")
                       : handoff.kind === "approval"
-                        ? "Approve"
+                        ? gt("Approve")
                         : isKeyAuth
-                          ? "I've added the key"
-                          : "I've completed this step"
+                          ? gt("I've added the key")
+                          : gt("I've completed this step")
                 }
                 onApprove={() => void act("completed", isAppRequest ? "session" : undefined)}
                 {...(isAppRequest
                   ? {
                       alternateApproval: {
-                        label: `Always allow ${handoff.apps?.join(", ")}`,
+                        label: gt("Always allow {apps}", { apps: handoff.apps?.join(", ") }),
                         onApprove: () => void act("completed", "always"),
                       },
                     }
                   : {})}
                 {...(isRuntimeUpdate ? {} : { onDecline: () => void act("declined") })}
                 {...(canCancel ? { onCancel: () => void act("cancelled") } : {})}
-                cancelLabel={isRuntimeUpdate ? "Cancel" : "Cancel request"}
+                cancelLabel={isRuntimeUpdate ? gt("Cancel") : gt("Cancel request")}
               />
             </>
           )}
@@ -374,7 +378,7 @@ function HandoffCardContent(props: HandoffCardProps) {
                   disabled={busy || offline || !canRespond || ((isSsh || isProvider) && !canTarget)}
                   onClick={() => void act("declined")}
                 >
-                  Decline
+                  {gt("Decline")}
                 </Button>
               ) : null}
               {canCancel ? (
@@ -388,7 +392,7 @@ function HandoffCardContent(props: HandoffCardProps) {
                   }
                   onClick={() => void act("cancelled")}
                 >
-                  {isRuntimeUpdate ? "Cancel" : "Cancel request"}
+                  {isRuntimeUpdate ? gt("Cancel") : gt("Cancel request")}
                 </Button>
               ) : null}
             </div>
@@ -428,7 +432,7 @@ function HandoffCardContent(props: HandoffCardProps) {
             disabled={busy || !canRefresh}
             onClick={() => void checkProviderRoute()}
           >
-            Check provider status
+            {gt("Check provider status")}
           </Button>
         </div>
       ) : null}
@@ -466,6 +470,7 @@ function VisibleSshHandoffProgress({
   environmentId: EnvironmentId;
   handoff: Handoff;
 }) {
+  const gt = useGT();
   const registry = useContext(RegistryContext);
   const [copyError, setCopyError] = useState<string | null>(null);
   const target = {
@@ -506,13 +511,19 @@ function VisibleSshHandoffProgress({
   }, [registry, target, query, delay]);
   if (progress === null)
     return query._tag === "Failure" ? (
-      <p role="alert">Could not read host progress. Check your connection and permissions.</p>
+      <p role="alert">
+        {gt("Could not read host progress. Check your connection and permissions.")}
+      </p>
     ) : null;
   const text = approvalExpired
     ? progress.kind === "available" && handoff.target.path === "ssh.runtime_update"
-      ? `This approval expired before GOAT could update ${progress.host}. Ask again.`
+      ? gt("This approval expired before GOAT could update {host}. Ask again.", {
+          host: progress.host,
+        })
       : progress.kind === "available"
-        ? `This approval expired before GOAT could set up ${progress.host}. Ask the agent again.`
+        ? gt("This approval expired before GOAT could set up {host}. Ask the agent again.", {
+            host: progress.host,
+          })
         : null
     : sshHostProgressText(progress);
   const recovery = approvalExpired ? null : sshHostProgressRecovery(progress);
@@ -524,8 +535,9 @@ function VisibleSshHandoffProgress({
     <div role="status" className="space-y-1 text-sm text-muted-foreground">
       {progress.kind === "available" && handoff.state === "completed" && delay !== null ? (
         <p>
-          Approved · GOAT is{" "}
-          {handoff.target.path === "ssh.runtime_update" ? "updating" : "setting up"} {progress.host}
+          {handoff.target.path === "ssh.runtime_update"
+            ? gt("Approved · GOAT is updating {host}", { host: progress.host })
+            : gt("Approved · GOAT is setting up {host}", { host: progress.host })}
         </p>
       ) : null}
       {text ? <p>{text}</p> : null}
@@ -538,7 +550,7 @@ function VisibleSshHandoffProgress({
             disabled={query.waiting}
             onClick={() => sshHost.refreshHandoffProgress(registry, target)}
           >
-            Refresh host status
+            {gt("Refresh host status")}
           </Button>
           {publicKey ? (
             <Button
@@ -547,10 +559,10 @@ function VisibleSshHandoffProgress({
               onClick={() =>
                 void navigator.clipboard
                   .writeText(publicKey)
-                  .catch(() => setCopyError("Could not copy the public key. Try again."))
+                  .catch(() => setCopyError(gt("Could not copy the public key. Try again.")))
               }
             >
-              Copy public key
+              {gt("Copy public key")}
             </Button>
           ) : null}
         </div>
@@ -560,8 +572,10 @@ function VisibleSshHandoffProgress({
       sshHostProgressComplete(progress) &&
       progress.kind === "available" ? (
         <p>
-          {progress.host} is ready for agents on this environment. It won't appear as its own
-          environment in the sidebar.
+          {gt(
+            "{host} is ready for agents on this environment. It won't appear as its own environment in the sidebar.",
+            { host: progress.host },
+          )}
         </p>
       ) : null}
     </div>

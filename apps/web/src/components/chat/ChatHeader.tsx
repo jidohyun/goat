@@ -232,7 +232,7 @@ export const ChatHeader = memo(function ChatHeader({
       originalTitle: renamingTitle ?? activeThreadTitle,
     });
     if (resolution.action === "reject-empty") {
-      toastManager.add({ type: "warning", title: "Thread title cannot be empty" });
+      toastManager.add({ type: "warning", title: gt("Thread title cannot be empty") });
       return;
     }
     if (resolution.action === "noop") return;
@@ -244,8 +244,8 @@ export const ChatHeader = memo(function ChatHeader({
         const error = squashAtomCommandFailure(result);
         toastManager.add({
           type: "error",
-          title: "Failed to rename thread",
-          description: error instanceof Error ? error.message : "An error occurred.",
+          title: gt("Failed to rename thread"),
+          description: error instanceof Error ? error.message : gt("An error occurred."),
         });
       }
     });
@@ -386,7 +386,15 @@ export const ChatHeader = memo(function ChatHeader({
                       aria-label={
                         relatedThreadUnavailable
                           ? relatedThreadTooltip
-                          : `${parentThreadLink ? "Open parent thread" : launcherThreadLink?.kind === "promotion" ? "Open original parent thread" : "Open launching thread"}: ${relatedThreadLink.title}`
+                          : parentThreadLink
+                            ? gt("Open parent thread: {title}", { title: relatedThreadLink.title })
+                            : launcherThreadLink?.kind === "promotion"
+                              ? gt("Open original parent thread: {title}", {
+                                  title: relatedThreadLink.title,
+                                })
+                              : gt("Open launching thread: {title}", {
+                                  title: relatedThreadLink.title,
+                                })
                       }
                       aria-disabled={relatedThreadUnavailable || undefined}
                       onClick={() => {
@@ -435,7 +443,7 @@ export const ChatHeader = memo(function ChatHeader({
             <input
               autoFocus
               dir="auto"
-              aria-label="Thread title"
+              aria-label={gt("Thread title")}
               className="min-w-0 flex-1 rounded-sm bg-transparent text-sm font-medium text-foreground outline-none ring-1 ring-inset ring-ring/50 focus:ring-ring"
               defaultValue={renamingTitle}
               onBlur={(event) => {
@@ -459,7 +467,7 @@ export const ChatHeader = memo(function ChatHeader({
                   <button
                     ref={titleButtonRef}
                     type="button"
-                    aria-label={`Thread actions for ${shownTitle}`}
+                    aria-label={gt("Thread actions for {title}", { title: shownTitle })}
                     aria-haspopup="menu"
                     onClick={openMenuFromTitle}
                     onDoubleClick={
