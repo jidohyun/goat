@@ -1,4 +1,5 @@
 import type { ScopedThreadRef, UserInputQuestion } from "@goat/contracts";
+import { useGT } from "gt-react";
 import ChatMarkdown from "../ChatMarkdown";
 import { CheckIcon } from "../solar";
 import { cn } from "../../lib/utils";
@@ -25,6 +26,7 @@ export function PendingUserInputQuestionBody({
   showShortcuts?: boolean;
   onSelect: (questionId: string, optionValue: string) => void;
 }) {
+  const gt = useGT();
   return (
     <>
       <ChatMarkdown
@@ -34,7 +36,7 @@ export function PendingUserInputQuestionBody({
         className="text-foreground/85"
       />
       {question.multiSelect ? (
-        <p className="mt-1 text-secondary-label text-xs">Select one or more options.</p>
+        <p className="mt-1 text-secondary-label text-xs">{gt("Select one or more options.")}</p>
       ) : null}
       <div className="mt-2.5 flex flex-col gap-1.5">
         {question.options.map((option, index) => {

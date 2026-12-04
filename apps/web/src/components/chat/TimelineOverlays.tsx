@@ -1,8 +1,10 @@
 import { ChevronDownIcon, PaperclipIcon } from "~/components/solar";
 
+import { useGT } from "gt-react";
 import { Button } from "../ui/button";
 
 export function WorkspaceFileDropOverlay() {
+  const gt = useGT();
   return (
     <div
       className="pointer-events-none absolute inset-2 z-40 flex items-center justify-center rounded-2xl border-2 border-dashed border-primary/60 bg-primary/[0.035]"
@@ -13,7 +15,7 @@ export function WorkspaceFileDropOverlay() {
         className="flex items-center gap-2 rounded-full border border-primary/25 bg-background/95 px-4 py-2.5 text-sm font-medium text-foreground shadow-lg"
       >
         <PaperclipIcon className="size-4 text-primary" aria-hidden="true" />
-        Drop files to attach
+        {gt("Drop files to attach")}
       </div>
     </div>
   );
@@ -24,13 +26,15 @@ export function ScrollToEndButton(props: {
   readonly bottom: number;
   readonly onScrollToEnd: () => void;
 }) {
+  const gt = useGT();
   return (
     <div
       className="chat-scroll-to-bottom pointer-events-none absolute z-30 flex justify-center py-1.5"
       style={{ bottom: props.bottom }}
     >
       <Button
-        aria-label="Scroll to end"
+        aria-label={gt("Scroll to end")}
+        data-scroll-to-end=""
         onPointerDown={(event) => event.preventDefault()}
         onClick={props.onScrollToEnd}
         className="pointer-events-auto"
@@ -38,7 +42,7 @@ export function ScrollToEndButton(props: {
         variant="glass"
       >
         <ChevronDownIcon className="size-3.5" />
-        Scroll to end
+        {gt("Scroll to end")}
       </Button>
     </div>
   );

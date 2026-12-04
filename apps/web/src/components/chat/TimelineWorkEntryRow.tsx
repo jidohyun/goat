@@ -324,7 +324,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
         {failureItem.failure.log ? (
           <details className="ms-7 pb-1 text-xs text-muted-foreground">
             <summary className="w-fit cursor-pointer rounded-sm -outline-offset-2 hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
-              Show log
+              {gt("Show log")}
             </summary>
             <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-muted/40 p-2 font-mono text-xs">
               {failureItem.failure.log}
@@ -340,7 +340,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               onClick={() => onRetryWorkspacePreparation(retryRunId)}
             >
               <RotateCcwIcon aria-hidden />
-              Retry
+              {gt("Retry")}
             </Button>
           </div>
         ) : null}
@@ -380,8 +380,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const previewText =
     isReasoning && expanded
       ? workEntry.toolLifecycleStatus === "inProgress"
-        ? "Thinking"
-        : "Thought"
+        ? gt("Thinking")
+        : gt("Thought")
       : questionHeading ||
         (computerUse?.summary ??
           providerLabel ??
@@ -522,7 +522,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     .filter(Boolean)
     .join(": ");
   const accessibleDisplayText = showFailedIndicator
-    ? `${accessiblePreview}, tool call failed`
+    ? gt("{preview}, tool call failed", { preview: accessiblePreview })
     : accessiblePreview;
   const rowToggleProps = canExpandProjectedItem
     ? {
@@ -553,8 +553,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
           aria-label={
             showFailedIndicator
               ? computerUseApp === null
-                ? "Tool call failed"
-                : `${computerUseApp}: tool call failed`
+                ? gt("Tool call failed")
+                : gt("{app}: tool call failed", { app: computerUseApp })
               : (computerUseApp ?? undefined)
           }
         >
@@ -635,26 +635,30 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             <button
               type="button"
               className="shrink-0 rounded-sm text-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              aria-label={`Open ${createdThread.title ?? "created thread"}`}
+              aria-label={
+                createdThread.title
+                  ? gt("Open {title}", { title: createdThread.title })
+                  : gt("Open created thread")
+              }
               onClick={(event) => {
                 event.stopPropagation();
                 ctx.onOpenThread(createdThread.targetThreadId);
               }}
               onKeyDown={stopRowToggle}
             >
-              Open chat
+              {gt("Open chat")}
             </button>
           ) : null}
           {notifiedSubagentThreadId ? (
             <InlineButton
-              aria-label="Open subagent thread"
+              aria-label={gt("Open subagent thread")}
               onClick={(event) => {
                 event.stopPropagation();
                 ctx.onOpenThread(notifiedSubagentThreadId);
               }}
               onKeyDown={stopRowToggle}
             >
-              Open subagent
+              {gt("Open subagent")}
             </InlineButton>
           ) : null}
           {fileChangeDiff !== null && ctx.onOpenTurnDiff ? (
@@ -669,7 +673,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               }}
               onKeyDown={stopRowToggle}
             >
-              Open diff
+              {gt("Open diff")}
             </InlineButton>
           ) : null}
           {showFailedIndicator &&

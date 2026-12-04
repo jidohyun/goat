@@ -14,7 +14,7 @@ import { useId, useState } from "react";
 import type { EnvironmentId } from "@goat/contracts";
 import type { EnvironmentVoiceRequestContext } from "@goat/client-runtime/voice-input";
 import { VoiceModelDialog } from "../../speech/VoiceModelDialog";
-import { msg, useMessages } from "gt-react";
+import { msg, useGT, useMessages } from "gt-react";
 
 export interface ComposerVoiceButtonProps {
   readonly disabled?: boolean;
@@ -37,7 +37,7 @@ export interface ComposerVoiceButtonProps {
   };
 }
 
-const OPTIONS_HINT = "Right-click for options";
+const OPTIONS_HINT = msg("Right-click for options");
 
 export function ComposerVoiceButton({
   disabled,
@@ -45,6 +45,7 @@ export function ComposerVoiceButton({
   environmentSpeech,
 }: ComposerVoiceButtonProps) {
   const m = useMessages();
+  const gt = useGT();
   const [modelsOpen, setModelsOpen] = useState(false);
   const [optionsOpen, setOptionsOpen] = useState(false);
   const hintId = useId();
@@ -54,7 +55,7 @@ export function ComposerVoiceButton({
       variant="ghost"
       size="icon-sm"
       disabled={disabled}
-      aria-label="Record voice input"
+      aria-label={gt("Record voice input")}
       {...(environmentSpeech
         ? { "aria-haspopup": "menu" as const, "aria-describedby": hintId }
         : {})}
@@ -80,9 +81,9 @@ export function ComposerVoiceButton({
         </svg>
       </TooltipTrigger>
       <TooltipPopup>
-        Record voice input
+        {gt("Record voice input")}
         {environmentSpeech ? (
-          <span className="block text-muted-foreground">{OPTIONS_HINT}</span>
+          <span className="block text-muted-foreground">{m(OPTIONS_HINT)}</span>
         ) : null}
       </TooltipPopup>
     </Tooltip>
@@ -93,7 +94,7 @@ export function ComposerVoiceButton({
       <ContextMenu open={optionsOpen} onOpenChange={setOptionsOpen} disabled={disabled}>
         {tooltip}
         <span id={hintId} hidden>
-          Right-click or press Shift+F10 for options.
+          {gt("Right-click or press Shift+F10 for options.")}
         </span>
         <MenuPopup align="end" side="top">
           <MenuRadioGroup
@@ -106,14 +107,16 @@ export function ComposerVoiceButton({
                 closeOnClick
                 onClick={() => environmentSpeech.enable(destination.environmentId)}
               >
-                Transcribe on {destination.label} (sends audio)
+                {gt("Transcribe on {environment} (sends audio)", {
+                  environment: destination.label,
+                })}
               </MenuRadioItem>
             ))}
             {environmentSpeech.destinations.length === 0 ? (
-              <MenuItem disabled>No permitted environment connected</MenuItem>
+              <MenuItem disabled>{gt("No permitted environment connected")}</MenuItem>
             ) : null}
             <MenuRadioItem value="existing" closeOnClick onClick={environmentSpeech.disable}>
-              Use existing voice input
+              {gt("Use existing voice input")}
             </MenuRadioItem>
           </MenuRadioGroup>
           {environmentSpeech.streamingAvailable ? (
@@ -127,7 +130,7 @@ export function ComposerVoiceButton({
           ) : null}
           <MenuSeparator />
           <MenuItem disabled={!environmentSpeech.canManage} onClick={() => setModelsOpen(true)}>
-            Manage voice models
+            {gt("Manage voice models")}
           </MenuItem>
         </MenuPopup>
       </ContextMenu>

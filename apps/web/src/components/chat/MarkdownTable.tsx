@@ -1,5 +1,6 @@
 import { CheckIcon, CopyIcon } from "~/components/solar";
 import { use, useRef, type ComponentProps } from "react";
+import { useGT } from "gt-react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import {
@@ -27,6 +28,7 @@ const renderTablePng = (table: HTMLTableElement) =>
   import("./tablePng").then((module) => module.renderTablePng(table));
 
 export function MarkdownTable({ children, ...props }: ComponentProps<"table">) {
+  const gt = useGT();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onCard = use(MarkdownTableCopyOnCard);
   const {
@@ -38,7 +40,7 @@ export function MarkdownTable({ children, ...props }: ComponentProps<"table">) {
     onError: (cause, format) =>
       reportMarkdownActionFailure({ operation: "copy-table", format }, cause),
   });
-  const copyLabel = copied ? "Copied" : "Copy table";
+  const copyLabel = copied ? gt("Copied") : gt("Copy table");
   // Insecure origins (plain http over a LAN or tailnet) have no async clipboard for images.
   const canCopyPng =
     typeof ClipboardItem !== "undefined" && typeof navigator.clipboard?.write === "function";
@@ -96,10 +98,10 @@ export function MarkdownTable({ children, ...props }: ComponentProps<"table">) {
             <TooltipPopup side="top">{copyLabel}</TooltipPopup>
           </Tooltip>
           <MenuPopup align="end">
-            <MenuItem onClick={() => handleCopy("markdown")}>Copy as Markdown</MenuItem>
-            <MenuItem onClick={() => handleCopy("csv")}>Copy as CSV</MenuItem>
-            <MenuItem onClick={() => handleCopy("html")}>Copy as HTML</MenuItem>
-            {canCopyPng ? <MenuItem onClick={handleCopyPng}>Copy as PNG</MenuItem> : null}
+            <MenuItem onClick={() => handleCopy("markdown")}>{gt("Copy as Markdown")}</MenuItem>
+            <MenuItem onClick={() => handleCopy("csv")}>{gt("Copy as CSV")}</MenuItem>
+            <MenuItem onClick={() => handleCopy("html")}>{gt("Copy as HTML")}</MenuItem>
+            {canCopyPng ? <MenuItem onClick={handleCopyPng}>{gt("Copy as PNG")}</MenuItem> : null}
           </MenuPopup>
         </Menu>
       </div>
