@@ -1,5 +1,6 @@
 import type { OrchestrationV2PendingBackgroundTask } from "@goat/contracts";
 import { backgroundWorkHoldsCompletion } from "@goat/shared/orchestrationV2PendingBackgroundWork";
+import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -16,6 +17,7 @@ export function BackgroundWorkDetails({
 }: {
   readonly tasks: ReadonlyArray<OrchestrationV2PendingBackgroundTask>;
 }) {
+  const locale = useFormattingLocale();
   return (
     <Dialog>
       <DialogTrigger render={<Button size="xs" variant="ghost" />}>Details</DialogTrigger>
@@ -41,7 +43,7 @@ export function BackgroundWorkDetails({
                   <p className="text-xs text-muted-foreground">
                     Started{" "}
                     <time dateTime={task.startedAt}>
-                      {new Date(task.startedAt).toLocaleString()}
+                      {new Date(task.startedAt).toLocaleString(locale)}
                     </time>
                   </p>
                 ) : null}

@@ -6,6 +6,7 @@ import {
 } from "@goat/shared/filePreview";
 import { formatAttachmentSize } from "@goat/client-runtime/state/attachments";
 import { ChevronLeftIcon, ChevronRightIcon, FileIcon, FolderIcon } from "~/components/solar";
+import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import {
@@ -98,6 +99,7 @@ export default function BinaryViewer(props: {
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const workerRef = useRef<Worker | null>(null);
+  const locale = useFormattingLocale();
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const send = (request: BinaryWorkerRequest) => {
     setBusy(true);
@@ -226,7 +228,7 @@ export default function BinaryViewer(props: {
             {selectedPath ?? (folder || "Archive contents")}
           </span>
           <span className="shrink-0 text-muted-foreground">
-            {archive.entries.length.toLocaleString()} entries
+            {archive.entries.length.toLocaleString(locale)} entries
             {sizeBytes !== null ? ` · ${formatAttachmentSize(sizeBytes)}` : ""}
           </span>
         </div>
@@ -243,13 +245,13 @@ export default function BinaryViewer(props: {
               >
                 <SelectTrigger aria-label="Table" aria-disabled={busy} aria-busy={busy} size="xs">
                   <SelectValue>
-                    {table.name} ({table.count.toLocaleString()} rows)
+                    {table.name} ({table.count.toLocaleString(locale)} rows)
                   </SelectValue>
                 </SelectTrigger>
                 <SelectPopup>
                   {database.tables.map((item) => (
                     <SelectItem key={item.name} value={item.name}>
-                      {item.name} ({item.count.toLocaleString()} rows)
+                      {item.name} ({item.count.toLocaleString(locale)} rows)
                     </SelectItem>
                   ))}
                 </SelectPopup>
@@ -265,7 +267,7 @@ export default function BinaryViewer(props: {
             <span className="shrink-0 tabular-nums" aria-live="polite">
               {table.count === 0
                 ? "0 rows"
-                : `${page * SQLITE_PAGE_SIZE + 1}–${Math.min(table.count, (page + 1) * SQLITE_PAGE_SIZE)} of ${table.count.toLocaleString()}`}
+                : `${page * SQLITE_PAGE_SIZE + 1}–${Math.min(table.count, (page + 1) * SQLITE_PAGE_SIZE)} of ${table.count.toLocaleString(locale)}`}
             </span>
             <FileSurfaceAction
               label="Next rows"
@@ -279,7 +281,7 @@ export default function BinaryViewer(props: {
             className="border-b border-border/60 px-3 py-2 text-xs text-muted-foreground tabular-nums"
             role="status"
           >
-            {table.count.toLocaleString()} rows · {rows?.columns.length ?? "…"} columns
+            {table.count.toLocaleString(locale)} rows · {rows?.columns.length ?? "…"} columns
             {sizeBytes !== null ? ` · ${formatAttachmentSize(sizeBytes)}` : ""}
           </div>
           <FileSurfaceNotice>
