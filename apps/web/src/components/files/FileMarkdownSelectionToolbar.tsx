@@ -1,5 +1,6 @@
 import { COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS } from "@goat/contracts";
 import { resolvePathLinkTarget } from "@goat/shared/fileLinks";
+import { useGT } from "gt-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -46,6 +47,7 @@ function SelectionToolbar({
   relativePath,
   composerDraftTarget,
 }: SelectionToolbarProps & { composerDraftTarget: ComposerThreadTarget }) {
+  const gt = useGT();
   const [selection, setSelection] = useState<{
     text: string;
     start: number;
@@ -146,7 +148,7 @@ function SelectionToolbar({
       className="fixed z-50 max-w-[calc(100vw-1rem)]"
       style={{ left: selection.position.x, top: selection.position.y }}
       disabled={tooLong}
-      aria-label={tooLong ? "Selection is too long to quote" : "Add selection to chat"}
+      aria-label={tooLong ? gt("Selection is too long to quote") : gt("Add selection to chat")}
       onPointerDown={(event) => event.preventDefault()}
       onKeyDown={(event) => {
         event.stopPropagation();
@@ -160,13 +162,13 @@ function SelectionToolbar({
         useComposerDraftStore.getState().addReviewComment(composerDraftTarget, {
           id: randomUUID(),
           sectionId: "rendered-markdown-selection",
-          sectionTitle: "Rendered Markdown quote",
+          sectionTitle: gt("Rendered Markdown quote"),
           filePath: resolvePathLinkTarget(relativePath, cwd),
           // These are rendered-text offsets, never source lines or editor annotations.
           startIndex: selection.start,
           endIndex: selection.end,
-          rangeLabel: "Selected text",
-          text: "Quoted rendered Markdown (no source line numbers).",
+          rangeLabel: gt("Selected text"),
+          text: gt("Quoted rendered Markdown (no source line numbers)."),
           diff: selection.text,
           fenceLanguage: "text",
         });
@@ -176,7 +178,7 @@ function SelectionToolbar({
       }}
     >
       <QuoteIcon aria-hidden="true" className="size-3.5" />
-      {tooLong ? "Shorten selection" : "Add to chat"}
+      {tooLong ? gt("Shorten selection") : gt("Add to chat")}
     </Button>,
     viewport.ownerDocument.body,
   );

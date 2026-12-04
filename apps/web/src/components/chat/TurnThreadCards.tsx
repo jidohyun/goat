@@ -3,6 +3,7 @@ import type { EnvironmentThreadShell } from "@goat/client-runtime/state/models";
 import type { EnvironmentId, ThreadId } from "@goat/contracts";
 import { backgroundWorkHoldsCompletion } from "@goat/shared/orchestrationV2PendingBackgroundWork";
 import { RocketIcon, SendIcon } from "~/components/solar";
+import { msg, useGT, useMessages } from "gt-react";
 import { use, useId, useState } from "react";
 
 import { cn } from "../../lib/utils";
@@ -17,11 +18,11 @@ const VISIBLE_CARDS = 3;
 type CardStatus = "working" | "waiting" | "done" | "failed" | "idle";
 
 const STATUS: Record<CardStatus, { readonly label: string; readonly dot: string }> = {
-  working: { label: "Working", dot: "bg-info" },
-  waiting: { label: "Waiting", dot: "bg-warning" },
-  done: { label: "Done", dot: "bg-success" },
-  failed: { label: "Failed", dot: "bg-destructive" },
-  idle: { label: "Not started", dot: "bg-muted-foreground/50" },
+  working: { label: msg("Working"), dot: "bg-info" },
+  waiting: { label: msg("Waiting"), dot: "bg-warning" },
+  done: { label: msg("Done"), dot: "bg-success" },
+  failed: { label: msg("Failed"), dot: "bg-destructive" },
+  idle: { label: msg("Not started"), dot: "bg-muted-foreground/50" },
 };
 
 function cardStatus(shell: EnvironmentThreadShell): CardStatus {
@@ -53,6 +54,7 @@ export function TurnThreadCardsRow({
 }: {
   row: Extract<MessagesTimelineRow, { kind: "thread-cards" }>;
 }) {
+  const gt = useGT();
   const ctx = use(TimelineRowCtx);
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? row.targets : row.targets.slice(0, VISIBLE_CARDS);
@@ -70,7 +72,7 @@ export function TurnThreadCardsRow({
       {hidden > 0 ? (
         <div>
           <Button size="xs" variant="ghost" onClick={() => setShowAll(true)}>
-            +{hidden} more
+            {gt("+{count} more", { count: hidden })}
           </Button>
         </div>
       ) : null}
@@ -83,13 +85,15 @@ function TurnThreadCard(props: {
   readonly environmentId: EnvironmentId;
   readonly onOpen: (threadId: ThreadId) => void;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const { target } = props;
   // A thread on another machine has no proven connection here, so it is named but not opened.
   // Quiet: a card changes with its title and status, not with every streamed token.
   const shell = useQuietThreadShell(
     target.host === null ? scopeThreadRef(props.environmentId, target.threadId as ThreadId) : null,
   );
-  const title = shell?.title.trim() || target.title || "Another thread";
+  const title = shell?.title.trim() || target.title || gt("Another thread");
   const openable = shell !== null && shell.deletedAt === null;
   const status = shell === null ? null : cardStatus(shell);
   const Icon = target.via === "launch" ? RocketIcon : SendIcon;
@@ -97,16 +101,17 @@ function TurnThreadCard(props: {
   const detailId = useId();
   const detail =
     target.host !== null
-      ? `On ${target.host} · open it from that machine's GOAT`
+      ? gt("On {host} · open it from that machine's GOAT", { host: target.host })
       : shell === null
-        ? "Not available in this app"
+        ? gt("Not available in this app")
         : shell.deletedAt !== null
-          ? "Deleted"
+          ? gt("Deleted")
           : shell.source.latestAnswerExcerpt !== undefined
             ? shell.source.latestAnswerExcerpt
             : target.via === "launch"
-              ? "Started in this turn"
-              : "Messaged in this turn";
+              ? gt("Started in this turn")
+              : gt("Messaged in this turn");
+  const statusLabel = status === null ? null : m(STATUS[status].label);
   const content = (
     <>
       <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted/60">
@@ -121,7 +126,7 @@ function TurnThreadCard(props: {
       {status !== null ? (
         <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
           <span aria-hidden className={cn("size-1.5 rounded-full", STATUS[status].dot)} />
-          {STATUS[status].label}
+          {statusLabel}
         </span>
       ) : null}
     </>
@@ -131,7 +136,11 @@ function TurnThreadCard(props: {
   return openable ? (
     <button
       type="button"
-      aria-label={`Open ${title}${status === null ? "" : `, ${STATUS[status].label}`}`}
+      aria-label={
+        statusLabel === null
+          ? gt("Open {title}", { title })
+          : gt("Open {title}, {status}", { title, status: statusLabel })
+      }
       aria-describedby={detailId}
       onClick={() => props.onOpen(target.threadId as ThreadId)}
       className={cn(

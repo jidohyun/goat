@@ -1,4 +1,5 @@
 import type { EnvironmentId, ScopedThreadRef } from "@goat/contracts";
+import { useGT } from "gt-react";
 import { useState } from "react";
 
 import { useAssetUrlRefresh, useAssetUrlState } from "~/assets/assetUrls";
@@ -25,6 +26,7 @@ export function WorkspaceBrowserPreview(props: {
   readonly workspaceMutationId: string | null;
   readonly refreshRequestId: number;
 }) {
+  const gt = useGT();
   const pdf = isPdfPreviewFile(props.absolutePath);
   const [saving, setSaving] = useState(false);
   const resource = workspaceAssetResource({
@@ -56,7 +58,7 @@ export function WorkspaceBrowserPreview(props: {
   if (assetUrl._tag === "Failure") {
     return (
       <div className="flex min-h-0 flex-1 items-center justify-center px-6 text-center text-xs leading-relaxed text-destructive">
-        Unable to load file preview.
+        {gt("Unable to load file preview.")}
       </div>
     );
   }
@@ -76,15 +78,15 @@ export function WorkspaceBrowserPreview(props: {
         <div className={FILE_SURFACE_SUBHEADER_CLASS} data-glass-layer>
           <span className="min-w-0 flex-1" />
           <FileSurfaceAction
-            label={saving ? "Preparing file…" : "Save file"}
+            label={saving ? gt("Preparing file…") : gt("Save file")}
             disabled={saving}
             onPress={() => {
               setSaving(true);
               void (async () => {
                 const url = await refreshAssetUrl();
-                if (!url) throw new Error("Reconnect to the environment and try again.");
+                if (!url) throw new Error(gt("Reconnect to the environment and try again."));
                 const response = await fetch(url);
-                if (!response.ok) throw new Error("The file could not be loaded. Try again.");
+                if (!response.ok) throw new Error(gt("The file could not be loaded. Try again."));
                 const downloadUrl = URL.createObjectURL(await response.blob());
                 setTimeout(() => URL.revokeObjectURL(downloadUrl), 30_000);
                 const anchor = document.createElement("a");
@@ -95,8 +97,8 @@ export function WorkspaceBrowserPreview(props: {
                 .catch((cause: unknown) =>
                   toastManager.add({
                     type: "error",
-                    title: "Could not save file",
-                    description: cause instanceof Error ? cause.message : "Please try again.",
+                    title: gt("Could not save file"),
+                    description: cause instanceof Error ? cause.message : gt("Please try again."),
                   }),
                 )
                 .finally(() => setSaving(false));

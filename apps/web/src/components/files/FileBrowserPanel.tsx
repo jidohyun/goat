@@ -291,7 +291,6 @@ export default function FileBrowserPanel({
         selectedPaths.length > 1 && selectedPaths.includes(item.path)
           ? selectedPaths.map((path) => path.replace(/\/$/, ""))
           : [relativePath];
-      const plural = copyRows.length > 1 ? "s" : "";
       // The tree's outside-click handler would dismiss the app menu before click.
       context.close({ restoreFocus: !pointerIsFresh });
       // Native menus have no tooltips, so the label names the root relative paths start at.
@@ -305,17 +304,26 @@ export default function FileBrowserPanel({
               ? [
                   {
                     id: "copy-relative",
-                    label: `Copy relative path${plural} (from ${workspaceName})`,
+                    label:
+                      copyRows.length > 1
+                        ? gt("Copy relative paths (from {workspaceName})", { workspaceName })
+                        : gt("Copy relative path (from {workspaceName})", { workspaceName }),
                   },
                 ]
               : []),
-            { id: "copy-full", label: `Copy full path${plural}` },
-            { id: "copy-name", label: copyRows.length > 1 ? "Copy names" : "Copy name" },
+            {
+              id: "copy-full",
+              label: copyRows.length > 1 ? gt("Copy full paths") : gt("Copy full path"),
+            },
+            {
+              id: "copy-name",
+              label: copyRows.length > 1 ? gt("Copy names") : gt("Copy name"),
+            },
             ...(copyRows.length === 1 && item.kind === "file"
-              ? [{ id: "copy-contents", label: "Copy contents" }]
+              ? [{ id: "copy-contents", label: gt("Copy contents") }]
               : []),
-            { id: "copy-mention", label: "Copy mention" },
-            { id: "add-to-chat", label: "Add to chat" },
+            { id: "copy-mention", label: gt("Copy mention") },
+            { id: "add-to-chat", label: gt("Add to chat") },
           ],
           position,
         );
@@ -347,14 +355,14 @@ export default function FileBrowserPanel({
             await writeTextToClipboard(mention);
             toastManager.add({
               type: "success",
-              title: "Mention copied",
+              title: gt("Mention copied"),
               description: relativePath,
             });
           } catch (error) {
             toastManager.add({
               type: "error",
-              title: "Failed to copy mention",
-              description: error instanceof Error ? error.message : "An error occurred.",
+              title: gt("Failed to copy mention"),
+              description: error instanceof Error ? error.message : gt("An error occurred."),
             });
           }
           return;
@@ -364,8 +372,8 @@ export default function FileBrowserPanel({
           if (!composer) {
             toastManager.add({
               type: "error",
-              title: "Unable to add to chat",
-              description: "Open a chat for this project and try again.",
+              title: gt("Unable to add to chat"),
+              description: gt("Open a chat for this project and try again."),
             });
             return;
           }
@@ -373,8 +381,8 @@ export default function FileBrowserPanel({
           if (!inserted) {
             toastManager.add({
               type: "error",
-              title: "Unable to add to chat",
-              description: "The chat isn't ready to accept input right now.",
+              title: gt("Unable to add to chat"),
+              description: gt("The chat isn't ready to accept input right now."),
             });
           }
         }
@@ -423,7 +431,7 @@ export default function FileBrowserPanel({
       // Pierre calls this for the rows it renders, which is the only sign of what is on screen.
       revalidateDirectory(open ? path : path.slice(0, Math.max(0, path.lastIndexOf("/"))));
       return open && loadingDirectoriesRef.current.has(path)
-        ? { icon: "goat-tree-icon-loading", title: "Loading…" }
+        ? { icon: "goat-tree-icon-loading", title: gt("Loading…") }
         : null;
     },
     search: false,

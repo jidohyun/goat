@@ -25,6 +25,7 @@ import {
   isClaudeUltrathinkPrompt,
   normalizeModelSlug,
 } from "@goat/shared/model";
+import { msg, useGT, useMessages } from "gt-react";
 import { memo, useRef } from "react";
 import { Slider as SliderPrimitive } from "@base-ui/react/slider";
 import { BrainIcon, ChevronRightIcon, GaugeIcon } from "~/components/solar";
@@ -69,10 +70,10 @@ export function readPromptUltrathink(prompt: string): PromptUltrathink {
 }
 
 const SAVED_OPTION_LABELS: Readonly<Record<string, string>> = {
-  agent: "Agent",
-  effort: "Effort",
-  reasoningEffort: "Reasoning effort",
-  variant: "Reasoning",
+  agent: msg("Agent"),
+  effort: msg("Effort"),
+  reasoningEffort: msg("Reasoning effort"),
+  variant: msg("Reasoning"),
 };
 
 function savedOptionLabel(id: string): string {
@@ -117,9 +118,10 @@ type TraitsPersistence =
     };
 
 function DefaultBadge() {
+  const gt = useGT();
   return (
     <Badge variant="outline" size="sm" className="min-w-0">
-      Default
+      {gt("Default")}
     </Badge>
   );
 }
@@ -421,6 +423,8 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
   onOpenModelPicker: _onOpenModelPicker,
   ...persistence
 }: TraitsMenuContentProps & TraitsPersistence) {
+  const gt = useGT();
+  const m = useMessages();
   const {
     descriptors,
     selectDescriptors,
@@ -465,7 +469,7 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
               {index > 0 ? <MenuDivider /> : null}
               <MenuGroup>
                 <div className="px-2 pt-1.5 pb-1 font-medium text-muted-foreground text-xs">
-                  {descriptor.label}
+                  {m(descriptor.label)}
                 </div>
                 <div className="px-2 pb-1.5 text-muted-foreground/80 text-xs">{value}</div>
               </MenuGroup>
@@ -490,8 +494,9 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
               </div>
               {isSelectLocked(descriptor) ? (
                 <div className="px-2 pb-1.5 text-muted-foreground/80 text-xs">
-                  Your prompt contains &quot;ultrathink&quot; in the text. Remove it to change this
-                  option.
+                  {gt(
+                    'Your prompt contains "ultrathink" in the text. Remove it to change this option.',
+                  )}
                 </div>
               ) : null}
               <MenuRadioGroup
@@ -543,7 +548,7 @@ export const TraitsMenuContent = memo(function TraitsMenuContentImpl({
                 {(["on", "off"] as const).map((value) => (
                   <MenuRadioItem key={value} value={value} hideIndicator closeOnClick>
                     <span className="flex w-full min-w-0 items-center justify-between gap-3">
-                      <span>{value === "on" ? "On" : "Off"}</span>
+                      <span>{value === "on" ? gt("On") : gt("Off")}</span>
                     </span>
                   </MenuRadioItem>
                 ))}
@@ -744,6 +749,8 @@ function ComposerTraitsPicker({
   triggerClassName?: string;
   onOpenModelPicker?: () => void;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const composerFloatingLayerProps = useComposerMenuProps();
   const [open, setOpen] = useComposerMenuState(hidden || disabled);
   const sliderInputRef = useRef<HTMLInputElement>(null);
@@ -781,7 +788,7 @@ function ComposerTraitsPicker({
         render={
           <ComposerControl
             disabled={disabled}
-            aria-label={`Reasoning: ${triggerLabel}`}
+            aria-label={gt("Reasoning: {label}", { label: triggerLabel })}
             data-composer-shortcut="composer.effort"
             data-chat-composer-traits-trigger="true"
             size={size}
@@ -814,7 +821,7 @@ function ComposerTraitsPicker({
                 <button
                   type="button"
                   className="flex max-w-full cursor-pointer items-center gap-0.5 rounded-sm px-1 text-muted-foreground text-sm outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  aria-label={`Change model, current ${fullModelLabel}`}
+                  aria-label={gt("Change model, current {model}", { model: fullModelLabel })}
                   onClick={() => {
                     setOpen(false);
                     onOpenModelPicker();
@@ -878,8 +885,9 @@ function ComposerTraitsPicker({
           ) : null}
           {reasoningLocked ? (
             <div className="text-pretty text-muted-foreground text-xs">
-              Your prompt contains &quot;ultrathink&quot; in the text. Remove it to change{" "}
-              {reasoningDescriptor?.label.toLowerCase()}.
+              {gt('Your prompt contains "ultrathink" in the text. Remove it to change {label}.', {
+                label: reasoningDescriptor?.label.toLowerCase() ?? "",
+              })}
             </div>
           ) : null}
           {controller.modelIsUnavailable
@@ -895,7 +903,7 @@ function ComposerTraitsPicker({
                     key={descriptor.id}
                     className="flex items-center justify-between gap-3 text-xs"
                   >
-                    <span className="text-muted-foreground">{descriptor.label}</span>
+                    <span className="text-muted-foreground">{m(descriptor.label)}</span>
                     <span className="truncate text-foreground">{value}</span>
                   </div>
                 );
