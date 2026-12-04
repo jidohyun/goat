@@ -4342,6 +4342,16 @@ impl McpHost for Host {
         {
             return crate::core::plan_mode_read_only_error("thread.start (worktree)");
         }
+        // A caller's cwd as this host runs it (`~` expanded here, relative refused).
+        let requested_cwd = match args
+            .cwd
+            .as_deref()
+            .map(crate::worktree::wiring::requested_cwd)
+            .transpose()
+        {
+            Ok(cwd) => cwd,
+            Err(message) => return err(ErrorCode::InvalidRequest, "invalid_cwd", message),
+        };
         let selection = match child_selection(self, &parent_card, &args) {
             Ok(selection) => selection,
             Err(e) => return *e,
@@ -4393,7 +4403,7 @@ impl McpHost for Host {
             .title
             .clone()
             .unwrap_or_else(|| clamp_chars(args.task.lines().next().unwrap_or("Task").trim(), 80));
-        let child_cwd = match args.cwd.clone() {
+        let child_cwd = match requested_cwd {
             Some(explicit) => explicit,
             None => match crate::worktree::wiring::resolve_existing_thread_cwd(&parent) {
                 Ok(cwd) => cwd,

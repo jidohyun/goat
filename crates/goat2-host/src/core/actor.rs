@@ -4706,6 +4706,9 @@ impl Actor {
                     if host.is_shutting_down() {
                         approval_guards.clear();
                         Err("the host is shutting down".to_owned())
+                    } else if let Some(reason) = missing_working_folder(&spec.engine.cwd).await {
+                        approval_guards.clear();
+                        Err(reason)
                     } else {
                         let started = factory.start(spec).await.map_err(|e| start_failure(&e));
                         if started.is_err() {
@@ -8580,6 +8583,26 @@ fn start_failure(error: &crate::engine::EngineError) -> String {
     match error {
         crate::engine::EngineError::StartFailed(reason) => format!("engine start failed: {reason}"),
         other => format!("engine start failed: {other}"),
+    }
+}
+
+/// Why the run's working folder cannot hold an engine, checked before any driver spawns: a
+/// spawn whose chdir fails reports ENOENT under the program's name ("spawn codex: No such file
+/// or directory"), which reads as a missing provider binary. v1 names the folder instead
+/// (`spawnFailureMessage` CwdInaccessible, spawnFailure.ts:130-144). An empty cwd is the
+/// driver's own default.
+async fn missing_working_folder(cwd: &str) -> Option<String> {
+    if cwd.is_empty() {
+        return None;
+    }
+    match tokio::fs::metadata(cwd).await {
+        Ok(meta) if meta.is_dir() => None,
+        Ok(_) => Some(format!(
+            "engine start failed: the working folder {cwd} is not a folder on this machine"
+        )),
+        Err(error) => Some(format!(
+            "engine start failed: the working folder {cwd} cannot be used on this machine: {error}"
+        )),
     }
 }
 

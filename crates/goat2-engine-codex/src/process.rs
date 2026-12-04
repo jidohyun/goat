@@ -79,6 +79,27 @@ impl Launch {
         self
     }
 
+    /// What a failed spawn says after the program's name: a bare name found on no PATH entry
+    /// names the PATH that was searched (the provider's own PATH, this GOAT server's PATH, or
+    /// none), so a missing binary reads apart from a working folder or loader problem. Any
+    /// other error is said as is.
+    pub fn spawn_error_detail(&self, error: &io::Error) -> String {
+        let bare = self.program.components().count() == 1 && !self.program.is_absolute();
+        if error.kind() != io::ErrorKind::NotFound || !bare {
+            return error.to_string();
+        }
+        let searched = if self.env_set.iter().any(|(name, _)| name == "PATH") {
+            "the provider's PATH setting"
+        } else if self.child_path().is_none() {
+            "the default PATH /usr/bin:/bin"
+        } else {
+            "this GOAT server's PATH"
+        };
+        format!(
+            "not found on {searched}; set the provider's binary path to the program's full path ({error})"
+        )
+    }
+
     /// The `PATH` the child will see: `env_set`'s, else the inherited one unless it is removed
     /// (None: no `PATH`, which `execvp` searches as `/usr/bin:/bin`).
     fn child_path(&self) -> Option<OsString> {
@@ -911,5 +932,40 @@ mod spawn_safety_tests {
         let got = unsafe { libc::getpriority(libc::PRIO_PROCESS, child.pid() as libc::id_t) };
         child.terminate_group().await;
         assert_eq!(got, expected);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod spawn_error_detail_tests {
+    use super::*;
+
+    // goat2_engine_spawn_path: a bare program found on no PATH entry says which PATH was
+    // searched; a program named by path keeps the OS error as is.
+    #[tokio::test]
+    async fn a_missing_bare_program_names_the_path_it_searched() {
+        let empty = std::env::temp_dir().join(format!(
+            "goat2-spawn-detail-codex-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&empty).unwrap();
+        let mut own_path = Launch::new("goat2-missing-agent");
+        own_path
+            .env_set
+            .push(("PATH".into(), empty.clone().into_os_string()));
+        let error = ChildProcess::spawn(&own_path)
+            .err()
+            .expect("nothing to spawn");
+        let detail = own_path.spawn_error_detail(&error);
+        assert!(
+            detail.starts_with("not found on the provider's PATH setting; set the provider's binary path"),
+            "{detail}"
+        );
+        let inherited = Launch::new("goat2-missing-agent");
+        let detail = inherited.spawn_error_detail(&error);
+        assert!(detail.starts_with("not found on this GOAT server's PATH;"), "{detail}");
+        let named = Launch::new(empty.join("goat2-missing-agent"));
+        let error = ChildProcess::spawn(&named).err().expect("nothing to spawn");
+        assert_eq!(named.spawn_error_detail(&error), error.to_string());
+        std::fs::remove_dir_all(&empty).unwrap();
     }
 }

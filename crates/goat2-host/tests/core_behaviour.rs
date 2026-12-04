@@ -8300,6 +8300,97 @@ async fn a_failed_engine_start_records_its_reason_once() {
     assert_eq!(reason, "engine start failed: transport down");
 }
 
+/// A StartThread with the given cwd (otherwise as [start_user_thread]).
+async fn start_thread_in(
+    t: &T,
+    key: &str,
+    cwd: &str,
+    text: Option<&str>,
+) -> Result<ThreadId, goat2_host::api::CommandError> {
+    let value = t
+        .host
+        .command(ClientFrame::StartThread {
+            context_records: None,
+            interaction_mode: None,
+            attachments: None,
+            machine: None,
+            req_id: format!("r-{key}"),
+            client_request_id: key.into(),
+            kind: ThreadKind::User,
+            title: Some(key.into()),
+            bot_id: None,
+            parent: None,
+            side_chat_of: None,
+            model_selection: Some(selection()),
+            runtime_mode: None,
+            cwd: Some(cwd.into()),
+            text: text.map(str::to_owned),
+            mode: None,
+            workspace_strategy: None,
+            project_id: None,
+        })
+        .await?;
+    Ok(value.thread_id.unwrap())
+}
+
+// goat2_engine_spawn_path: a cwd written with ~ is this host's home (v1 expandHomePath); stored
+// literally, the engine spawn's chdir failed as "spawn codex: No such file or directory".
+#[tokio::test]
+async fn a_start_cwd_with_tilde_runs_in_this_hosts_home() {
+    let t = setup(manual()).await;
+    let id = start_thread_in(&t, "tilde-cwd", "~/Developer/goat2_review", None)
+        .await
+        .unwrap();
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .expect("a home folder");
+    let expected = std::path::Path::new(&home).join("Developer/goat2_review");
+    let card = t.host.store().card(&id).unwrap();
+    assert_eq!(card.engine.cwd, expected.to_str().unwrap());
+    assert_eq!(card.resolved_cwd(), expected.to_str().unwrap());
+
+    let refused = start_thread_in(&t, "relative-cwd", "relative/repo", None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason, "invalid_request", "{}", refused.message);
+    assert!(refused.message.contains("absolute"), "{}", refused.message);
+}
+
+// goat2_engine_spawn_path: a run whose working folder is gone fails naming the folder before any
+// engine is launched (v1 spawnFailureMessage CwdInaccessible), never as a missing program.
+#[tokio::test]
+async fn a_run_whose_working_folder_is_missing_fails_naming_the_folder() {
+    let t = setup(manual()).await;
+    let scratch = tempfile::tempdir().unwrap();
+    let missing = scratch.path().join("gone");
+    let missing = missing.to_str().unwrap().to_owned();
+    let id = start_thread_in(&t, "missing-folder", &missing, Some("hi"))
+        .await
+        .unwrap();
+    eventually("the run finished", || count(&t, &id, "run.finished") == 1).await;
+    let reason = events(&t, &id)
+        .into_iter()
+        .find_map(|e| match e {
+            LogEvent::RunFinished(f) => f.reason,
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        reason.starts_with(&format!(
+            "engine start failed: the working folder {missing} cannot be used on this machine"
+        )),
+        "{reason}"
+    );
+    assert!(
+        !t.fake
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::Start { thread_id, .. } if thread_id == &id)),
+        "no engine launched"
+    );
+}
+
 #[tokio::test]
 async fn an_mcp_call_right_after_the_engine_starts_its_turn_is_accepted() {
     // The engine starts its turn and the agent calls GOAT at once, while start_turn has not
