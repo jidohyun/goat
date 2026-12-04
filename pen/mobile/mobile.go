@@ -269,6 +269,9 @@ func (n *Node) paths() (direct, relayURLs []string) {
 // NodeID is the node's id.
 func (n *Node) NodeID() string { return n.nodeID }
 
+// NoisePub is the node's Noise public key, base64url without padding: the key a Dial checks the node against.
+func (n *Node) NoisePub() string { return ident.B64.EncodeToString(n.noisePub) }
+
 // Pair runs a service-pair handshake with node for service, with the service invite's secret (the 32 bytes the
 // program put in the QR code), over all the node's relays at once (contract "Service invites"). The returned stream
 // is the pairing session; show its Code beside the program's before trusting it.
@@ -523,6 +526,20 @@ func (s *Stream) endOut(fin bool) {
 
 // Path returns "direct" when a direct LAN/overlay candidate won the race, or the winning relay URL.
 func (s *Stream) Path() string { return s.path }
+
+// Ended reports whether the program's output has ended: its FIN arrived, or the session closed or broke. A caller that
+// keeps an idle stream for another request checks it first; bytes queued before the end may still be unread.
+func (s *Stream) Ended() bool {
+	select {
+	case <-s.ended:
+		return true
+	default:
+		return false
+	}
+}
+
+// Unread reports whether the program sent bytes that Recv has not returned yet.
+func (s *Stream) Unread() bool { return len(s.out) > 0 }
 
 // Code is a pairing's six-digit code ("" for a Dial).
 func (s *Stream) Code() string { return s.code }
