@@ -29,7 +29,14 @@ pub struct ControlStream {
     /// A handle to the connection kept to shut it down when the caller drops the stream.
     socket: Socket,
     /// Bridge threads still running for this connection.
+    #[cfg(test)]
     threads: Arc<AtomicUsize>,
+}
+
+impl std::fmt::Debug for ControlStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlStream").finish_non_exhaustive()
+    }
 }
 
 impl ControlStream {
@@ -151,6 +158,7 @@ fn bridge(socket: Socket) -> std::io::Result<ControlStream> {
     Ok(ControlStream {
         inner: caller,
         socket,
+        #[cfg(test)]
         threads,
     })
 }
