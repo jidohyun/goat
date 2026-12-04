@@ -2196,7 +2196,12 @@ impl Actor {
             return;
         };
         let settings = dispatch.settings.clone();
-        let turn = format!("goat-goal-{}", dispatch.attempt);
+        let input_id = &dispatch
+            .inputs
+            .first()
+            .expect("goal command input")
+            .input_id;
+        let turn = format!("goal:{input_id}");
         if let Some(run_id) = settings.run_id.clone() {
             self.emit(EngineEvent::TurnStarted {
                 run_id,
@@ -2207,7 +2212,7 @@ impl Actor {
             });
         }
         let now = goat2_engine_api::now_rfc3339();
-        let item_id = format!("{turn}-message");
+        let item_id = format!("goal-message:{input_id}");
         self.emit(EngineEvent::ItemCompleted {
             turn_id: turn.clone(),
             locator: None,

@@ -3905,6 +3905,87 @@ async fn goal_show_returns_a_completed_message_without_starting_a_native_turn() 
 }
 
 #[tokio::test]
+async fn synthetic_goal_ids_follow_input_across_sessions_and_attempts() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let prefix = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    let mut first_entries = prefix.clone();
+    for id in [3, 4] {
+        first_entries.push(expect(
+            json!({"id": id, "method": "thread/goal/get", "params": {"threadId": thread}}),
+        ));
+        first_entries.push(emit(json!({"id": id, "result": {"goal": null}})));
+    }
+    let mut first = start(
+        &synthetic("goal-ids-first", first_entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let approval = settings(RuntimeMode::ApprovalRequired);
+    let first_turn = accepted(
+        first
+            .session
+            .start_turn(input("input-one", "/goal"), &approval)
+            .await,
+    );
+    let first_events = until(&mut first, is_finished).await;
+    let first_item = first_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ItemCompleted { item, .. } => Some(item.id.to_string()),
+            _ => None,
+        })
+        .unwrap();
+    let second_turn = accepted(
+        first
+            .session
+            .start_turn(input("input-two", "/goal"), &approval)
+            .await,
+    );
+    let second_events = until(&mut first, is_finished).await;
+    let second_item = second_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ItemCompleted { item, .. } => Some(item.id.to_string()),
+            _ => None,
+        })
+        .unwrap();
+    finish(first).await;
+    let mut next_entries = prefix;
+    next_entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    next_entries.push(emit(json!({"id": 3, "result": {"goal": null}})));
+    let mut next = start(
+        &synthetic("goal-ids-restart", next_entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let restarted_turn = accepted(
+        next.session
+            .start_turn(input("input-two", "/goal"), &approval)
+            .await,
+    );
+    let restarted_events = until(&mut next, is_finished).await;
+    let restarted_item = restarted_events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::ItemCompleted { item, .. } => Some(item.id.to_string()),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(first_turn, restarted_turn);
+    assert_ne!(first_item, restarted_item);
+    assert_eq!(second_turn, restarted_turn);
+    assert_eq!(second_item, restarted_item);
+    finish(next).await;
+}
+
+#[tokio::test]
 async fn goal_show_rejects_a_malformed_goal_read() {
     let recording = load("codex-0.167.0/basic.json");
     let thread = recorded_thread(&recording);
