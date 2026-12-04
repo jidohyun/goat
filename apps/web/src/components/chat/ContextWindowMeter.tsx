@@ -1,4 +1,4 @@
-import { useGT } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import { Button } from "../ui/button";
 import { cn } from "~/lib/utils";
 import { type ContextWindowSnapshot, formatContextWindowTokens } from "~/lib/contextWindow";
@@ -31,6 +31,7 @@ export function ContextWindowMeter(props: {
   compactDisabledReason?: string | null | undefined;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const { usage, modelDisplayName, onCompact, compactDisabled, compactDisabledReason } = props;
   const unreportedMessage = props.unreportedMessage ?? gt("No usage reported yet");
   const usedPercentage = formatPercentage(usage?.usedPercentage ?? null);
@@ -156,7 +157,9 @@ export function ContextWindowMeter(props: {
           ) : null}
           {usage?.compactsAutomatically ? (
             <div className="mt-1 text-pretty text-secondary-label text-2xs font-medium">
-              {formatContextWindowCompactionMessage(modelDisplayName, usage.autoCompactThreshold)}
+              {m(
+                formatContextWindowCompactionMessage(modelDisplayName, usage.autoCompactThreshold),
+              )}
             </div>
           ) : null}
           {onCompact ? (
