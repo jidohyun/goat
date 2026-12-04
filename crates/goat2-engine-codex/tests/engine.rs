@@ -3992,6 +3992,67 @@ async fn goal_resume_without_a_goal_reports_none() {
 }
 
 #[tokio::test]
+async fn goal_resume_starts_a_configured_turn_before_activation() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let turn = recorded_turn(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    let goal = json!({"threadId": thread, "objective": "keep going", "status": "paused", "tokenBudget": null, "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": 1, "updatedAt": 1});
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 3, "result": {"goal": goal}})));
+    let mut basic = entries_until(
+        &recording,
+        |e| matches!(e, Entry::EmitInbound { frame, .. } if frame.get("id") == Some(&json!(4))),
+    );
+    basic.retain(|e| match e {
+        Entry::ExpectOutbound { frame, .. } | Entry::EmitInbound { frame, .. } => frame
+            .get("id")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id == 3 || id == 4),
+        _ => false,
+    });
+    for entry in &mut basic {
+        match entry {
+            Entry::ExpectOutbound { frame, .. } | Entry::EmitInbound { frame, .. } => {
+                frame["id"] = json!(frame["id"].as_u64().unwrap() + 1);
+                if frame["method"] == "turn/start" {
+                    frame["params"]["input"] = json!([]);
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    entries.extend(basic);
+    entries.push(expect(json!({"id": 6, "method": "thread/goal/set", "params": {"threadId": thread, "status": "active"}})));
+    entries.push(emit(
+        json!({"id": 6, "result": {"goal": {"status": "active"}}}),
+    ));
+    entries.push(goal_updated(&thread, "complete"));
+    entries.push(thread_idle(&thread));
+    entries.push(turn_completed(&thread, &turn, "completed"));
+    let mut h = start(
+        &synthetic("resume-goal", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let actual = accepted(
+        h.session
+            .start_turn(
+                input("goat-input-1", "/goal resume"),
+                &settings(RuntimeMode::ApprovalRequired),
+            )
+            .await,
+    );
+    assert_eq!(actual, turn);
+    until(&mut h, is_finished).await;
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_set_starts_a_configured_turn_then_activates_and_holds_it() {
     let recording = load("codex-0.167.0/basic.json");
     let thread = recorded_thread(&recording);
