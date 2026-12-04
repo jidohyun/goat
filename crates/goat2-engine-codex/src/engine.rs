@@ -4177,6 +4177,16 @@ impl Actor {
                         });
                         return;
                     }
+                    // v1 CodexTurnStartGuard.ts:105-127 prepare(threadId, false): goal starts
+                    // cannot mutate the goal while a turn GOAT does not own is running.
+                    if matches!(command, GoalControl::SetPaused | GoalControl::Resume)
+                        && (self.thread_active || self.native_running.is_some() || self.resume_busy)
+                    {
+                        self.finish_dispatch(TurnStartResult::RefusedUnowned {
+                            reason: "Codex is running a turn GOAT did not start, so the goal was not changed. Try again when that turn ends.".into(),
+                        });
+                        return;
+                    }
                     if matches!(command, GoalControl::Show) {
                         let text = if goal.is_null() {
                             "No goal is set.".into()

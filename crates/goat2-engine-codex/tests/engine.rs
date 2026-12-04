@@ -3992,6 +3992,37 @@ async fn goal_resume_without_a_goal_reports_none() {
 }
 
 #[tokio::test]
+async fn goal_set_does_not_mutate_while_an_unowned_turn_runs() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.extend(foreign_started(&thread, "foreign-turn"));
+    entries.push(marker(1));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 3, "result": {"goal": null}})));
+    let mut h = start(
+        &synthetic("goal-busy", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    until_marker(&mut h).await;
+    assert!(matches!(
+        h.session
+            .start_turn(
+                input("goal-input", "/goal keep going"),
+                &settings(RuntimeMode::ApprovalRequired)
+            )
+            .await,
+        TurnStartResult::RefusedUnowned { .. }
+    ));
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_resume_starts_a_configured_turn_before_activation() {
     let recording = load("codex-0.167.0/basic.json");
     let thread = recorded_thread(&recording);
