@@ -2006,6 +2006,19 @@ impl Actor {
             });
             return;
         }
+        if inputs.len() == 1
+            && inputs[0].attachments.is_empty()
+            && let Some(command) = goat2_engine_api::codex_goal_command(&inputs[0].text)
+            && matches!(
+                command,
+                goat2_engine_api::CodexGoalCommand::Show
+                    | goat2_engine_api::CodexGoalCommand::Pause
+                    | goat2_engine_api::CodexGoalCommand::Clear
+            )
+        {
+            self.goal_control(command, settings, reply).await;
+            return;
+        }
         let input = match attachments::codex_input(
             &self.spec_thread,
             &inputs,
@@ -2052,6 +2065,113 @@ impl Actor {
             },
         });
         self.advance_dispatch().await;
+    }
+
+    async fn goal_control(
+        &mut self,
+        command: goat2_engine_api::CodexGoalCommand<'_>,
+        settings: TurnSettings,
+        reply: oneshot::Sender<TurnStartResult>,
+    ) {
+        use goat2_engine_api::CodexGoalCommand;
+        let params = json!({"threadId": self.codex_thread});
+        let result = async {
+            let current = self.conn.request_value("thread/goal/get", &params).await?;
+            let goal = current.get("goal").filter(|v| !v.is_null());
+            let answer = match command {
+                CodexGoalCommand::Show => match goal {
+                    None => "No goal is set.".to_owned(),
+                    Some(goal) => format!(
+                        "Goal {}: {}",
+                        goal["status"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .replace('_', " "),
+                        goal["objective"].as_str().unwrap_or("")
+                    ),
+                },
+                CodexGoalCommand::Clear => {
+                    let result = self
+                        .conn
+                        .request_value("thread/goal/clear", &params)
+                        .await?;
+                    self.goal_active = false;
+                    if result.get("cleared").and_then(Value::as_bool) == Some(true) {
+                        "Goal cleared."
+                    } else {
+                        "No goal is set."
+                    }
+                    .to_owned()
+                }
+                CodexGoalCommand::Pause if goal.is_some() => {
+                    self.conn
+                        .request_value(
+                            "thread/goal/set",
+                            &json!({"threadId": self.codex_thread, "status": "paused"}),
+                        )
+                        .await?;
+                    self.goal_active = false;
+                    "Goal paused.".to_owned()
+                }
+                _ => "No goal is set.".to_owned(),
+            };
+            Ok::<_, CallError>(answer)
+        }
+        .await;
+        let text = match result {
+            Ok(text) => text,
+            Err(error) => {
+                let _ = reply.send(TurnStartResult::Declined {
+                    reason: format!("Goal command failed: {error}"),
+                });
+                return;
+            }
+        };
+        self.next_attempt += 1;
+        let turn = format!("goat-goal-{}", self.next_attempt);
+        if let Some(run_id) = settings.run_id.clone() {
+            self.emit(EngineEvent::TurnStarted {
+                run_id,
+                turn: EngineTurnRef {
+                    driver: EngineDriver::Codex,
+                    id: turn.clone(),
+                },
+            });
+        }
+        let now = goat2_engine_api::now_rfc3339();
+        let item_id = format!("{turn}-message");
+        self.emit(EngineEvent::ItemCompleted {
+            turn_id: turn.clone(),
+            locator: None,
+            item: Box::new(TurnItem {
+                id: ItemId::new(&item_id),
+                thread_id: self.spec_thread.clone(),
+                run_id: settings.run_id,
+                provider_thread_id: Some(self.codex_thread.clone()),
+                provider_turn_id: None,
+                native_item_ref: None,
+                parent_item_id: None,
+                ordinal: 0,
+                status: TurnItemStatus::Completed,
+                title: None,
+                started_at: Some(now.clone()),
+                completed_at: Some(now.clone()),
+                updated_at: now,
+                body: TurnItemBody::AssistantMessage {
+                    phase: None,
+                    delivery: None,
+                    message_id: goat2_contracts::MessageId::new(&item_id),
+                    text,
+                    attachments: None,
+                    streaming: false,
+                },
+            }),
+        });
+        self.emit(EngineEvent::TurnFinished {
+            turn_id: turn.clone(),
+            outcome: TurnOutcome::Done,
+        });
+        let _ = reply.send(TurnStartResult::Accepted { turn_id: turn });
     }
 
     /// v1 CodexTurnStartGuard.ts:77-105 classify + 113-172 dispatch, for a start (not a steer).

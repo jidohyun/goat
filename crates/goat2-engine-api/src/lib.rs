@@ -45,6 +45,32 @@ pub fn codex_compact_arguments(text: &str) -> Option<&str> {
     Some(rest.trim_matches([' ', '\n', '\t', '\r']))
 }
 
+/// An attachment-free Codex goal command (GOAT 1 goalCommand.ts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexGoalCommand<'a> {
+    Show,
+    Clear,
+    Pause,
+    Resume,
+    Set(&'a str),
+}
+
+pub fn codex_goal_command(text: &str) -> Option<CodexGoalCommand<'_>> {
+    let text = text.trim();
+    let rest = text.strip_prefix("/goal")?;
+    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let arg = rest.trim();
+    Some(match arg.to_lowercase().as_str() {
+        "" | "edit" => CodexGoalCommand::Show,
+        "clear" => CodexGoalCommand::Clear,
+        "pause" => CodexGoalCommand::Pause,
+        "resume" => CodexGoalCommand::Resume,
+        _ => CodexGoalCommand::Set(arg),
+    })
+}
+
 #[cfg(test)]
 mod compact_command_tests {
     use super::codex_compact_arguments;

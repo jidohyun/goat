@@ -3853,7 +3853,9 @@ async fn goal_show_returns_a_completed_message_without_starting_a_native_turn() 
         let recording = load("codex-0.167.0/basic.json");
         let thread = recorded_thread(&recording);
         let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
-        entries.push(expect(json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}})));
+        entries.push(expect(
+            json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+        ));
         let goal = if present {
             json!({"threadId": thread, "objective": "keep going", "status": "paused", "tokenBudget": null,
                 "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": 1, "updatedAt": 1})
@@ -3861,18 +3863,43 @@ async fn goal_show_returns_a_completed_message_without_starting_a_native_turn() 
             Value::Null
         };
         entries.push(emit(json!({"id": 3, "result": {"goal": goal}})));
-        let mut h = start(&synthetic("goal-show", entries), RuntimeMode::ApprovalRequired, None, |_| {}).await;
-        let turn = accepted(h.session.start_turn(input("goal-input", "/goal"), &settings(RuntimeMode::ApprovalRequired)).await);
+        let mut h = start(
+            &synthetic("goal-show", entries),
+            RuntimeMode::ApprovalRequired,
+            None,
+            |_| {},
+        )
+        .await;
+        let turn = accepted(
+            h.session
+                .start_turn(
+                    input("goal-input", "/goal"),
+                    &settings(RuntimeMode::ApprovalRequired),
+                )
+                .await,
+        );
         let events = until(&mut h, is_finished).await;
-        let messages: Vec<_> = events.iter().filter_map(|e| match e {
-            EngineEvent::ItemCompleted { item, .. } => match &item.body {
-                TurnItemBody::AssistantMessage { text, .. } => Some(text.as_str()),
+        let messages: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::ItemCompleted { item, .. } => match &item.body {
+                    TurnItemBody::AssistantMessage { text, .. } => Some(text.as_str()),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
-        }).collect();
-        assert_eq!(messages, [if present { "Goal paused: keep going" } else { "No goal is set." }]);
-        assert!(matches!(events.last(), Some(EngineEvent::TurnFinished { turn_id, outcome: TurnOutcome::Done }) if turn_id == &turn));
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [if present {
+                "Goal paused: keep going"
+            } else {
+                "No goal is set."
+            }]
+        );
+        assert!(
+            matches!(events.last(), Some(EngineEvent::TurnFinished { turn_id, outcome: TurnOutcome::Done }) if turn_id == &turn)
+        );
         finish(h).await;
     }
 }
@@ -3885,18 +3912,37 @@ async fn goal_pause_and_clear_use_goal_rpcs() {
         let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
         let goal = json!({"threadId": thread, "objective": "keep going", "status": "active", "tokenBudget": null,
             "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": 1, "updatedAt": 1});
-        entries.push(expect(json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}})));
+        entries.push(expect(
+            json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+        ));
         entries.push(emit(json!({"id": 3, "result": {"goal": goal}})));
         if command == "pause" {
             entries.extend(goal_pause(4, &thread));
         } else {
-            entries.push(expect(json!({"id": 4, "method": "thread/goal/clear", "params": {"threadId": thread}})));
+            entries.push(expect(
+                json!({"id": 4, "method": "thread/goal/clear", "params": {"threadId": thread}}),
+            ));
             entries.push(emit(json!({"id": 4, "result": {"cleared": true}})));
         }
-        let mut h = start(&synthetic("goal-control", entries), RuntimeMode::ApprovalRequired, None, |_| {}).await;
-        let turn = accepted(h.session.start_turn(input("goal-input", &format!("/goal {command}")), &settings(RuntimeMode::ApprovalRequired)).await);
+        let mut h = start(
+            &synthetic("goal-control", entries),
+            RuntimeMode::ApprovalRequired,
+            None,
+            |_| {},
+        )
+        .await;
+        let turn = accepted(
+            h.session
+                .start_turn(
+                    input("goal-input", &format!("/goal {command}")),
+                    &settings(RuntimeMode::ApprovalRequired),
+                )
+                .await,
+        );
         let events = until(&mut h, is_finished).await;
-        assert!(matches!(events.last(), Some(EngineEvent::TurnFinished { turn_id, outcome: TurnOutcome::Done }) if turn_id == &turn));
+        assert!(
+            matches!(events.last(), Some(EngineEvent::TurnFinished { turn_id, outcome: TurnOutcome::Done }) if turn_id == &turn)
+        );
         finish(h).await;
     }
 }
