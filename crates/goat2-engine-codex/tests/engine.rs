@@ -3933,6 +3933,36 @@ async fn goal_show_rejects_a_malformed_goal_read() {
 }
 
 #[tokio::test]
+async fn goal_show_rejects_an_unknown_status() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(
+        json!({"id": 3, "result": {"goal": {"objective": "keep going", "status": "invented"}}}),
+    ));
+    let h = start(
+        &synthetic("unknown-goal-status", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    assert!(matches!(
+        h.session
+            .start_turn(
+                input("goal-input", "/goal"),
+                &settings(RuntimeMode::ApprovalRequired)
+            )
+            .await,
+        TurnStartResult::Declined { .. }
+    ));
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_set_starts_a_configured_turn_then_activates_and_holds_it() {
     let recording = load("codex-0.167.0/basic.json");
     let thread = recorded_thread(&recording);

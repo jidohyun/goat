@@ -4046,8 +4046,17 @@ impl Actor {
                         return;
                     };
                     if !goal.is_null()
-                        && (goal.get("status").and_then(Value::as_str).is_none()
-                            || goal.get("objective").and_then(Value::as_str).is_none())
+                        && (!matches!(
+                            goal.get("status").and_then(Value::as_str),
+                            Some(
+                                "active"
+                                    | "paused"
+                                    | "blocked"
+                                    | "usageLimited"
+                                    | "budgetLimited"
+                                    | "complete"
+                            )
+                        ) || goal.get("objective").and_then(Value::as_str).is_none())
                     {
                         self.finish_dispatch(TurnStartResult::Declined {
                             reason: "Malformed goal read".into(),
@@ -4060,10 +4069,11 @@ impl Actor {
                         } else {
                             format!(
                                 "Goal {}: {}",
-                                goal["status"]
-                                    .as_str()
-                                    .expect("validated")
-                                    .replace('_', " "),
+                                match goal["status"].as_str().expect("validated") {
+                                    "usageLimited" => "usage limited",
+                                    "budgetLimited" => "budget limited",
+                                    status => status,
+                                },
                                 goal["objective"].as_str().expect("validated")
                             )
                         };
