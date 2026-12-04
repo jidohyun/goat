@@ -54,7 +54,7 @@ it("switches the notes page, search and empty-state actions together", async () 
       ["es", "Notas", "Buscar notas", "Aún no hay notas", "Nueva nota"],
       ["fr", "Notes", "Rechercher des notes", "Aucune note pour le moment", "Nouvelle note"],
       ["ja", "ノート", "ノートを検索", "まだノートがありません", "新規ノート"],
-      ["ko", "노트", "노트 검색", "아직 노트가 없습니다", "새 노트"],
+      ["ko", "노트", "노트 검색", "아직 노트가 없어요", "새 노트"],
       ["pt-BR", "Notas", "Pesquisar notas", "Ainda não há notas", "Nova nota"],
       ["ru", "Заметки", "Поиск по заметкам", "Заметок пока нет", "Новая заметка"],
       ["zh", "笔记", "搜索笔记", "暂无笔记", "新建笔记"],

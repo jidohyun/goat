@@ -271,10 +271,11 @@ async function mountImport(remote = false, korean = false) {
       ),
     ),
   );
-  await click("Continue");
-  await click("Continue");
-  await click("Continue");
-  expect(pageText()).toContain("Import your projects");
+  const next = korean ? "계속" : "Continue";
+  await click(next);
+  await click(next);
+  await click(next);
+  expect(pageText()).toContain(korean ? "프로젝트 가져오기" : "Import your projects");
   stack.move();
   return screen;
 }
@@ -491,10 +492,10 @@ it("translates skipped-thread reasons from the server", async () => {
     }),
   );
   await using _screen = await mountImport(false, true);
-  await click("Import 2 projects");
-  await vi.waitFor(() => expect(pageText()).toContain("Some history was not imported"));
+  await click("프로젝트 2개 가져오기");
+  await vi.waitFor(() => expect(pageText()).toContain("일부 기록을 가져오지 못했어요"));
   await click("Show details");
-  await vi.waitFor(() => expect(pageText()).toContain("가져오는 동안 대화 기록이 변경되었습니다."));
+  await vi.waitFor(() => expect(pageText()).toContain("가져오는 동안 대화 기록이 변경되었어요."));
   expect(pageText()).toContain("그 외 6개");
 });
 

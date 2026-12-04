@@ -432,7 +432,7 @@ it("switches the language of remote launch information and the original host", a
     es: "Sin conexión con esta aplicación. Conéctate por SSH como {host}.",
     fr: "Non connecté à cette application. Connectez-vous en SSH en tant que {host}.",
     ja: "このアプリに接続されていません。{host} として SSH 接続してください。",
-    ko: "이 앱에 연결되지 않았습니다. {host}(으)로 SSH에 연결하세요.",
+    ko: "이 앱에 연결되지 않았어요. {host}(으)로 SSH에 연결하세요.",
     "pt-BR": "Sem conexão com este aplicativo. Conecte-se por SSH como {host}.",
     ru: "Нет подключения к приложению. Подключитесь по SSH как {host}.",
     zh: "尚未连接到此应用。请通过 SSH 连接到 {host}。",
