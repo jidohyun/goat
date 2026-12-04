@@ -4288,6 +4288,41 @@ async fn goal_guard_refusal_after_preparing_paused_goal_has_unknown_outcome() {
 }
 
 #[tokio::test]
+async fn goal_does_not_adopt_a_turn_that_starts_during_paused_set() {
+    let (mut entries, thread) = prepared_goal_prefix();
+    let set_answer = entries.pop().unwrap();
+    entries.extend(foreign_started(&thread, "foreign-during-set"));
+    entries.push(set_answer);
+    entries.push(expect(
+        json!({"id": 5, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 5, "result": {"goal": null}})));
+    let mut h = start(
+        &synthetic("goal-foreign-during-set", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let approval = settings(RuntimeMode::ApprovalRequired);
+    let result = h
+        .session
+        .start_turn(input("first", "/goal new"), &approval)
+        .await;
+    assert!(
+        matches!(result, TurnStartResult::Unknown { .. }),
+        "{result:?}"
+    );
+    accepted(
+        h.session
+            .start_turn(input("second", "/goal"), &approval)
+            .await,
+    );
+    until(&mut h, is_finished).await;
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_process_exit_classifies_mutation_state() {
     for phase in ["read", "mutation", "after"] {
         let recording = load("codex-0.167.0/basic.json");

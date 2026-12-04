@@ -2335,6 +2335,11 @@ impl Actor {
                 *refused_steer = Some(turn);
                 recheck.get_or_insert_with(|| Instant::now() + self.options.foreign_turn_recheck);
             }
+            Some(_) if dispatch.activate_goal => {
+                self.finish_dispatch(TurnStartResult::RefusedUnowned {
+                    reason: "Codex is still running a turn; send /goal again when it ends.".into(),
+                });
+            }
             // v1 CodexTurnStartGuard.ts:139-213: an ordinary start onto a turn GOAT never owned is
             // sent into it as a steer, and the run adopts that turn.
             Some(turn) => {
