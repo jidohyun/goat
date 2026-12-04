@@ -1,0 +1,198 @@
+//! The control socket on Windows. Pen listens there on an AF_UNIX socket too
+//! (pen/internal/daemon/control.go:146-157) whose file's DACL admits only its user (state.RestrictFile,
+//! pen/internal/state/private_windows.go:24-60). tokio has no AF_UNIX stream on Windows, so a blocking socket2
+//! socket is connected and bridged to a [DuplexStream] by two threads, one per direction.
+
+use std::io::{Read as _, Write as _};
+use std::net::Shutdown;
+use std::path::Path;
+
+use socket2::{Domain, SockAddr, Socket, Type};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+
+/// Bytes in flight per direction between the socket and the stream the caller holds.
+const BRIDGE_BUFFER: usize = 64 * 1024;
+
+/// Connects to the AF_UNIX socket at `path` and returns the caller's end of the bridge.
+///
+/// When the caller's stream ends (it is dropped, or shut down for writing) the socket is half-closed, so the
+/// node reads EOF and ends what it held for this connection (a registration: CONTRACT "Registration"); when
+/// the node closes, the caller reads EOF.
+pub(super) async fn connect(path: &Path) -> std::io::Result<DuplexStream> {
+    let path = path.to_owned();
+    let socket = tokio::task::spawn_blocking(move || -> std::io::Result<Socket> {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.connect(&SockAddr::unix(&path)?)?;
+        Ok(socket)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    bridge(socket)
+}
+
+fn bridge(socket: Socket) -> std::io::Result<DuplexStream> {
+    let rt = tokio::runtime::Handle::current();
+    let (caller, ours) = tokio::io::duplex(BRIDGE_BUFFER);
+    let (mut from_caller, mut to_caller) = tokio::io::split(ours);
+    let mut from_node = socket.try_clone()?;
+    let mut to_node = socket;
+    let rt_in = rt.clone();
+    std::thread::Builder::new()
+        .name("goat2-pen-control-in".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; BRIDGE_BUFFER];
+            loop {
+                match from_node.read(&mut buf) {
+                    // the node closed (or the socket failed): the caller reads EOF
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if rt_in.block_on(to_caller.write_all(&buf[..n])).is_err() {
+                            // the caller is gone: close, so the node drops what it holds for us
+                            let _ = from_node.shutdown(Shutdown::Both);
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = rt_in.block_on(to_caller.shutdown());
+        })?;
+    std::thread::Builder::new()
+        .name("goat2-pen-control-out".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; BRIDGE_BUFFER];
+            loop {
+                match rt.block_on(from_caller.read(&mut buf)) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if to_node.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            // The node reads EOF and closes, which ends the other thread.
+            let _ = to_node.shutdown(Shutdown::Write);
+        })?;
+    Ok(caller)
+}
+
+/// Pen's state.OwnerOnly (pen/internal/state/private_windows.go:62-94): the file's DACL has at least one ACE and
+/// every ACE allows this process's user and nobody else. A missing DACL grants everyone everything. Unix relies
+/// on the node folder's mode instead; on Windows the check keeps the host from handing a service key to a socket
+/// another account made or can reach.
+pub(super) fn owner_only(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
+        PSECURITY_DESCRIPTOR,
+    };
+    /// ACCESS_ALLOWED_ACE_TYPE (winnt.h).
+    const ACCESS_ALLOWED: u8 = 0;
+
+    let user = TokenUser::current()?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: wide is NUL-terminated; the out pointers are valid; sd is freed below with LocalFree, which
+    // also frees dacl (it points into sd).
+    let err = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if err != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(err as i32));
+    }
+    let verdict = (|| {
+        if dacl.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: dacl is a valid ACL inside sd, which lives until LocalFree below.
+        let count = unsafe { (*dacl).AceCount };
+        for i in 0..u32::from(count) {
+            let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: i < AceCount; GetAce points ace into the ACL.
+            if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: every ACE starts with an ACE_HEADER; an ACCESS_ALLOWED one is an ACCESS_ALLOWED_ACE whose
+            // SID starts at SidStart.
+            let allowed_user = unsafe {
+                (*ace.cast::<ACE_HEADER>()).AceType == ACCESS_ALLOWED
+                    && EqualSid(
+                        (&raw mut (*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart).cast(),
+                        user.sid(),
+                    ) != 0
+            };
+            if !allowed_user {
+                return Ok(false);
+            }
+        }
+        Ok(count > 0)
+    })();
+    // SAFETY: sd was allocated by GetNamedSecurityInfoW for this call.
+    unsafe { LocalFree(sd) };
+    verdict
+}
+
+/// This process's TOKEN_USER, kept in an 8-byte aligned buffer.
+struct TokenUser {
+    buf: Vec<u64>,
+}
+
+impl TokenUser {
+    fn current() -> std::io::Result<TokenUser> {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_QUERY, TokenUser as TokenUserClass,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token: HANDLE = std::ptr::null_mut();
+        // SAFETY: the pseudo handle of the current process needs no closing; token is closed below.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut len = 0u32;
+        // SAFETY: a size query with no buffer; it fails with ERROR_INSUFFICIENT_BUFFER and sets len.
+        unsafe { GetTokenInformation(token, TokenUserClass, std::ptr::null_mut(), 0, &mut len) };
+        let mut buf = vec![0u64; (len as usize).div_ceil(8).max(1)];
+        // SAFETY: buf holds at least len bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUserClass,
+                buf.as_mut_ptr().cast(),
+                len,
+                &mut len,
+            )
+        };
+        let err = std::io::Error::last_os_error();
+        // SAFETY: token came from OpenProcessToken above.
+        unsafe { CloseHandle(token) };
+        if ok == 0 {
+            return Err(err);
+        }
+        Ok(TokenUser { buf })
+    }
+
+    fn sid(&self) -> windows_sys::Win32::Security::PSID {
+        // SAFETY: buf holds the TOKEN_USER GetTokenInformation wrote; its SID points into buf.
+        unsafe {
+            (*self
+                .buf
+                .as_ptr()
+                .cast::<windows_sys::Win32::Security::TOKEN_USER>())
+            .User
+            .Sid
+        }
+    }
+}

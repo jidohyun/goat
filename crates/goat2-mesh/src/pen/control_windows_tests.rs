@@ -16,8 +16,7 @@ struct NodeDir {
 
 impl NodeDir {
     fn new(tag: &str) -> NodeDir {
-        let dir =
-            std::env::temp_dir().join(format!("goat2-mesh-ctl-{tag}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("goat2-mesh-ctl-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("channel"), "release\n").unwrap();
@@ -62,7 +61,10 @@ fn restrict_to_user(path: &Path) {
     // SAFETY: every pointer handed to the calls below points into a live buffer sized as the call asks.
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
-        assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token), 0);
+        assert_ne!(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token),
+            0
+        );
         let mut len = 0u32;
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
         let mut user = vec![0u64; (len as usize).div_ceil(8)];
@@ -73,11 +75,15 @@ fn restrict_to_user(path: &Path) {
         CloseHandle(token);
         let sid = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
         let ace = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>();
-        let acl_len = (std::mem::size_of::<ACL>() + ace + GetLengthSid(sid) as usize).next_multiple_of(4);
+        let acl_len =
+            (std::mem::size_of::<ACL>() + ace + GetLengthSid(sid) as usize).next_multiple_of(4);
         let mut acl_buf = vec![0u64; acl_len.div_ceil(8)];
         let acl = acl_buf.as_mut_ptr().cast::<ACL>();
         assert_ne!(InitializeAcl(acl, acl_len as u32, ACL_REVISION), 0);
-        assert_ne!(AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, sid), 0);
+        assert_ne!(
+            AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, sid),
+            0
+        );
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let err = SetNamedSecurityInfoW(
             wide.as_ptr(),
@@ -98,7 +104,8 @@ fn serve_once(listener: Socket, answer: &'static str) -> std_mpsc::Receiver<(Str
     let (tx, rx) = std_mpsc::channel();
     std::thread::spawn(move || {
         let (conn, _) = listener.accept().unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let mut r = std::io::BufReader::new(conn.try_clone().unwrap());
         let mut req = String::new();
         r.read_line(&mut req).unwrap();
@@ -140,16 +147,24 @@ async fn a_registration_over_the_windows_socket_lives_until_dropped() {
         listener,
         "{\"t\":\"registered\",\"id\":\"r1\",\"name\":\"goat2\",\"port\":4100}\n",
     );
-    let reg = register(&d.node(), "goat2", 4100, &ServiceKey::from_bytes([0x11; 32]))
-        .await
-        .expect("registered");
+    let reg = register(
+        &d.node(),
+        "goat2",
+        4100,
+        &ServiceKey::from_bytes([0x11; 32]),
+    )
+    .await
+    .expect("registered");
     assert_eq!(reg.id, "r1");
     drop(reg);
     let (req, eof) = served
         .recv_timeout(Duration::from_secs(10))
         .expect("the node saw the holder go");
     assert!(req.contains("\"op\":\"service.register\""), "{req}");
-    assert!(eof, "dropping the registration closes it on the node (CONTRACT \"Registration\")");
+    assert!(
+        eof,
+        "dropping the registration closes it on the node (CONTRACT \"Registration\")"
+    );
 }
 
 #[tokio::test]
