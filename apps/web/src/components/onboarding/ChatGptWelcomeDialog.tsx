@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { GoatWordmark } from "../GoatWordmark";
 import { OpenAI } from "../Icons";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
@@ -18,6 +19,7 @@ export function ChatGptWelcomeDialog({
   readonly environmentLabel: string | undefined;
   readonly onDismiss: () => void;
 }) {
+  const gt = useGT();
   return (
     <Dialog
       open={open}
@@ -31,22 +33,24 @@ export function ChatGptWelcomeDialog({
           art={
             <OnboardingLink
               nodes={[
-                { id: "chatgpt", icon: <OpenAI />, label: "ChatGPT", detail: "Your plan" },
+                { id: "chatgpt", icon: <OpenAI />, label: "ChatGPT", detail: gt("Your plan") },
                 {
                   id: "goat",
                   icon: <GoatWordmark className="h-4 w-auto" />,
                   label: providerName ?? "Codex",
-                  detail: "in GOAT",
+                  detail: gt("in GOAT"),
                 },
               ]}
             />
           }
-          title="Your ChatGPT plan is connected"
-          description="Eligible usage in GOAT uses your ChatGPT plan. Manage shared usage and credits in ChatGPT."
+          title={gt("Your ChatGPT plan is connected")}
+          description={gt(
+            "Eligible usage in GOAT uses your ChatGPT plan. Manage shared usage and credits in ChatGPT.",
+          )}
         />
         <OnboardingFooter>
           <ChatGptUsageButton />
-          <Button onClick={onDismiss}>Continue</Button>
+          <Button onClick={onDismiss}>{gt("Continue")}</Button>
         </OnboardingFooter>
       </OnboardingPopup>
     </Dialog>

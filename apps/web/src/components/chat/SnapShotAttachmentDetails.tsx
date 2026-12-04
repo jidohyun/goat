@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import type { SnapShotSource } from "@goat/contracts";
 import { CopyIcon, ImageIcon, TextIcon } from "~/components/solar";
 import { Suspense, useRef } from "react";
@@ -79,6 +80,7 @@ export function SnapShotCopyButton({
   onCopy: () => Promise<void>;
   overlay?: boolean;
 }) {
+  const gt = useGT();
   const button = useRef<HTMLButtonElement>(null);
   return (
     <Tooltip>
@@ -86,7 +88,7 @@ export function SnapShotCopyButton({
         render={
           <Button
             ref={button}
-            aria-label="Copy snapshot"
+            aria-label={gt("Copy snapshot")}
             size="icon-micro"
             variant={overlay ? "overlay" : "ghost-muted"}
             onClick={(event) => {
@@ -103,7 +105,7 @@ export function SnapShotCopyButton({
       >
         <CopyIcon className="size-3" aria-hidden="true" />
       </TooltipTrigger>
-      <TooltipPopup side="top">Copy snapshot</TooltipPopup>
+      <TooltipPopup side="top">{gt("Copy snapshot")}</TooltipPopup>
     </Tooltip>
   );
 }
@@ -119,10 +121,11 @@ export function SnapShotContentsButton({
   className?: string;
   side?: "top" | "right" | "bottom" | "left";
 }) {
+  const gt = useGT();
   const includesAccessibility = snapShotIncludesAccessibility(source);
   const ContentsIcon = includesAccessibility ? TextIcon : ImageIcon;
   const accessibilityDetails = snapShotAccessibilityDetails(source);
-  const tooltip = includesAccessibility ? "Accessibility data" : "No accessibility data";
+  const tooltip = includesAccessibility ? gt("Accessibility data") : gt("No accessibility data");
 
   return (
     <Popover>
@@ -133,7 +136,9 @@ export function SnapShotContentsButton({
               render={
                 <Button
                   aria-label={
-                    includesAccessibility ? "View accessibility data" : "No accessibility data"
+                    includesAccessibility
+                      ? gt("View accessibility data")
+                      : gt("No accessibility data")
                   }
                   className={className}
                   onClick={(event) => event.stopPropagation()}
@@ -151,7 +156,7 @@ export function SnapShotContentsButton({
       <PopoverPopup side={side} align="center" width="md">
         <div className="max-h-[min(28rem,70vh)] space-y-2 overflow-y-auto">
           <div className="flex items-center justify-between gap-2">
-            <PopoverTitle>Accessibility data</PopoverTitle>
+            <PopoverTitle>{gt("Accessibility data")}</PopoverTitle>
             {onCopySnapshot && <SnapShotCopyButton onCopy={onCopySnapshot} />}
           </div>
           {accessibilityDetails ? (
@@ -161,12 +166,13 @@ export function SnapShotContentsButton({
             />
           ) : includesAccessibility ? (
             <div className="rounded-md border border-border/70 bg-muted/45 p-2.5 text-muted-foreground text-xs leading-4">
-              Structured accessibility elements were included, but they have no readable names or
-              values.
+              {gt(
+                "Structured accessibility elements were included, but they have no readable names or values.",
+              )}
             </div>
           ) : (
             <div className="rounded-md border border-border/70 bg-muted/45 p-2.5 text-muted-foreground text-xs leading-4">
-              The app or capture backend did not provide verified accessibility data.
+              {gt("The app or capture backend did not provide verified accessibility data.")}
             </div>
           )}
         </div>
@@ -184,6 +190,7 @@ export function SnapShotAttachmentDetails({
   source: SnapShotSource;
   className?: string;
 }) {
+  const gt = useGT();
   return (
     <div
       className={cn(
@@ -208,7 +215,7 @@ export function SnapShotAttachmentDetails({
           />
         </div>
         <div className="truncate text-3xs leading-3.5 text-white/70">
-          {source.windowTitle || "Captured window"}
+          {source.windowTitle || gt("Captured window")}
         </div>
       </div>
     </div>

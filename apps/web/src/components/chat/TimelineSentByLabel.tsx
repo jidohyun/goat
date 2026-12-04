@@ -47,7 +47,9 @@ export function TimelineSentByLabel(props: {
     target !== null
       ? [props.machine, props.sentAt].filter((part) => part !== null).join(" · ")
       : sender.kind === "remote"
-        ? `Connect ${props.machine ?? "that machine"} to open this thread`
+        ? props.machine
+          ? gt("Connect {machine} to open this thread", { machine: props.machine })
+          : gt("Connect that machine to open this thread")
         : sender.kind === "open"
           ? ""
           : sender.kind === "deleted"
@@ -61,7 +63,7 @@ export function TimelineSentByLabel(props: {
         render={
           <InlineButton
             tone="muted"
-            aria-label={`Open ${target.title}`}
+            aria-label={gt("Open {title}", { title: target.title })}
             onClick={() =>
               props.onOpenThread(target.threadId, openOptions(target, props.destination))
             }

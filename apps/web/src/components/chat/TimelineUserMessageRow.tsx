@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { copyMessageSnapshot } from "./copySnapshot";
 import { UserMessageTurnMemory } from "./TurnMemoryDetails";
 import { UserVideoAttachment } from "./UserVideoAttachment";
@@ -111,6 +112,7 @@ function UserMessageContent({ row }: { row: Extract<TimelineRow, { kind: "messag
 
 /** Automation prompts are long, repeated runbooks; a folded bubble keeps them out of the way. */
 function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const gt = useGT();
   const ctx = use(TimelineRowCtx);
   const [expanded, setExpanded] = useState(false);
   const revealRef = findRevealRef(() => setExpanded(true));
@@ -146,10 +148,10 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           expanded && "w-full",
         )}
       >
-        <MessageAuthorHeading>Automation</MessageAuthorHeading>
+        <MessageAuthorHeading>{gt("Automation")}</MessageAuthorHeading>
         <FoldedMessageHeader
-          lead={{ icon: CalendarClockIcon, label: "Automation" }}
-          name="Automation"
+          lead={{ icon: CalendarClockIcon, label: gt("Automation") }}
+          name={gt("Automation")}
           summary={summary}
           expanded={expanded}
           onToggle={() => setExpanded((value) => !value)}
@@ -176,7 +178,7 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
                 search={{ environmentId: ctx.activeThreadEnvironmentId, taskId: scheduledTaskId }}
                 className="rounded-sm text-xs text-muted-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
               >
-                Open automation
+                {gt("Open automation")}
               </Link>
             ) : null}
             <TimelineRowTimestamp
@@ -192,7 +194,7 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
               {promptLink !== null && (
                 <MessageCopyButton
                   text={promptLink}
-                  label="Copy prompt link"
+                  label={gt("Copy prompt link")}
                   icon={LinkIcon}
                   variant="ghost"
                 />
@@ -214,12 +216,13 @@ function FoldedMessageHeader(props: {
   expanded: boolean;
   onToggle: () => void;
 }) {
+  const gt = useGT();
   const Lead = props.lead?.icon;
   return (
     <button
       type="button"
       aria-expanded={props.expanded}
-      aria-label={props.summary ? undefined : `Message from ${props.name}`}
+      aria-label={props.summary ? undefined : gt("Message from {name}", { name: props.name })}
       data-scroll-anchor-ignore
       onClick={props.onToggle}
       className="flex w-full min-w-0 items-center gap-1.5 rounded-2xl px-3 py-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
@@ -260,6 +263,7 @@ function UserMessageProjectedStatus({ row }: { row: Extract<TimelineRow, { kind:
 }
 
 function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const gt = useGT();
   const ctx = use(TimelineRowCtx);
   const { onImageExpand, onFileOpen } = ctx;
   const senderThreadId = row.message.senderThreadId;
@@ -297,7 +301,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       ? { environmentId: ctx.activeThreadEnvironmentId, threadId: senderThreadId }
       : null,
   );
-  const senderTitle = senderShell?.title.trim() || "Untitled thread";
+  const senderTitle = senderShell?.title.trim() || gt("Untitled thread");
   // An inherited message in a fork was delivered to the thread it was forked from.
   const destinationThreadId = row.projectedItem?.item.threadId ?? ctx.threadRef?.threadId ?? null;
   // A send from another machine names its sender in the context, as that machine described it.
@@ -492,7 +496,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           className="me-1 text-2xs text-muted-foreground/70"
           data-user-message-attribution="t3code"
         >
-          Sent by GOAT
+          {gt("Sent by GOAT")}
         </p>
       ) : null}
       {/* The row's heading already names the guest for screen readers. */}
@@ -522,15 +526,17 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
           {folded
             ? sender.kind === "open" || sender.kind === "deleted"
               ? sender.title
-              : "Agent"
+              : gt("Agent")
             : userMessage.guestName === undefined
-              ? "You"
-              : `${userMessage.guestName} (guest)`}
+              ? gt("You")
+              : gt("{name} (guest)", { name: userMessage.guestName })}
         </MessageAuthorHeading>
         {folded ? (
           <FoldedMessageHeader
             name={
-              sender.kind === "open" || sender.kind === "deleted" ? sender.title : "another thread"
+              sender.kind === "open" || sender.kind === "deleted"
+                ? sender.title
+                : gt("another thread")
             }
             summary={foldSummary}
             expanded={expanded}
@@ -563,7 +569,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                       <button
                         type="button"
                         className="block h-full w-full cursor-zoom-in"
-                        aria-label={`Preview ${image.name}`}
+                        aria-label={gt("Preview {name}", { name: image.name })}
                         onClick={() => {
                           const preview = buildExpandedImagePreview(
                             regularImages,
@@ -638,8 +644,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                         theme={ctx.resolvedTheme}
                       />
                       <span className="min-w-0 flex-1 truncate">
-                        {label}
-                        {file.downloadable === false ? " · Sending…" : ""}
+                        {file.downloadable === false ? gt("{label} · Sending…", { label }) : label}
                       </span>
                     </>
                   );
@@ -648,7 +653,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                       <div key={file.id} className="flex min-w-0 items-center gap-1">
                         <button
                           type="button"
-                          aria-label={`Preview ${label}`}
+                          aria-label={gt("Preview {name}", { name: label })}
                           onClick={() => ctx.onFileOpen(file)}
                           className="focus-visible:ring-ring/70 flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1 text-left text-sm hover:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:outline-none"
                         >
@@ -661,14 +666,16 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                               <Button
                                 size="icon-xs"
                                 variant="ghost-muted"
-                                aria-label={`Download ${label}`}
+                                aria-label={gt("Download {name}", { name: label })}
                                 onClick={() => ctx.onFileDownload(file)}
                               />
                             }
                           >
                             <DownloadIcon />
                           </TooltipTrigger>
-                          <TooltipPopup side="top">Download {label}</TooltipPopup>
+                          <TooltipPopup side="top">
+                            {gt("Download {name}", { name: label })}
+                          </TooltipPopup>
                         </Tooltip>
                       </div>
                     );
@@ -721,9 +728,13 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                 <TooltipTrigger
                   render={<span tabIndex={0} className="text-muted-foreground/70 text-xs" />}
                 >
-                  Open thread
+                  {gt("Open thread")}
                 </TooltipTrigger>
-                <TooltipPopup>{`Connect ${machine ?? "that machine"} to open this thread`}</TooltipPopup>
+                <TooltipPopup>
+                  {machine
+                    ? gt("Connect {machine} to open this thread", { machine })
+                    : gt("Connect that machine to open this thread")}
+                </TooltipPopup>
               </Tooltip>
             ) : null}
             {footerSender !== null ? (
@@ -737,7 +748,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
                 }
                 tone="muted"
               >
-                Open thread
+                {gt("Open thread")}
               </InlineButton>
             ) : null}
             <Tooltip>
@@ -768,7 +779,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
               {promptLink !== null && (
                 <MessageCopyButton
                   text={promptLink}
-                  label="Copy prompt link"
+                  label={gt("Copy prompt link")}
                   icon={LinkIcon}
                   variant="ghost"
                 />
@@ -783,6 +794,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
 
 /** What GOAT put in front of a launched thread's first message, collapsed until asked for. */
 function UserMessageStandingInstructions({ block }: { readonly block: StandingInstructionsBlock }) {
+  const gt = useGT();
   const [open, setOpen] = useState(false);
   const Icon = open ? ChevronDownIcon : ChevronRightIcon;
   return (
@@ -796,7 +808,7 @@ function UserMessageStandingInstructions({ block }: { readonly block: StandingIn
           className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
         >
           <Icon aria-hidden="true" className="size-3" />
-          Standing instructions
+          {gt("Standing instructions")}
           <span className="font-mono text-2xs opacity-70">{block.version}</span>
         </CollapsibleTrigger>
         <CollapsiblePanel animate={false}>
@@ -814,6 +826,7 @@ function RevertUserMessageButton({
   turnCount: number;
   messageId: MessageId;
 }) {
+  const gt = useGT();
   const ctx = use(TimelineRowCtx);
   const activity = use(TimelineRowActivityCtx);
 
@@ -827,13 +840,13 @@ function RevertUserMessageButton({
             variant="ghost"
             disabled={activity.isRevertingCheckpoint || activity.isWorking}
             onClick={() => ctx.onRevertToTurnCount(turnCount, messageId)}
-            aria-label="Edit from here"
+            aria-label={gt("Edit from here")}
           />
         }
       >
         <Undo2Icon className="size-3" />
       </TooltipTrigger>
-      <TooltipPopup side="top">Edit from here</TooltipPopup>
+      <TooltipPopup side="top">{gt("Edit from here")}</TooltipPopup>
     </Tooltip>
   );
 }
@@ -850,6 +863,7 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
   collapsible?: boolean;
   footer?: ReactNode;
 }) {
+  const gt = useGT();
   const [expanded, setExpanded] = useState(false);
   const revealForFind = () => setExpanded(true);
   const revealRef = findRevealRef(revealForFind);
@@ -910,7 +924,7 @@ const CollapsibleUserMessageBody = memo(function CollapsibleUserMessageBody(prop
               onClick={() => setExpanded((value) => !value)}
               className="-ml-1"
             >
-              {expanded ? "Show less" : "Show full message"}
+              {expanded ? gt("Show less") : gt("Show full message")}
             </Button>
           ) : null}
           {props.footer ? (

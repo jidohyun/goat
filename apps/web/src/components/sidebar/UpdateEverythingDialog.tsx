@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { useGT } from "gt-react";
+import { msg, useGT, useMessages } from "gt-react";
 import type { EnvironmentId, OpenCodexUpdateStatus } from "@goat/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult } from "effect/reactivity";
@@ -30,10 +30,15 @@ import {
 import type { UpdateEverything } from "./useUpdateEverything";
 import { formatPreStageProgress, type UpdatePreStagingProgress } from "./updatePreStaging";
 
-const TAB_LABELS: Record<UpdateTab, string> = { app: "App & servers", runtimes: "Runtimes" };
+const TAB_LABELS: Record<UpdateTab, string> = {
+  app: msg("App & servers"),
+  runtimes: msg("Runtimes"),
+};
 const TAB_NOTES: Record<UpdateTab, string> = {
-  app: "Servers update before this Mac restarts. Busy machines wait until their threads finish.",
-  runtimes: "Provider CLIs update in place. OpenCodex updates the Home before its Children.",
+  app: msg(
+    "Servers update before this Mac restarts. Busy machines wait until their threads finish.",
+  ),
+  runtimes: msg("Provider CLIs update in place. OpenCodex updates the Home before its Children."),
 };
 
 export interface UpdateDialogSelection {
@@ -129,6 +134,7 @@ function DialogWithOpenCodex({
   readonly checkFailures: ReadonlyArray<string>;
   readonly preStageProgress: UpdatePreStagingProgress | null;
 }) {
+  const gt = useGT();
   const runtimes = buildRuntimesTab({
     providerMachines: everything.providerMachines,
     opencodex:
@@ -153,11 +159,11 @@ function DialogWithOpenCodex({
         everything.localEnvironmentId === null ? null : (
           <div className="mt-2 flex items-center gap-3 border-t pt-2">
             <p className="min-w-0 flex-1 text-muted-foreground text-xs">
-              Load OpenCodex's current models into Codex here and on each Child.
+              {gt("Load OpenCodex's current models into Codex here and on each Child.")}
             </p>
             <OpenCodexSyncButton
               environmentId={everything.localEnvironmentId}
-              homeLabel="This Mac"
+              homeLabel={gt("This Mac")}
             />
           </div>
         )
@@ -186,6 +192,7 @@ export function UpdateDialogView({
   readonly preStageProgress?: UpdatePreStagingProgress | null;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const preStageLabel = formatPreStageProgress(preStageProgress, gt);
   const tabs: Record<UpdateTab, UpdateDialogTab> = { app, runtimes };
   const [tab, setTab] = useState<UpdateTab>(() =>
@@ -214,16 +221,18 @@ export function UpdateDialogView({
   return (
     <Tabs value={tab} onValueChange={(value: UpdateTab) => setTab(value)}>
       <AlertDialogHeader>
-        <AlertDialogTitle>Update</AlertDialogTitle>
-        <TabsList aria-label="What to update">
+        <AlertDialogTitle>{gt("Update")}</AlertDialogTitle>
+        <TabsList aria-label={gt("What to update")}>
           {(["app", "runtimes"] as const).map((name) => (
             <TabsTab key={name} value={name}>
-              {TAB_LABELS[name]}
+              {m(TAB_LABELS[name])}
               <span className="text-muted-foreground tabular-nums">{selection[name].length}</span>
             </TabsTab>
           ))}
         </TabsList>
-        {checking ? <AlertDialogDescription>Checking for more…</AlertDialogDescription> : null}
+        {checking ? (
+          <AlertDialogDescription>{gt("Checking for more…")}</AlertDialogDescription>
+        ) : null}
       </AlertDialogHeader>
       {(["app", "runtimes"] as const).map((name) => (
         <TabsPanel key={name} value={name}>
@@ -241,7 +250,7 @@ export function UpdateDialogView({
             {name === "runtimes"
               ? checkFailures.map((line) => (
                   <p key={line} className="py-1 text-destructive-foreground text-xs">
-                    Could not check {line}
+                    {gt("Could not check {failure}", { failure: line })}
                   </p>
                 ))
               : null}
@@ -252,10 +261,12 @@ export function UpdateDialogView({
       <AlertDialogFooter className="sm:items-center">
         <p className="text-muted-foreground text-xs max-sm:order-last sm:mr-auto sm:max-w-72">
           {canUpdateBoth
-            ? "Update both runs the checked items in both tabs. Provider updates finish before servers restart."
-            : TAB_NOTES[tab]}
+            ? gt(
+                "Update both runs the checked items in both tabs. Provider updates finish before servers restart.",
+              )
+            : m(TAB_NOTES[tab])}
         </p>
-        <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+        <AlertDialogClose render={<Button variant="outline" />}>{gt("Cancel")}</AlertDialogClose>
         {canUpdateBoth ? (
           <Button
             variant="outline"
@@ -263,7 +274,9 @@ export function UpdateDialogView({
               onConfirm({ tab: "both", rows: [...selection.app, ...selection.runtimes] })
             }
           >
-            Update both ({selection.app.length + selection.runtimes.length})
+            {gt("Update both ({count})", {
+              count: selection.app.length + selection.runtimes.length,
+            })}
           </Button>
         ) : null}
         <Button disabled={selected.length === 0} onClick={() => onConfirm({ tab, rows: selected })}>
@@ -288,18 +301,22 @@ function UpdateTabRows({
   readonly unchecked: ReadonlySet<string>;
   readonly onToggle: (id: string, checked: boolean) => void;
 }) {
+  const gt = useGT();
   return (
     <div className="max-h-[min(22rem,50dvh)] overflow-y-auto overscroll-contain">
       {tab.rows.length === 0 ? (
         <p className="py-3 text-muted-foreground text-sm">
           {name === "app"
-            ? "Every connected server matches this Mac."
+            ? gt("Every connected server matches this Mac.")
             : partial
-              ? "No runtime updates on the machines that answered."
-              : "No runtime updates."}
+              ? gt("No runtime updates on the machines that answered.")
+              : gt("No runtime updates.")}
         </p>
       ) : (
-        <ul aria-label={`${TAB_LABELS[name]} updates`} className="divide-y divide-border">
+        <ul
+          aria-label={name === "app" ? gt("App & servers updates") : gt("Runtimes updates")}
+          className="divide-y divide-border"
+        >
           {tab.rows.map((row) => (
             <li key={row.id}>
               <UpdateRow
@@ -313,7 +330,7 @@ function UpdateTabRows({
       )}
       {tab.skipped.length > 0 ? (
         <div className="mt-2 border-t pt-2 text-muted-foreground text-xs">
-          <p className="font-medium">Skipped</p>
+          <p className="font-medium">{gt("Skipped")}</p>
           <ul className="mt-1 space-y-0.5">
             {tab.skipped.map((machine) => (
               <li key={machine.environmentId} className="wrap-anywhere">
@@ -357,21 +374,22 @@ function UpdateRow({
 }
 
 function UpdateRowState({ row }: { readonly row: UpdateDialogRow }) {
+  const gt = useGT();
   if (row.runningThreads > 0) {
     return (
       <span className="shrink-0 text-right text-warning text-xs">
         {row.toVersion !== null ? (
-          <span className="sr-only">Update to {row.toVersion}. </span>
+          <span className="sr-only">{gt("Update to {version}.", { version: row.toVersion })} </span>
         ) : null}
-        {row.runningThreads} running
-        <span className="block text-muted-foreground">waits for idle</span>
+        {gt("{count} running", { count: row.runningThreads })}
+        <span className="block text-muted-foreground">{gt("waits for idle")}</span>
       </span>
     );
   }
   if (row.toVersion === null) return null;
   return (
     <>
-      <span className="sr-only">Update to {row.toVersion}</span>
+      <span className="sr-only">{gt("Update to {version}", { version: row.toVersion })}</span>
       <span
         aria-hidden
         className="min-w-0 max-w-[45%] shrink truncate text-right text-muted-foreground text-xs tabular-nums max-sm:hidden"

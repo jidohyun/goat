@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { scopeThreadRef } from "@goat/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@goat/client-runtime/state/models";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@goat/contracts";
@@ -27,19 +28,20 @@ interface SidebarOpenSubagentProps {
 export const SidebarOpenSubagent = memo(function SidebarOpenSubagent(
   props: SidebarOpenSubagentProps,
 ) {
+  const gt = useGT();
   const { thread, onOpen, onStop, onContextMenu } = props;
   const canOperate = useEnvironmentScope(thread.environmentId, AuthOrchestrationOperateScope);
   const state = sidebarDelegatedChildState(thread);
   useNowMinute();
   const label =
     state === "attention"
-      ? "needs input"
+      ? gt("needs input")
       : state === "working"
         ? thread.runtime?.status === "idle"
-          ? "background"
-          : "running"
+          ? gt("background")
+          : gt("running")
         : state === "queued"
-          ? "queued"
+          ? gt("queued")
           : formatRelativeTimeLabel(thread.latestRun?.completedAt ?? thread.updatedAt);
   const open = () => onOpen(scopeThreadRef(thread.environmentId, thread.id));
   const stop = () => onStop?.(scopeThreadRef(thread.environmentId, thread.id));
@@ -61,7 +63,7 @@ export const SidebarOpenSubagent = memo(function SidebarOpenSubagent(
   const stopPointerPropagation = (event: React.PointerEvent) => event.stopPropagation();
 
   return (
-    <ul role="group" aria-label="Open subagent" onPointerDown={stopPointerPropagation}>
+    <ul role="group" aria-label={gt("Open subagent")} onPointerDown={stopPointerPropagation}>
       <li
         className="group/delegated-child flex h-7 items-center rounded-md bg-sidebar-row-active pl-6 pr-2 text-xs text-sidebar-foreground hover:bg-sidebar-row-hover"
         onContextMenu={contextMenu}
@@ -89,7 +91,7 @@ export const SidebarOpenSubagent = memo(function SidebarOpenSubagent(
             <Button
               size="icon-micro"
               variant="ghost"
-              aria-label={`Stop task ${thread.title}`}
+              aria-label={gt("Stop task {title}", { title: thread.title })}
               disabled={props.isStopping}
               onClick={stop}
             >
