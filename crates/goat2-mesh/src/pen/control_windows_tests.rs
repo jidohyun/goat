@@ -269,3 +269,30 @@ async fn a_dropped_stream_ends_the_bridge_while_the_node_stops_reading() {
         "both bridge threads end within 5 s of the drop, though the node stopped reading"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_written_before_a_drop_still_reaches_the_node() {
+    let d = NodeDir::new("drain");
+    let listener = listen(&d.socket());
+    restrict_to_user(&d.socket());
+    let (tx, rx) = std_mpsc::channel();
+    std::thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut all = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut &conn, &mut all);
+        let _ = tx.send(all.len());
+    });
+    let mut stream = connect(&d.node()).await.expect("connect");
+    let threads = stream.bridge_threads();
+    stream.write_all(&vec![b'x'; 1 << 20]).await.unwrap();
+    drop(stream);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the node read to EOF"),
+        1 << 20,
+        "every byte written before the drop reaches the node, as on a Unix socket"
+    );
+    assert!(bridge_threads_end(&threads).await);
+}
