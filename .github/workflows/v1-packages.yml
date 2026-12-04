@@ -10,8 +10,6 @@ on:
     branches:
       - goat2
       - main
-      # TEMPORARY (lane goat2_speed_ci_nextest): branch run to prove the job; removed before READY.
-      - goat2_speed_ci_nextest
   pull_request:
     branches:
       - goat2
