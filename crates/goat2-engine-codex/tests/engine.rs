@@ -4023,6 +4023,190 @@ async fn goal_set_does_not_mutate_while_an_unowned_turn_runs() {
 }
 
 #[tokio::test]
+async fn goal_set_failure_after_clearing_old_goal_has_unknown_outcome() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(
+        json!({"id": 3, "result": {"goal": {"objective": "old", "status": "paused"}}}),
+    ));
+    entries.push(expect(
+        json!({"id": 4, "method": "thread/goal/clear", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 4, "result": {"cleared": true}})));
+    entries.push(expect(json!({"id": 5, "method": "thread/goal/set", "params": {"threadId": thread, "objective": "new", "status": "paused"}})));
+    entries.push(emit(
+        json!({"id": 5, "error": {"code": -32603, "message": "set refused"}}),
+    ));
+    let h = start(
+        &synthetic("goal-clear-then-refuse", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let result = h
+        .session
+        .start_turn(
+            input("goal-input", "/goal new"),
+            &settings(RuntimeMode::ApprovalRequired),
+        )
+        .await;
+    assert!(
+        matches!(result, TurnStartResult::Unknown { .. }),
+        "{result:?}"
+    );
+    finish(h).await;
+}
+
+fn prepared_goal_prefix() -> (Vec<Entry>, String) {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 3, "result": {"goal": null}})));
+    entries.push(expect(json!({"id": 4, "method": "thread/goal/set", "params": {"threadId": thread, "objective": "new", "status": "paused"}})));
+    entries.push(emit(
+        json!({"id": 4, "result": {"goal": {"status": "paused"}}}),
+    ));
+    (entries, thread)
+}
+
+#[tokio::test]
+async fn goal_stop_after_preparing_paused_goal_has_unknown_outcome() {
+    let (mut entries, thread) = prepared_goal_prefix();
+    entries.push(expect(json!({"id": 5, "method": "config/read", "params": {"cwd": "ignored", "includeLayers": false}})));
+    entries.push(marker(1));
+    entries.push(expect(
+        json!({"id": 6, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 5, "result": {"config": {}}})));
+    entries.push(emit(json!({"id": 6, "result": {"goal": null}})));
+    let mut h = start(
+        &synthetic("goal-stop-after-set", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let approval = settings(RuntimeMode::ApprovalRequired);
+    let EngineHandle {
+        session, events, ..
+    } = &mut h;
+    let (result, ()) = tokio::join!(
+        session.start_turn(input("first", "/goal new"), &approval),
+        async {
+            loop {
+                if matches!(
+                    tokio::time::timeout(Duration::from_secs(10), events.recv())
+                        .await
+                        .expect("marker"),
+                    Some(EngineEvent::ProviderUsage { .. })
+                ) {
+                    break;
+                }
+            }
+            session.interrupt("any").await.unwrap();
+        }
+    );
+    assert!(
+        matches!(result, TurnStartResult::Unknown { .. }),
+        "{result:?}"
+    );
+    accepted(
+        h.session
+            .start_turn(input("second", "/goal"), &approval)
+            .await,
+    );
+    until(&mut h, is_finished).await;
+    finish(h).await;
+}
+
+#[tokio::test]
+async fn goal_start_refused_after_preparing_paused_goal_has_unknown_outcome() {
+    let recording = load("codex-0.167.0/basic.json");
+    let (mut entries, _) = prepared_goal_prefix();
+    let mut basic = entries_until(&recording, |e| method_of(e) == Some("turn/start"));
+    basic.retain(|e| match e {
+        Entry::ExpectOutbound { frame, .. } | Entry::EmitInbound { frame, .. } => frame
+            .get("id")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id == 3 || id == 4),
+        _ => false,
+    });
+    for entry in &mut basic {
+        match entry {
+            Entry::ExpectOutbound { frame, .. } | Entry::EmitInbound { frame, .. } => {
+                frame["id"] = json!(frame["id"].as_u64().unwrap() + 2);
+                if frame["method"] == "turn/start" {
+                    frame["params"]["input"][0]["text"] = json!(
+                        "This thread's goal is already set. Do not call create_goal. Start working on it now: new"
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    entries.extend(basic);
+    entries.push(emit(
+        json!({"id": 6, "error": {"code": -32603, "message": "turn refused"}}),
+    ));
+    let h = start(
+        &synthetic("goal-turn-refused", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let result = h
+        .session
+        .start_turn(
+            input("goat-input-1", "/goal new"),
+            &settings(RuntimeMode::ApprovalRequired),
+        )
+        .await;
+    assert!(
+        matches!(result, TurnStartResult::Unknown { .. }),
+        "{result:?}"
+    );
+    finish(h).await;
+}
+
+#[tokio::test]
+async fn goal_guard_refusal_after_preparing_paused_goal_has_unknown_outcome() {
+    let (mut entries, thread) = prepared_goal_prefix();
+    let set_answer = entries.pop().unwrap();
+    entries.push(emit(json!({"method": "thread/status/changed", "params": {"threadId": thread, "status": {"type": "active", "activeFlags": []}}})));
+    entries.push(set_answer);
+    entries.push(turns_list(5, &thread));
+    entries.push(emit(json!({"id": 5, "result": {"data": []}})));
+    let h = start(
+        &synthetic("goal-guard-after-set", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |_| {},
+    )
+    .await;
+    let result = h
+        .session
+        .start_turn(
+            input("goal-input", "/goal new"),
+            &settings(RuntimeMode::ApprovalRequired),
+        )
+        .await;
+    assert!(
+        matches!(result, TurnStartResult::Unknown { .. }),
+        "{result:?}"
+    );
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_set_refuses_an_unnamed_busy_resumed_turn() {
     let (mut entries, thread) = busy_resume_prefix();
     entries.push(expect(

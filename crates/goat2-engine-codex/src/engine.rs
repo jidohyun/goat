@@ -1669,6 +1669,8 @@ struct Dispatch {
     attempt: u64,
     inputs: Vec<EngineInput>,
     compact: bool,
+    /// A goal mutation has been scheduled: subsequent failure cannot imply no side effect.
+    goal_mutated: bool,
     activate_goal: bool,
     /// Codex input items, built before anything is sent.
     input: Vec<UserInput>,
@@ -2111,6 +2113,7 @@ impl Actor {
             attempt: self.next_attempt,
             inputs,
             compact,
+            goal_mutated: false,
             activate_goal: matches!(
                 goal_control,
                 Some(GoalControl::SetPaused | GoalControl::Resume)
@@ -2137,10 +2140,13 @@ impl Actor {
         self.advance_dispatch().await;
     }
 
-    fn spawn_goal_control(&self, mutation: bool) {
-        let Some(dispatch) = &self.dispatch else {
+    fn spawn_goal_control(&mut self, mutation: bool) {
+        let Some(dispatch) = &mut self.dispatch else {
             return;
         };
+        if mutation {
+            dispatch.goal_mutated = true;
+        }
         let command = match dispatch.phase {
             DispatchPhase::GoalRead { command } | DispatchPhase::GoalMutation { command } => {
                 command
@@ -2342,6 +2348,17 @@ impl Actor {
     }
 
     fn finish_dispatch(&mut self, result: TurnStartResult) {
+        let result = if self.dispatch.as_ref().is_some_and(|d| d.goal_mutated) {
+            match result {
+                TurnStartResult::Declined { reason }
+                | TurnStartResult::RefusedUnowned { reason } => TurnStartResult::Unknown {
+                    reason: format!("{reason} (the goal may already have changed)"),
+                },
+                other => other,
+            }
+        } else {
+            result
+        };
         // A start that ran nothing (refused or declined) leaves no turn for a pending stop.
         if std::mem::take(&mut self.interrupt_pending)
             && self.owned.is_none()
