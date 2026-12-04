@@ -246,7 +246,8 @@ export function HostedPairingRouteSurface() {
 
       {request ? (
         <div className="mt-5 rounded-lg border border-border/70 bg-background/55 px-3 py-3 text-xs leading-relaxed text-muted-foreground">
-          Host: <span className="font-mono text-foreground/80">{origin ?? request.host}</span>
+          {gt("Host:")}{" "}
+          <span className="font-mono text-foreground/80">{origin ?? request.host}</span>
         </div>
       ) : null}
 

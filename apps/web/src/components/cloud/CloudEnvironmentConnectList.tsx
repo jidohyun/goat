@@ -1,3 +1,4 @@
+import { useGT, useMessages } from "gt-react";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { RestoreConnectAccessButton } from "./RestoreConnectAccessButton";
 import { findErrorTraceId } from "@goat/client-runtime/errors";
@@ -106,6 +107,8 @@ function CloudEnvironmentConnectRowsContent({
     readonly onChange: (environmentId: EnvironmentId, selected: boolean) => void;
   };
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const environmentsState = useRelayEnvironmentDiscovery();
   const registerEnvironment = useAtomCommand(environmentCatalog.register, {
     reportFailure: false,
@@ -419,12 +422,12 @@ function CloudEnvironmentConnectRowsContent({
               )}
             >
               {connectingEnvironmentIds.has(environment.environmentId)
-                ? "Connecting…"
-                : (savedConnection?.buttonLabel ??
+                ? gt("Connecting…")
+                : (m(savedConnection?.buttonLabel) ??
                   (availability === "online"
-                    ? "Available"
+                    ? gt("Available")
                     : availability === "offline"
-                      ? "Offline"
+                      ? gt("Offline")
                       : availability === "error"
                         ? "Unavailable"
                         : "Checking…"))}
@@ -490,11 +493,11 @@ function CloudEnvironmentConnectRowsContent({
                   Add
                 </Button>
               </TooltipTrigger>
-              <TooltipPopup>{unsupportedDetail ?? "Client not supported"}</TooltipPopup>
+              <TooltipPopup>{unsupportedDetail ?? gt("Client not supported")}</TooltipPopup>
             </Tooltip>
           ) : savedConnection ? (
             <Button size="sm" variant="outline" disabled>
-              {savedConnection.buttonLabel}
+              {m(savedConnection.buttonLabel)}
             </Button>
           ) : (
             <Button
@@ -506,7 +509,7 @@ function CloudEnvironmentConnectRowsContent({
                 ? "Adding…"
                 : savedWithoutRelay.has(environment.environmentId)
                   ? "Add route"
-                  : "Add"}
+                  : gt("Add")}
             </Button>
           )}
         </div>

@@ -10,7 +10,6 @@ import {
   runWhenIdle,
   selectedRows,
   shouldStageServerBeforeUpdate,
-  updateButtonLabel,
   type UpdateEverythingMachine,
 } from "./updateEverything.logic";
 
@@ -265,8 +264,6 @@ describe("selection", () => {
     ]);
     const selected = selectedRows(tab, new Set(["providers:a"]));
     expect(selected.map((row) => row.id)).toEqual(["providers:b"]);
-    expect(updateButtonLabel(selected.length)).toBe("Update 1");
-    expect(updateButtonLabel(0)).toBe("Update");
   });
 });
 

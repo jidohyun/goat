@@ -306,6 +306,7 @@ function ConnectionStep({
   readonly onPaired: (environmentId: EnvironmentId) => void;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const { environments: savedEnvironments } = useEnvironments();
   const environments = savedEnvironments.filter(isOnboardingEnvironmentAvailable);
   const cloudEnabled = hasCloudPublicConfig();
@@ -362,7 +363,10 @@ function ConnectionStep({
                   <span className="shrink-0 text-xs text-muted-foreground">
                     {!environment.entry.enabled && environment.connection.phase !== "unsupported"
                       ? gt("Off")
-                      : presentSavedCloudEnvironmentConnection(environment.connection).buttonLabel}
+                      : m(
+                          presentSavedCloudEnvironmentConnection(environment.connection)
+                            .buttonLabel,
+                        )}
                   </span>
                 </span>
                 {environment.displayUrl ? (

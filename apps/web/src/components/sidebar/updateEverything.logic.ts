@@ -340,10 +340,6 @@ export function countUpdateTab(tab: UpdateDialogTab): number {
   return tab.rows.filter((row) => row.selectable).length;
 }
 
-export function updateButtonLabel(count: number): string {
-  return count === 0 ? "Update" : `Update ${count}`;
-}
-
 export function shouldStageServerBeforeUpdate(input: {
   readonly selfUpdate: ServerUpdateTarget["selfUpdate"];
   readonly waitingBeforeActivation: boolean;

@@ -26,7 +26,7 @@ export function ContextCompactionTimelineRow({
         <>
           {row.title ?? gt("Context compacted")} {row.tokenCounts.before}
           <ArrowRightIcon aria-hidden="true" className="size-3" />
-          {row.tokenCounts.after} tokens
+          {gt("{count} tokens", { count: row.tokenCounts.after })}
         </>
       ) : (
         label

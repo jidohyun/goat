@@ -1,4 +1,4 @@
-import { gtFallback, useGT } from "gt-react";
+import { gtFallback, t, useGT } from "gt-react";
 import { scopeThreadRef } from "@goat/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@goat/client-runtime/state/shell";
 import type {
@@ -119,7 +119,8 @@ export function refuseReplyThatGoesUnread(
   replyTo: ResponseContextRecord | null,
   environmentId: EnvironmentId,
   target: ComposerThreadTarget | null,
-  gt: ReturnType<typeof useGT> = gtFallback,
+  // The send path runs outside render, so it reads the app-wide translator.
+  gt: ReturnType<typeof useGT> = t,
 ): boolean {
   return (
     refuseReplyTheServerDrops(replyTo, environmentId, gt) ||
