@@ -1,12 +1,14 @@
 import { historyRows } from "@goat/client-runtime/computer-use-history";
 import type { ComputerUseHistoryEntry } from "@goat/contracts";
+import { useGT } from "gt-react";
 
 export function ComputerUseHistoryRows(props: {
   readonly entries: ReadonlyArray<typeof ComputerUseHistoryEntry.Type>;
 }) {
+  const gt = useGT();
   return (
     <ul
-      aria-label="Computer use history"
+      aria-label={gt("Computer use history")}
       className="max-h-64 space-y-2 overflow-y-auto text-xs text-muted-foreground"
     >
       {historyRows(props.entries).map((row) => (
@@ -22,7 +24,7 @@ export function ComputerUseHistoryRows(props: {
             {row.verdict}
             {row.refusal ? ` · ${row.refusal}` : ""}
           </div>
-          {row.typed === null ? null : <div>Typed: {row.typed}</div>}
+          {row.typed === null ? null : <div>{gt("Typed: {text}", { text: row.typed })}</div>}
         </li>
       ))}
     </ul>

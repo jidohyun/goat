@@ -9,6 +9,7 @@ import type {
   ThreadPullRequestLink,
 } from "@goat/contracts";
 import { scopedThreadKey } from "@goat/client-runtime/environment";
+import { useGT } from "gt-react";
 import { lazy, Suspense } from "react";
 import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
 import type { ShortcutMatchContext } from "../../keybindings";
@@ -77,6 +78,7 @@ export function RightPanelSurfaceContent(props: {
   readonly pullRequest: RightPanelPullRequestProps;
   readonly files: RightPanelFileProps;
 }) {
+  const gt = useGT();
   const { surface, threadRef, visible } = props;
   if (surface === null) return null;
   switch (surface.kind) {
@@ -120,8 +122,8 @@ export function RightPanelSurfaceContent(props: {
       if (!pullRequest.supported) {
         return (
           <PullRequestsUnavailableState
-            title="Pull requests unavailable"
-            error="Update this environment's GOAT server to browse pull requests."
+            title={gt("Pull requests unavailable")}
+            error={gt("Update this environment's GOAT server to browse pull requests.")}
           />
         );
       }

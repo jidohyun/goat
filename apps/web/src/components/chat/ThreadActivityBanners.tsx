@@ -24,6 +24,7 @@ import {
   SquareIcon,
   TriangleAlertIcon,
 } from "~/components/solar";
+import { t, useGT } from "gt-react";
 import { Fragment, useState } from "react";
 import { cn } from "~/lib/utils";
 import {
@@ -92,7 +93,7 @@ export function childInputBannerItem(input: {
         variant="ghost"
         onClick={() => onOpenThread(first.id, { environmentId: first.environmentId })}
       >
-        {first.hasPendingApprovals ? "Open approval" : "Open question"}
+        {first.hasPendingApprovals ? t("Open approval") : t("Open question")}
       </Button>
     ),
   };
@@ -123,17 +124,17 @@ export function goalBannerItem(input: {
           <Button
             size="xs"
             variant="ghost"
-            onClick={() => void onSendCommand("/goal resume", "Failed to resume goal.")}
+            onClick={() => void onSendCommand("/goal resume", t("Failed to resume goal."))}
           >
-            Resume
+            {t("Resume")}
           </Button>
         ) : null}
         <Button
           size="xs"
           variant="ghost"
-          onClick={() => void onSendCommand("/goal clear", "Failed to clear goal.")}
+          onClick={() => void onSendCommand("/goal clear", t("Failed to clear goal."))}
         >
-          Clear
+          {t("Clear")}
         </Button>
       </>
     ),
@@ -168,20 +169,23 @@ export function startHoldBannerItem(input: {
 }
 
 function StopHeldTurnAction({ stopping, onStop }: { stopping: boolean; onStop: () => void }) {
+  const gt = useGT();
   const [open, setOpen] = useState(false);
   return (
     <>
       <Button size="xs" variant="ghost" disabled={stopping} onClick={() => setOpen(true)}>
-        {stopping ? "Stopping..." : "Stop that turn"}
+        {stopping ? gt("Stopping...") : gt("Stop that turn")}
       </Button>
       <AlertDialog open={open} onOpenChange={setOpen}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Stop that turn?</AlertDialogTitle>
+            <AlertDialogTitle>{gt("Stop that turn?")}</AlertDialogTitle>
             <AlertDialogDescription>{HELD_TURN_STOP_NOTE}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
+            <AlertDialogClose render={<Button variant="outline" />}>
+              {gt("Cancel")}
+            </AlertDialogClose>
             <Button
               variant="destructive"
               disabled={stopping}
@@ -190,7 +194,7 @@ function StopHeldTurnAction({ stopping, onStop }: { stopping: boolean; onStop: (
                 onStop();
               }}
             >
-              Stop turn
+              {gt("Stop turn")}
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>
@@ -213,14 +217,14 @@ export function runStopBannerItem(input: {
     variant: unresponsive ? "warning" : "default",
     priority: unresponsive ? "urgent" : "activity",
     icon: unresponsive ? <TriangleAlertIcon /> : <SquareIcon />,
-    title: unresponsive ? "Agent not responding to Stop" : "Stopping",
+    title: unresponsive ? t("Agent not responding to Stop") : t("Stopping"),
     description: !unresponsive
       ? undefined
       : input.stop.cloud
-        ? "The cloud provider has not confirmed the stop yet."
+        ? t("The cloud provider has not confirmed the stop yet.")
         : input.stop.forceStopSupported
-          ? "It may be short on memory. Force stop kills its processes."
-          : "The OpenCode server has not confirmed the stop yet.",
+          ? t("It may be short on memory. Force stop kills its processes.")
+          : t("The OpenCode server has not confirmed the stop yet."),
     actions:
       unresponsive && input.canForceStop && input.stop.forceStopSupported ? (
         <Button
@@ -229,7 +233,7 @@ export function runStopBannerItem(input: {
           disabled={input.forceStopping}
           onClick={input.onForceStop}
         >
-          {input.forceStopping ? "Force stopping..." : "Force stop"}
+          {input.forceStopping ? t("Force stopping...") : t("Force stop")}
         </Button>
       ) : undefined,
   };
@@ -278,10 +282,14 @@ export function backgroundWorkBannerItem(input: {
                   <span className="whitespace-nowrap">
                     <InlineButton
                       tone="muted"
-                      aria-label={`${presentation.items.length === 1 ? "Show" : "Open"} subagent ${item.label}`}
+                      aria-label={
+                        presentation.items.length === 1
+                          ? t("Show subagent {label}", { label: item.label })
+                          : t("Open subagent {label}", { label: item.label })
+                      }
                       onClick={() => onOpenThread(childThreadId)}
                     >
-                      {presentation.items.length === 1 ? "Show" : item.label}
+                      {presentation.items.length === 1 ? t("Show") : item.label}
                     </InlineButton>
                     {separator}
                   </span>
@@ -298,7 +306,7 @@ export function backgroundWorkBannerItem(input: {
           disabled={input.stopDisabled}
           onClick={() => void input.onStop()}
         >
-          {input.stopping ? "Stopping..." : "Stop"}
+          {input.stopping ? t("Stopping...") : t("Stop")}
         </Button>
       </>
     ),
@@ -331,18 +339,20 @@ export function branchMismatchBannerItem(input: {
             }
           />
           <TooltipPopup side="top">
-            This thread last ran on {mismatch.threadBranch}. Sending will continue on{" "}
-            {mismatch.currentBranch}.
+            {t(
+              "This thread last ran on {threadBranch}. Sending will continue on {currentBranch}.",
+              { threadBranch: mismatch.threadBranch, currentBranch: mismatch.currentBranch },
+            )}
           </TooltipPopup>
         </Tooltip>
       </span>
     ),
     actions: (
       <Button size="xs" variant="ghost" disabled={input.restoreDisabled} onClick={input.onRestore}>
-        {input.restoring ? "Restoring..." : "Restore branch"}
+        {input.restoring ? t("Restoring...") : t("Restore branch")}
       </Button>
     ),
-    dismissLabel: "Dismiss branch change notice",
+    dismissLabel: t("Dismiss branch change notice"),
     onDismiss: input.onDismiss,
   };
 }

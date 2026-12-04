@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useId, useRef, useState } from "react";
 import type { SavedSshWorktreeOption } from "../../lib/sshWorktree";
 import { findSavedSshWorktreeOption } from "../../lib/sshWorktree";
@@ -21,6 +22,7 @@ export function SshThreadHandoffDialog(props: {
   onClose: () => void;
   onSubmit: (option: SavedSshWorktreeOption, instructions: string) => Promise<boolean>;
 }) {
+  const gt = useGT();
   const hostId = useId();
   const instructionsId = useId();
   const [destination, setDestination] = useState(
@@ -35,7 +37,7 @@ export function SshThreadHandoffDialog(props: {
   const reason =
     props.blockReason ??
     option?.disabledReason ??
-    (option === null ? "Choose an available saved SSH host." : null);
+    (option === null ? gt("Choose an available saved SSH host.") : null);
   const submit = async () => {
     if (pendingRef.current || reason !== null || option === null) return;
     pendingRef.current = true;
@@ -57,15 +59,16 @@ export function SshThreadHandoffDialog(props: {
     >
       <DialogPopup showCloseButton={!pending}>
         <DialogHeader>
-          <DialogTitle>Continue on SSH host</DialogTitle>
+          <DialogTitle>{gt("Continue on SSH host")}</DialogTitle>
           <DialogDescription>
-            Copy this thread's workspace, including uncommitted changes, and continue with its
-            conversation summary on a saved SSH host.
+            {gt(
+              "Copy this thread's workspace, including uncommitted changes, and continue with its conversation summary on a saved SSH host.",
+            )}
           </DialogDescription>
         </DialogHeader>
         <DialogPanel>
           <div className="space-y-2">
-            <Label htmlFor={hostId}>SSH host</Label>
+            <Label htmlFor={hostId}>{gt("SSH host")}</Label>
             <Select
               value={option ? JSON.stringify(option.destination) : null}
               disabled={pending || props.options.length === 0}
@@ -77,7 +80,9 @@ export function SshThreadHandoffDialog(props: {
               }
             >
               <SelectTrigger id={hostId}>
-                <SelectValue placeholder="Choose a saved SSH host">{option?.label}</SelectValue>
+                <SelectValue placeholder={gt("Choose a saved SSH host")}>
+                  {option?.label}
+                </SelectValue>
               </SelectTrigger>
               <SelectPopup>
                 {props.options.map((candidate) => (
@@ -94,13 +99,13 @@ export function SshThreadHandoffDialog(props: {
             </Select>
           </div>
           <div className="space-y-2">
-            <Label htmlFor={instructionsId}>Instructions (optional)</Label>
+            <Label htmlFor={instructionsId}>{gt("Instructions (optional)")}</Label>
             <Textarea
               id={instructionsId}
               value={instructions}
               onChange={(event) => setInstructions(event.target.value)}
               disabled={pending}
-              placeholder="What should the agent do next?"
+              placeholder={gt("What should the agent do next?")}
             />
           </div>
           {reason ? (
@@ -111,7 +116,7 @@ export function SshThreadHandoffDialog(props: {
         </DialogPanel>
         <DialogFooter>
           <Button variant="outline" disabled={pending} onClick={props.onClose}>
-            Cancel
+            {gt("Cancel")}
           </Button>
           <Button
             disabled={pending || reason !== null}
@@ -119,7 +124,7 @@ export function SshThreadHandoffDialog(props: {
               void submit();
             }}
           >
-            {pending ? "Continuing on SSH host…" : "Continue"}
+            {pending ? gt("Continuing on SSH host…") : gt("Continue")}
           </Button>
         </DialogFooter>
       </DialogPopup>

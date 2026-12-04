@@ -9,6 +9,7 @@ import {
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
 } from "@goat/shared/usageLimits";
 import { useState } from "react";
+import { gtFallback, useGT } from "gt-react";
 import { type TimestampFormat } from "@goat/contracts/settings";
 import { deadlineStore } from "@goat/client-runtime/clock";
 import { limitRecoveryOwnsSnooze } from "@goat/client-runtime/state/thread-execution";
@@ -56,10 +57,14 @@ export function useUsageLimitRecoveryBannerItem(
   const displayAt = props ? displayTime(props) : null;
   const resetPassed = useDeadlinePassed(resetAt === null ? null : Date.parse(resetAt));
   const displayPassed = useDeadlinePassed(displayAt === null ? null : Date.parse(displayAt));
-  return props ? usageLimitRecoveryBannerItem({ ...props, resetPassed, displayPassed }) : null;
+  const gt = useGT();
+  return props ? usageLimitRecoveryBannerItem({ ...props, resetPassed, displayPassed }, gt) : null;
 }
 
-export function usageLimitRecoveryBannerItem(props: RecoveryProps): ComposerBannerStackItem {
+export function usageLimitRecoveryBannerItem(
+  props: RecoveryProps,
+  gt: ReturnType<typeof useGT> = gtFallback,
+): ComposerBannerStackItem {
   const { runId, errorCode, resetAt, stoppedAt, timestampFormat, settled, requestPending } = props;
   const canSchedule =
     !settled && !requestPending && resetAt !== null && Date.parse(resetAt) > Date.parse(stoppedAt);
@@ -79,15 +84,19 @@ export function usageLimitRecoveryBannerItem(props: RecoveryProps): ComposerBann
     props.recovery.autoResume;
   const shownAt = resumes && !displayPassed ? displayAt : resetAt;
   const resetDescription = shownAt
-    ? `${resumes && !displayPassed ? "Resumes" : resetPassed ? "Reset" : "Resets"} ${formatUpcomingTimestamp(shownAt, timestampFormat)}`
-    : "Reset time unavailable; retry manually";
+    ? resumes && !displayPassed
+      ? gt("Resumes {time}", { time: formatUpcomingTimestamp(shownAt, timestampFormat) })
+      : resetPassed
+        ? gt("Reset {time}", { time: formatUpcomingTimestamp(shownAt, timestampFormat) })
+        : gt("Resets {time}", { time: formatUpcomingTimestamp(shownAt, timestampFormat) })
+    : gt("Reset time unavailable; retry manually");
   if (!chatGptLimit) {
     return {
       id: `usage-limit-recovery:${runId}`,
       variant: "warning",
       priority: "urgent",
       icon: <GaugeIcon />,
-      title: "Usage limit reached",
+      title: gt("Usage limit reached"),
       description: resetDescription,
       actions: recoveryActions,
     };
@@ -98,16 +107,16 @@ export function usageLimitRecoveryBannerItem(props: RecoveryProps): ComposerBann
     variant: "warning",
     priority: "urgent",
     icon: <OpenAI aria-hidden="true" />,
-    title: "ChatGPT usage limit reached",
+    title: gt("ChatGPT usage limit reached"),
     description: workspaceLimit
-      ? "You've reached your workspace's limit for using your ChatGPT plan in other apps."
+      ? gt("You've reached your workspace's limit for using your ChatGPT plan in other apps.")
       : resetDescription,
     actions: (
       <>
         {recoveryActions}
         {workspaceLimit ? (
           <Button size="xs" variant="ghost" onClick={copyAdminRequest}>
-            Copy request for admin
+            {gt("Copy request for admin")}
           </Button>
         ) : (
           <ChatGptUsageButton size="xs" variant="ghost" />
@@ -118,6 +127,7 @@ export function usageLimitRecoveryBannerItem(props: RecoveryProps): ComposerBann
 }
 
 function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: RecoveryProps) {
+  const gt = useGT();
   const [pending, setPending] = useState(false);
 
   const scheduled =
@@ -132,8 +142,8 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
     if (action === "snooze" && !snoozed && Date.parse(resetAt) <= Date.now()) {
       toastManager.add({
         type: "error",
-        title: "Could not snooze thread",
-        description: "The reset time has passed. Retry the thread manually.",
+        title: gt("Could not snooze thread"),
+        description: gt("The reset time has passed. Retry the thread manually."),
       });
       // The deadline timer can lag after a throttled tab or sleep; disable now.
       deadlineStore(Date.parse(resetAt)).refresh();
@@ -149,8 +159,9 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
     } catch (cause) {
       toastManager.add({
         type: "error",
-        title: action === "resume" ? "Could not change auto-resume" : "Could not snooze thread",
-        description: cause instanceof Error ? cause.message : "An error occurred.",
+        title:
+          action === "resume" ? gt("Could not change auto-resume") : gt("Could not snooze thread"),
+        description: cause instanceof Error ? cause.message : gt("An error occurred."),
       });
     }
     setPending(false);
@@ -160,12 +171,12 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
     <>
       <Button size="xs" variant="ghost" disabled={pending} onClick={() => void toggle("resume")}>
         {pending
-          ? "Saving..."
+          ? gt("Saving...")
           : scheduled
-            ? "Cancel auto-resume"
+            ? gt("Cancel auto-resume")
             : resetPassed
-              ? "Resume now"
-              : "Resume at reset"}
+              ? gt("Resume now")
+              : gt("Resume at reset")}
       </Button>
       <Button
         size="xs"
@@ -173,7 +184,7 @@ function RecoveryActions({ runId, resetAt, recovery, snoozedUntil, onChange }: R
         disabled={pending || (!snoozed && resetPassed)}
         onClick={() => void toggle("snooze")}
       >
-        {pending ? "Saving..." : snoozed ? "Wake now" : "Snooze until reset"}
+        {pending ? gt("Saving...") : snoozed ? gt("Wake now") : gt("Snooze until reset")}
       </Button>
     </>
   );

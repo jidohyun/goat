@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useRef, type Ref } from "react";
 
 import { PlusIcon } from "~/components/solar";
@@ -31,6 +32,7 @@ export function ComposerAttachInput({
 }
 
 export function ComposerAttachButton({ onOpenPicker }: { readonly onOpenPicker: () => void }) {
+  const gt = useGT();
   return (
     <Tooltip>
       <TooltipTrigger
@@ -41,13 +43,13 @@ export function ComposerAttachButton({ onOpenPicker }: { readonly onOpenPicker: 
             size="icon-sm"
             onPointerDown={(event) => event.preventDefault()}
             onClick={onOpenPicker}
-            aria-label="Attach files"
+            aria-label={gt("Attach files")}
           />
         }
       >
         <PlusIcon />
       </TooltipTrigger>
-      <TooltipPopup>Attach files</TooltipPopup>
+      <TooltipPopup>{gt("Attach files")}</TooltipPopup>
     </Tooltip>
   );
 }

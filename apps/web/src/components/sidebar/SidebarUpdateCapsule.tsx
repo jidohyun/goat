@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import { useGT } from "gt-react";
+import { msg, t, useGT, useMessages } from "gt-react";
 import { type ReactNode, useSyncExternalStore } from "react";
 
 import { cn } from "~/lib/utils";
@@ -28,11 +28,11 @@ import {
 import { updateSshRuntimeWhenIdle } from "./useUpdateEverything";
 
 const ACTION_LABELS: Record<NonNullable<UpdateCapsuleView["action"]>, string> = {
-  later: "Later",
-  retry: "Retry",
-  dismiss: "Dismiss",
-  "restart-now": "Restart now",
-  "stop-waiting": "Stop waiting",
+  later: msg("Later"),
+  retry: msg("Retry"),
+  dismiss: msg("Dismiss"),
+  "restart-now": msg("Restart now"),
+  "stop-waiting": msg("Stop waiting"),
 };
 
 function useNow(intervalMs: number | null): number {
@@ -65,16 +65,21 @@ function restartSecondsLeft(run: UpdateEverythingRun, now: number): number | nul
 
 function localStatusLabel(run: UpdateEverythingRun, local: UpdateRunLocalState, now: number) {
   const seconds = restartSecondsLeft(run, now);
-  if (seconds !== null) return `restarts in ${seconds}s`;
-  if (run.phase === "installing") return "restarting";
+  if (seconds !== null) return t("restarts in {seconds}s", { seconds });
+  if (run.phase === "installing") return t("restarting");
   if (run.phase === "local-idle") {
     const count = run.localRunningThreads ?? 0;
-    return `waits for ${count} running ${count === 1 ? "thread" : "threads"}`;
+    return t(
+      "{count, plural, one {waits for # running thread} other {waits for # running threads}}",
+      { count },
+    );
   }
   if (local?.status === "downloading") {
-    return `downloading${local.percent === null ? "" : ` ${Math.floor(local.percent)}%`}`;
+    return local.percent === null
+      ? t("downloading")
+      : t("downloading {percent}%", { percent: Math.floor(local.percent) });
   }
-  return "restarts after the servers";
+  return t("restarts after the servers");
 }
 
 export function SidebarUpdateCapsule({
@@ -89,6 +94,7 @@ export function SidebarUpdateCapsule({
   readonly onRestart?: () => Promise<void>;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const machines = useUpdateRunMachineViews(run);
   const hasActiveMachine = machines.some(
     ({ status }) =>
@@ -105,7 +111,7 @@ export function SidebarUpdateCapsule({
       ? "@min-[5rem]/sidebar-update:block"
       : "@min-[12rem]/sidebar-update:block";
 
-  const actionLabel = ACTION_LABELS[view.action ?? "dismiss"];
+  const actionLabel = m(ACTION_LABELS[view.action ?? "dismiss"]);
   const runAction = () => {
     if (view.action === "later") postponeUpdateRestart();
     else if (view.action === "retry")
@@ -179,16 +185,16 @@ export function SidebarUpdateCapsule({
         <div className="flex flex-col gap-1 text-xs">
           {run.localVersion !== null ? (
             <div className="flex items-center justify-between gap-3">
-              <span>This app</span>
+              <span>{gt("This app")}</span>
               <span className="text-muted-foreground tabular-nums">
                 {localStatusLabel(run, local, now)}
               </span>
             </div>
           ) : onRestart ? (
             <div className="flex items-center justify-between gap-3">
-              <span>This app</span>
+              <span>{gt("This app")}</span>
               <Button size="xs" variant="outline" onClick={() => void onRestart()}>
-                Restart to update
+                {gt("Restart to update")}
               </Button>
             </div>
           ) : null}
@@ -223,7 +229,7 @@ export function SidebarUpdateCapsule({
               </Button>
               {settled && failed && view.action !== "dismiss" ? (
                 <Button size="xs" variant="ghost" onClick={dismissSettledUpdateRunMachines}>
-                  Dismiss
+                  {gt("Dismiss")}
                 </Button>
               ) : null}
             </div>
