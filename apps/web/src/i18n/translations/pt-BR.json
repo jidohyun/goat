@@ -6126,5 +6126,15 @@
   ],
   "aabd9632196ee7e5": "Reconnecting…",
   "bf2453fe8e4297d2": "{count} tokens",
-  "aa94c4ac8f4f002d": "Host:"
+  "aa94c4ac8f4f002d": "Host:",
+  "2589b33a1a2ab957": "No projects in this workspace",
+  "cbbd6a02841f516c": "Add a project, and the pull requests from its repository appear here.",
+  "404ee0e0134b60ae": "Searching every host for “{query}”",
+  "d6f9d51cbbcceaed": "Nothing matches “{query}”",
+  "1c9d6932383d77ae": "The hosts were searched for it. Try fewer words, or search by number, author or branch.",
+  "8b04f78f836b6c11": "Nothing under these filters",
+  "928f3b907784507e": "No pull requests",
+  "5485a3ad8bfad1bd": "Widen the state, involvement or project filter to see more.",
+  "cfb42e1669fd3a50": "Pull requests from every project in this workspace appear here.",
+  "3ab928741d208f41": "Loading..."
 }
