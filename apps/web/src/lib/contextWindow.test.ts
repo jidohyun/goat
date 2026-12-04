@@ -1,3 +1,4 @@
+import { decodeMsg } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
 import { OrchestrationV2ProviderTurnTokenUsage } from "@goat/contracts";
 import * as Schema from "effect/Schema";
@@ -103,7 +104,9 @@ describe("live provider-turn usage (#8144)", () => {
     expect(snapshot?.usedPercentage).toBe(21);
     expect(snapshot?.autoCompactThreshold).toBe(150_000);
     expect(
-      formatContextWindowCompactionMessage("Claude Sonnet 4.6", snapshot?.autoCompactThreshold),
+      decodeMsg(
+        formatContextWindowCompactionMessage("Claude Sonnet 4.6", snapshot?.autoCompactThreshold),
+      ),
     ).toBe("Compacts automatically at about 150,000 tokens.");
   });
 });

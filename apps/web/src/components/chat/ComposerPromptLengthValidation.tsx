@@ -1,3 +1,4 @@
+import { useMessages } from "gt-react";
 import { Button } from "../ui/button";
 
 export function ComposerPromptLengthValidation({
@@ -7,6 +8,7 @@ export function ComposerPromptLengthValidation({
   message: string | null;
   action?: { readonly label: string; readonly onClick: () => void } | null;
 }) {
+  const m = useMessages();
   if (!message) return null;
 
   return (
@@ -16,7 +18,7 @@ export function ComposerPromptLengthValidation({
         className="min-w-0 text-xs text-destructive"
         data-chat-composer-validation="prompt-length"
       >
-        {message}
+        {m(message)}
       </p>
       {action ? (
         <Button

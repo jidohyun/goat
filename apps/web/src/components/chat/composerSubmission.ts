@@ -1,3 +1,4 @@
+import { msg } from "gt-react";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@goat/contracts";
 import { expandAssistantCitationsForProvider } from "@goat/shared/assistantCitations";
 export { sideChatCommandOverAnswer } from "@goat/client-runtime/state/unsent-question-answers";
@@ -30,8 +31,10 @@ export function getComposerPromptLengthValidationMessage(prompt: string): string
   const excessCharacters = inputLength - PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
   if (excessCharacters <= 0) return null;
 
-  const characterLabel = excessCharacters === 1 ? "character" : "characters";
-  return `Prompt is ${excessCharacters.toLocaleString("en-US")} ${characterLabel} over the ${PROVIDER_SEND_TURN_MAX_INPUT_CHARS.toLocaleString("en-US")}-character limit. Shorten or split it before sending.`;
+  return msg(
+    "{count, plural, one {Prompt is # character over the {limit, number}-character limit. Shorten or split it before sending.} other {Prompt is # characters over the {limit, number}-character limit. Shorten or split it before sending.}}",
+    { count: excessCharacters, limit: PROVIDER_SEND_TURN_MAX_INPUT_CHARS },
+  );
 }
 
 export function getComposerSubmissionValidationMessage(

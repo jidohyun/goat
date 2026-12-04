@@ -9,6 +9,7 @@ import {
   expandAssistantCitationsForProvider,
   serializeAssistantCitation,
 } from "@goat/shared/assistantCitations";
+import { decodeMsg } from "gt-react";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -45,7 +46,7 @@ describe("submitComposerDraft", () => {
           dispatchedDrafts.push(draft);
         },
       });
-      validationMessage = result.validationMessage;
+      validationMessage = result.validationMessage && decodeMsg(result.validationMessage);
     };
 
     submit();
@@ -76,7 +77,7 @@ describe("submitComposerDraft", () => {
       onSend,
     });
 
-    expect(result).toEqual({
+    expect({ ...result, validationMessage: decodeMsg(result.validationMessage!) }).toEqual({
       validationMessage:
         "Prompt is 18 characters over the 120,000-character limit. Shorten or split it before sending.",
       didDispatch: false,
@@ -132,7 +133,7 @@ describe("submitComposerDraft", () => {
         onSend,
       });
 
-      expect(result).toEqual({
+      expect({ ...result, validationMessage: decodeMsg(result.validationMessage!) }).toEqual({
         validationMessage:
           "Prompt is 1 character over the 120,000-character limit. Shorten or split it before sending.",
         didDispatch: false,
@@ -163,7 +164,7 @@ describe("submitComposerDraft", () => {
       onSend,
     });
 
-    expect(result).toEqual({
+    expect({ ...result, validationMessage: decodeMsg(result.validationMessage!) }).toEqual({
       validationMessage:
         "Prompt is 1 character over the 120,000-character limit. Shorten or split it before sending.",
       didDispatch: false,

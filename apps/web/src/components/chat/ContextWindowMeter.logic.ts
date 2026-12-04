@@ -1,3 +1,4 @@
+import { msg } from "gt-react";
 import type { ModelSelection, ProviderDriverKind, ProviderInstanceId } from "@goat/contracts";
 import {
   resolveSelectableProviderInstanceEntry,
@@ -74,11 +75,13 @@ export function formatContextWindowCompactionMessage(
   autoCompactThreshold?: number | null,
 ): string {
   if (typeof autoCompactThreshold === "number" && autoCompactThreshold > 0) {
-    return `Compacts automatically at about ${autoCompactThreshold.toLocaleString("en-US")} tokens.`;
+    return msg("Compacts automatically at about {count, number} tokens.", {
+      count: autoCompactThreshold,
+    });
   }
   return modelDisplayName
-    ? `Context for ${modelDisplayName} compacts automatically when needed.`
-    : "Context compacts automatically when needed.";
+    ? msg("Context for {model} compacts automatically when needed.", { model: modelDisplayName })
+    : msg("Context compacts automatically when needed.");
 }
 
 export function formatContextWindowCost(cost: {
