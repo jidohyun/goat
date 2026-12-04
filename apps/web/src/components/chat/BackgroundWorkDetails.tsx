@@ -1,4 +1,4 @@
-import { useGT } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import type { OrchestrationV2PendingBackgroundTask } from "@goat/contracts";
 import { backgroundWorkHoldsCompletion } from "@goat/shared/orchestrationV2PendingBackgroundWork";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
@@ -43,10 +43,12 @@ export function BackgroundWorkDetails({
                 </p>
                 {task.startedAt ? (
                   <p className="text-xs text-muted-foreground">
-                    Started{" "}
-                    <time dateTime={task.startedAt}>
-                      {new Date(task.startedAt).toLocaleString(locale)}
-                    </time>
+                    <T>
+                      Started{" "}
+                      <time dateTime={task.startedAt}>
+                        <Var>{new Date(task.startedAt).toLocaleString(locale)}</Var>
+                      </time>
+                    </T>
                   </p>
                 ) : null}
                 {task.command ? (

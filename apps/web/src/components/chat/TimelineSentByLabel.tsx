@@ -1,4 +1,4 @@
-import { useGT } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import type { EnvironmentId, MessageId, ThreadId } from "@goat/contracts";
 import { ArrowUpRightIcon, MessagesSquareIcon } from "~/components/solar";
 
@@ -101,14 +101,16 @@ export function TimelineSentByLabel(props: {
           <TooltipPopup>{detail}</TooltipPopup>
         </Tooltip>
       ) : (
-        <>
+        <T>
           <span className="shrink-0">Sent by</span>{" "}
-          <Tooltip>
-            {nameNode}
-            <TooltipPopup>{detail}</TooltipPopup>
-          </Tooltip>{" "}
+          <Var>
+            <Tooltip>
+              {nameNode}
+              <TooltipPopup>{detail}</TooltipPopup>
+            </Tooltip>
+          </Var>{" "}
           <span className="shrink-0">from another thread</span>
-        </>
+        </T>
       )}
     </p>
   );

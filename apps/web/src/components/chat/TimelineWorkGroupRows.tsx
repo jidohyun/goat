@@ -1,4 +1,4 @@
-import { useGT } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import { WorkLogButton, WorkLogList, WorkLogRow } from "./WorkLog";
 import { isSelectionClick } from "./selectionClick";
 import type { WorktreeSetupSnapshot } from "@goat/contracts";
@@ -356,9 +356,12 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
   ) : compacting ? (
     <CompactingLabel createdAt={row.createdAt} />
   ) : row.createdAt ? (
-    <>
-      Working for <WorkingTimer createdAt={row.createdAt} />
-    </>
+    <T>
+      Working for{" "}
+      <Var>
+        <WorkingTimer createdAt={row.createdAt} />
+      </Var>
+    </T>
   ) : (
     gt("Working...")
   );
@@ -430,7 +433,12 @@ function CompactingLabel({ createdAt }: { createdAt: string | null }) {
       <Minimize2Icon aria-hidden="true" className="size-3" />
       {createdAt ? (
         <span>
-          Compacting for <WorkingTimer createdAt={createdAt} />
+          <T>
+            Compacting for{" "}
+            <Var>
+              <WorkingTimer createdAt={createdAt} />
+            </Var>
+          </T>
         </span>
       ) : (
         gt("Compacting…")

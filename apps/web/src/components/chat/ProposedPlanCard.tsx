@@ -1,4 +1,4 @@
-import { useGT } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "@goat/shared/proposedPlanText";
 import { memo, useState, useId } from "react";
 import { findRevealRef } from "./markdownFindContext";
@@ -284,7 +284,13 @@ function SavePlanToWorkspaceForm({
       <DialogHeader>
         <DialogTitle>{gt("Save plan to workspace")}</DialogTitle>
         <DialogDescription>
-          Enter a path relative to <code>{workspaceRoot ?? "the workspace"}</code>.
+          <T>
+            Enter a path relative to{" "}
+            <code>
+              <Var>{workspaceRoot ?? gt("the workspace")}</Var>
+            </code>
+            .
+          </T>
         </DialogDescription>
       </DialogHeader>
       <DialogPanel>

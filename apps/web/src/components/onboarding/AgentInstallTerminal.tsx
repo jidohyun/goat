@@ -8,7 +8,7 @@ import {
 } from "@goat/contracts";
 import { scopeThreadRef } from "@goat/client-runtime/environment";
 import * as Schema from "effect/Schema";
-import { useGT } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { TYPOGRAPHY_ADVANCED_STORAGE_KEY } from "../../appearanceFonts";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
@@ -165,10 +165,13 @@ export function AgentInstallTerminal({
           {!canOperateTerminal ? (
             gt("This connection cannot control terminals.")
           ) : setupState === "writeFailed" ? (
-            <>
-              Run <code className="rounded bg-muted px-1 font-mono">{command}</code> in this
-              terminal.
-            </>
+            <T>
+              Run{" "}
+              <code className="rounded bg-muted px-1 font-mono">
+                <Var>{command}</Var>
+              </code>{" "}
+              in this terminal.
+            </T>
           ) : setupState === "ready" ? (
             gt("Review the command, then press Enter to run it.")
           ) : setupState === "openFailed" ? (

@@ -24,7 +24,7 @@ import {
   SquareIcon,
   TriangleAlertIcon,
 } from "~/components/solar";
-import { t, useGT } from "gt-react";
+import { T, t, useGT, Var } from "gt-react";
 import { Fragment, useState } from "react";
 import { cn } from "~/lib/utils";
 import {
@@ -329,22 +329,26 @@ export function branchMismatchBannerItem(input: {
     icon: <GitBranchIcon />,
     title: (
       <span className="flex min-w-0 items-baseline gap-1.5">
-        <span className="shrink-0 font-normal text-muted-foreground">Branch changed from</span>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <code className="min-w-0 truncate font-medium text-foreground">
-                {mismatch.threadBranch}
-              </code>
-            }
-          />
-          <TooltipPopup side="top">
-            {t(
-              "This thread last ran on {threadBranch}. Sending will continue on {currentBranch}.",
-              { threadBranch: mismatch.threadBranch, currentBranch: mismatch.currentBranch },
-            )}
-          </TooltipPopup>
-        </Tooltip>
+        <T>
+          <span className="shrink-0 font-normal text-muted-foreground">Branch changed from</span>
+          <Var>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <code className="min-w-0 truncate font-medium text-foreground">
+                    {mismatch.threadBranch}
+                  </code>
+                }
+              />
+              <TooltipPopup side="top">
+                {t(
+                  "This thread last ran on {threadBranch}. Sending will continue on {currentBranch}.",
+                  { threadBranch: mismatch.threadBranch, currentBranch: mismatch.currentBranch },
+                )}
+              </TooltipPopup>
+            </Tooltip>
+          </Var>
+        </T>
       </span>
     ),
     actions: (

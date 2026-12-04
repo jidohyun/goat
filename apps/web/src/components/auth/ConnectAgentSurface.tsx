@@ -1,5 +1,5 @@
 import { normalizePairingCode } from "@goat/shared/pairingCode";
-import { msg, useGT, useMessages } from "gt-react";
+import { msg, T, useGT, useMessages, Var } from "gt-react";
 import {
   type AuthMcpApprovalDecision,
   type AuthMcpApprovalDetails,
@@ -214,10 +214,13 @@ export function ConnectAgentSurface({
       <ConnectAgentHeading
         title={gt("Connect {clientName}", { clientName: details.clientName })}
         description={
-          <>
+          <T>
             This agent wants to use the threads in every project on{" "}
-            <span className="font-medium text-foreground">{details.environmentHost}</span>.
-          </>
+            <span className="font-medium text-foreground">
+              <Var>{details.environmentHost}</Var>
+            </span>
+            .
+          </T>
         }
       />
       <p className="mt-2 text-xs text-muted-foreground">
@@ -227,11 +230,13 @@ export function ConnectAgentSurface({
             { redirectHost: details.redirectHost },
           )
         ) : (
-          <>
+          <T>
             The name is chosen by the agent. Approval gives access to whoever runs{" "}
-            <span className="font-medium text-foreground">{details.redirectHost}</span>. Only
-            approve a sign-in you just started there.
-          </>
+            <span className="font-medium text-foreground">
+              <Var>{details.redirectHost}</Var>
+            </span>
+            . Only approve a sign-in you just started there.
+          </T>
         )}
       </p>
 
@@ -327,8 +332,10 @@ export function ConnectAgentSurface({
               value={pairingCode}
             />
             <p className="text-xs text-muted-foreground">
-              Create one in Settings → Connections, or run <code>goat auth pairing create</code> on
-              this machine.
+              <T>
+                Create one in Settings → Connections, or run <code>goat auth pairing create</code>{" "}
+                on this machine.
+              </T>
             </p>
           </div>
         )}

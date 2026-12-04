@@ -86,7 +86,7 @@ import { Spinner } from "../ui/spinner";
 import { WizardPanel, WizardSteps, WizardPopup, WizardHeader } from "./OnboardingWizard";
 import { Dialog } from "../ui/dialog";
 import { toastManager } from "../ui/toast";
-import { msg, useGT, useMessages } from "gt-react";
+import { msg, T, useGT, useMessages } from "gt-react";
 import { SkippedImportDetails } from "./SkippedImportDetails";
 import { cn } from "../../lib/utils";
 
@@ -433,17 +433,19 @@ function ConnectionStep({
       ) : null}
       <div className="mt-6 flex flex-col-reverse gap-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
         <p className="min-w-0 text-xs leading-relaxed text-muted-foreground">
-          GOAT collects product usage data to help us improve it. To read more about how your data
-          is used and how to opt out, see our{" "}
-          <a
-            className="underline underline-offset-2 hover:text-foreground"
-            href={PRIVACY_POLICY_URL}
-            target="_blank"
-            rel="noreferrer noopener"
-          >
-            privacy policy
-          </a>
-          .
+          <T>
+            GOAT collects product usage data to help us improve it. To read more about how your data
+            is used and how to opt out, see our{" "}
+            <a
+              className="underline underline-offset-2 hover:text-foreground"
+              href={PRIVACY_POLICY_URL}
+              target="_blank"
+              rel="noreferrer noopener"
+            >
+              privacy policy
+            </a>
+            .
+          </T>
         </p>
         <Button
           className="shrink-0 self-end"
@@ -640,12 +642,16 @@ function PairingForm({
           </div>
           <CollapsiblePanel>
             <p className="pt-3 text-sm text-muted-foreground">
-              On the computer with your code, start GOAT or run{" "}
-              <code className="font-mono">goat serve</code>, then run:
+              <T>
+                On the computer with your code, start GOAT or run{" "}
+                <code className="font-mono">goat serve</code>, then run:
+              </T>
             </p>
             <CommandBlock command="goat pair" className="mt-2" />
             <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-              On a tailnet, run <code className="font-mono">goat pair --tailscale</code> instead.
+              <T>
+                On a tailnet, run <code className="font-mono">goat pair --tailscale</code> instead.
+              </T>
             </p>
           </CollapsiblePanel>
         </Collapsible>

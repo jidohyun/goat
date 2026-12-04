@@ -1,4 +1,4 @@
-import { useGT } from "gt-react";
+import { T, useGT, Var } from "gt-react";
 import { useClientSettings } from "../../hooks/useSettings";
 import { formatTimeOfDay } from "../../timestampFormat";
 import type { TimestampFormat } from "@goat/contracts/settings";
@@ -58,7 +58,12 @@ function taskScheduleLine(
       {task.enabled && task.nextRunAt !== null ? (
         <>
           {" · "}
-          {gt("next")} <ScheduledRelativeLabel value={task.nextRunAt} />
+          <T>
+            next{" "}
+            <Var>
+              <ScheduledRelativeLabel value={task.nextRunAt} />
+            </Var>
+          </T>
         </>
       ) : task.enabled ? (
         ""
