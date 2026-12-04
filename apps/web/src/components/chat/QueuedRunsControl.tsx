@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { composerFileLinksToPlainText } from "@goat/shared/composerInlineTokens";
 import { scopeThreadRef, scopedThreadKey } from "@goat/client-runtime/environment";
 import {
@@ -70,6 +71,7 @@ function QueuedSender({
   environmentId: EnvironmentId;
   message: ThreadQueueProjection["messages"][number];
 }) {
+  const gt = useGT();
   const presentation = resolveUserMessagePresentation(message);
   const sender = useQuietThreadShell(
     message.senderThreadId && presentation.attribution === "agent"
@@ -84,15 +86,15 @@ function QueuedSender({
   const label =
     presentation.attribution === "automation"
       ? (tasks.data?.tasks.find((task) => task.id === presentation.scheduledTaskId)?.title ??
-        "Automation")
+        gt("Automation"))
       : presentation.attribution === "agent"
         ? message.senderThreadId
-          ? sender?.title.trim() || "Agent"
-          : (message.context?.remoteSender?.title ?? "Agent")
+          ? sender?.title.trim() || gt("Agent")
+          : (message.context?.remoteSender?.title ?? gt("Agent"))
         : presentation.attribution !== "guest" &&
             message.createdBy === "agent" &&
             message.creationSource === "server"
-          ? "Sent by GOAT"
+          ? gt("Sent by GOAT")
           : null;
   return label ? <span className="shrink-0 text-muted-foreground">{label}</span> : null;
 }
@@ -125,6 +127,7 @@ export function QueuedRunsControl({
   readonly onEditQueuedRun: (request: EditQueuedRunRequest) => void;
   readonly onCancelEdit: () => void;
 }) {
+  const gt = useGT();
   const projection = useQuietThreadProjection(
     scopeThreadRef(props.environmentId, props.threadId),
   )?.projection;
@@ -245,8 +248,8 @@ export function QueuedRunsControl({
       const error = squashAtomCommandFailure(result);
       toastManager.add({
         type: "error",
-        title: "Could not send queued message",
-        description: error instanceof Error ? error.message : "Try again.",
+        title: gt("Could not send queued message"),
+        description: error instanceof Error ? error.message : gt("Try again."),
       });
     }
   };
@@ -298,14 +301,16 @@ export function QueuedRunsControl({
     <ComposerBanner.Attachment>
       <ComposerBanner.Root
         role="region"
-        aria-label={`${items.length} queued message${items.length === 1 ? "" : "s"}`}
+        aria-label={gt("{count, plural, one {# queued message} other {# queued messages}}", {
+          count: items.length,
+        })}
         aria-live="polite"
         data-chat-composer-collapsed-controls="true"
         className="relative z-0"
       >
         <ComposerBanner.Row
           render={<button type="button" />}
-          aria-label={expanded ? "Collapse queued messages" : "Expand queued messages"}
+          aria-label={expanded ? gt("Collapse queued messages") : gt("Expand queued messages")}
           aria-expanded={expanded}
           aria-controls={queueListId}
           onPointerDown={(event) => event.preventDefault()}
@@ -314,7 +319,9 @@ export function QueuedRunsControl({
           <ComposerBanner.Icon>
             <ListOrderedIcon />
           </ComposerBanner.Icon>
-          <ComposerBanner.Content className="text-muted-foreground">Queued</ComposerBanner.Content>
+          <ComposerBanner.Content className="text-muted-foreground">
+            {gt("Queued")}
+          </ComposerBanner.Content>
           <ComposerBanner.Actions>
             <ComposerBanner.Count>{items.length}</ComposerBanner.Count>
             <ComposerBanner.ToggleIcon expanded={expanded} />
@@ -396,7 +403,7 @@ export function QueuedRunsControl({
                       <Button
                         size="icon-xs"
                         variant="ghost-muted"
-                        aria-label="Reorder queued message (drag, or press the arrow keys)"
+                        aria-label={gt("Reorder queued message (drag, or press the arrow keys)")}
                         className="cursor-grab active:cursor-grabbing disabled:cursor-default"
                         disabled={busyRunId !== null}
                         onPointerDown={() => {
@@ -419,10 +426,12 @@ export function QueuedRunsControl({
                     ) : null}
                   </ComposerBanner.Icon>
                   <ComposerBanner.Content className="text-foreground/80">
-                    {isEditing ? <span className="sr-only">Editing queued message: </span> : null}
+                    {isEditing ? (
+                      <span className="sr-only">{gt("Editing queued message:")} </span>
+                    ) : null}
                     {item.pending ? (
                       <Clock3Icon
-                        aria-label="Saving queued message"
+                        aria-label={gt("Saving queued message")}
                         className="size-3 shrink-0 text-muted-foreground/60"
                       />
                     ) : null}
@@ -432,7 +441,7 @@ export function QueuedRunsControl({
                           <button
                             key={thumbnail.key}
                             type="button"
-                            aria-label={`Preview ${thumbnail.name}`}
+                            aria-label={gt("Preview {name}", { name: thumbnail.name })}
                             disabled={!thumbnail.url}
                             onClick={() => {
                               const available = item.thumbnails.filter(
@@ -493,10 +502,10 @@ export function QueuedRunsControl({
                       <Button
                         size="xs"
                         variant="ghost"
-                        aria-label="Cancel editing queued message"
+                        aria-label={gt("Cancel editing queued message")}
                         onClick={props.onCancelEdit}
                       >
-                        Cancel
+                        {gt("Cancel")}
                       </Button>
                     ) : (
                       <>
@@ -506,7 +515,7 @@ export function QueuedRunsControl({
                               <Button
                                 size="icon-xs"
                                 variant="ghost-muted"
-                                aria-label="Edit queued message"
+                                aria-label={gt("Edit queued message")}
                                 disabled={
                                   item.runId === null ||
                                   !item.editable ||
@@ -534,7 +543,11 @@ export function QueuedRunsControl({
                           </TooltipTrigger>
                           <TooltipPopup>
                             {props.editBlockedReason ??
-                              `Edit in the composer${item.serverIndex === queued.length - 1 && props.editShortcutLabel ? ` (${props.editShortcutLabel})` : ""}`}
+                              (item.serverIndex === queued.length - 1 && props.editShortcutLabel
+                                ? gt("Edit in the composer ({shortcut})", {
+                                    shortcut: props.editShortcutLabel,
+                                  })
+                                : gt("Edit in the composer"))}
                           </TooltipPopup>
                         </Tooltip>
                         <Tooltip>
@@ -550,18 +563,28 @@ export function QueuedRunsControl({
                               }}
                             >
                               <CornerUpRightIcon />
-                              {workflow?.canSendNow ? "Send now" : "Steer"}
+                              {workflow?.canSendNow ? gt("Send now") : gt("Steer")}
                             </Button>
                           </TooltipTrigger>
                           <TooltipPopup>
-                            {`${workflow?.canSendNow ? "Start a turn with this message" : "Send as a steer instead"}${item.serverIndex === 0 && props.steerShortcutLabel ? ` (${props.steerShortcutLabel})` : ""}`}
+                            {item.serverIndex === 0 && props.steerShortcutLabel
+                              ? workflow?.canSendNow
+                                ? gt("Start a turn with this message ({shortcut})", {
+                                    shortcut: props.steerShortcutLabel,
+                                  })
+                                : gt("Send as a steer instead ({shortcut})", {
+                                    shortcut: props.steerShortcutLabel,
+                                  })
+                              : workflow?.canSendNow
+                                ? gt("Start a turn with this message")
+                                : gt("Send as a steer instead")}
                           </TooltipPopup>
                         </Tooltip>
                         <Tooltip>
                           <TooltipTrigger
                             render={
                               <ComposerBanner.Dismiss
-                                aria-label="Remove queued message"
+                                aria-label={gt("Remove queued message")}
                                 disabled={item.runId === null || busyRunId !== null}
                                 onClick={() => {
                                   if (item.runId !== null) void remove(item.runId);
@@ -569,7 +592,7 @@ export function QueuedRunsControl({
                               />
                             }
                           />
-                          <TooltipPopup>Remove from queue</TooltipPopup>
+                          <TooltipPopup>{gt("Remove from queue")}</TooltipPopup>
                         </Tooltip>
                       </>
                     )}

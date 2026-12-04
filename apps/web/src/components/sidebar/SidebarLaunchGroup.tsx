@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { scopeThreadRef, scopedThreadKey } from "@goat/client-runtime/environment";
 import { ChevronRightIcon } from "~/components/solar";
 import type { ReactNode } from "react";
@@ -33,6 +34,7 @@ export function SidebarLaunchGroup<T extends LaunchFoldThread>(props: {
   readonly onShowAll: (parentKey: string) => void;
   readonly renderRow: (thread: T) => ReactNode;
 }) {
+  const gt = useGT();
   const summary = summarizeLaunchGroup(
     props.threads.map(
       (thread) =>
@@ -47,7 +49,7 @@ export function SidebarLaunchGroup<T extends LaunchFoldThread>(props: {
       <button
         type="button"
         aria-expanded={props.expanded}
-        aria-label={`Launched threads: ${text}`}
+        aria-label={gt("Launched threads: {summary}", { summary: text })}
         onClick={() => props.onToggle(props.parentKey)}
         className={cn(LINE_CLASS, "pr-2 pl-3")}
       >
@@ -67,7 +69,7 @@ export function SidebarLaunchGroup<T extends LaunchFoldThread>(props: {
         </span>
       </button>
       {props.expanded ? (
-        <ul role="group" aria-label="Launched threads" className="flex flex-col gap-px pl-3">
+        <ul role="group" aria-label={gt("Launched threads")} className="flex flex-col gap-px pl-3">
           {props.shownChildren.map((child) => props.renderRow(child))}
           {hidden > 0 ? (
             <li>
@@ -76,7 +78,7 @@ export function SidebarLaunchGroup<T extends LaunchFoldThread>(props: {
                 onClick={() => props.onShowAll(props.parentKey)}
                 className={cn(LINE_CLASS, "px-3")}
               >
-                +{hidden} more
+                {gt("+{count} more", { count: hidden })}
               </button>
             </li>
           ) : null}

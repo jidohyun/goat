@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useWordWrap } from "~/hooks/useWordWrap";
 import { PlayIcon, TextWrapIcon as WrapTextIcon, CheckIcon, CopyIcon } from "~/components/solar";
 import { toHtml } from "hast-util-to-html";
@@ -104,6 +105,7 @@ function MarkdownCodeBlockTitleContent({
   language: string;
   theme: "light" | "dark";
 }) {
+  const gt = useGT();
   if (fenceTitle) {
     return (
       <>
@@ -121,7 +123,10 @@ function MarkdownCodeBlockTitleContent({
     <Tooltip>
       <TooltipTrigger
         render={
-          <span className="inline-flex shrink-0 rounded-sm" aria-label={`Language: ${language}`} />
+          <span
+            className="inline-flex shrink-0 rounded-sm"
+            aria-label={gt("Language: {language}", { language })}
+          />
         }
       >
         <PierreEntryIcon pathValue={fileName} kind="file" theme={theme} className="size-3.5" />
@@ -154,6 +159,7 @@ export function MarkdownCodeBlock({
   diagram?: boolean;
   children: ReactNode;
 }) {
+  const gt = useGT();
   const { copyToClipboard, isCopied: copied } = useCopyToClipboard({
     timeout: 1200,
     onError: (cause) =>
@@ -168,8 +174,8 @@ export function MarkdownCodeBlock({
   });
   const defaultWrapped = useClientSettings((settings) => settings.wordWrap);
   const [wrapped, setWrapOverride] = useWordWrap(defaultWrapped);
-  const wrapLabel = wrapped ? "Disable line wrap" : "Wrap lines";
-  const copyLabel = copied ? "Copied" : "Copy code";
+  const wrapLabel = wrapped ? gt("Disable line wrap") : gt("Wrap lines");
+  const copyLabel = copied ? gt("Copied") : gt("Copy code");
   const command = code.trim();
   const canRun =
     onRunShellCommand !== undefined &&
@@ -234,7 +240,7 @@ export function MarkdownCodeBlock({
         <span
           className={cn("flex items-center gap-0.5", HOVER_REVEAL)}
           role="toolbar"
-          aria-label="Code block actions"
+          aria-label={gt("Code block actions")}
         >
           {canWrap ? (
             <Tooltip>
@@ -264,13 +270,13 @@ export function MarkdownCodeBlock({
                     variant="ghost-muted"
                     size="icon-xs"
                     onClick={() => onRunShellCommand(command)}
-                    aria-label="Run in terminal"
+                    aria-label={gt("Run in terminal")}
                   />
                 }
               >
                 <PlayIcon className="size-3" />
               </TooltipTrigger>
-              <TooltipPopup side="top">Run in terminal</TooltipPopup>
+              <TooltipPopup side="top">{gt("Run in terminal")}</TooltipPopup>
             </Tooltip>
           ) : null}
           {viewToggle}

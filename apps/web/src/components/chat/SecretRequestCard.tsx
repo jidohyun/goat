@@ -1,3 +1,4 @@
+import { msg, useGT, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import {
   SECRET_REQUEST_DEFAULT_PLACEHOLDER,
@@ -29,11 +30,11 @@ import { WorkLogRow } from "./WorkLog";
 
 const EMPTY_CARD = { number: "", expiryMonth: "", expiryYear: "", cvc: "", name: "" };
 const CARD_FIELDS = [
-  ["number", "Card number"],
-  ["expiryMonth", "Expiry month"],
-  ["expiryYear", "Expiry year"],
-  ["cvc", "CVC"],
-  ["name", "Name on card"],
+  ["number", msg("Card number")],
+  ["expiryMonth", msg("Expiry month")],
+  ["expiryYear", msg("Expiry year")],
+  ["cvc", msg("CVC")],
+  ["name", msg("Name on card")],
 ] as const;
 
 export function SecretRequestCard(props: {
@@ -69,6 +70,8 @@ function PendingSecretRequestForm(props: {
   readonly environmentId: EnvironmentId;
   readonly item: SecretRequestItem;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const { item } = props;
   const canAnswer = useAtomValue(
     serverEnvironment.answerSecretRequest.permissionAtom(props.environmentId),
@@ -184,9 +187,9 @@ function PendingSecretRequestForm(props: {
       </div>
       {!login && !card && providers.length > 0 ? (
         <label>
-          Secret source
+          {gt("Secret source")}
           <select
-            aria-label="Secret source"
+            aria-label={gt("Secret source")}
             value={providerId}
             onChange={(event) => {
               setProviderId(event.currentTarget.value);
@@ -194,7 +197,7 @@ function PendingSecretRequestForm(props: {
             }}
             disabled={!canAnswer || submitting}
           >
-            <option value="">Enter value</option>
+            <option value="">{gt("Enter value")}</option>
             {providers.map((provider) => (
               <option key={provider.id} value={provider.id}>
                 {provider.label}
@@ -210,7 +213,7 @@ function PendingSecretRequestForm(props: {
             return (
               <div key={key} className="flex min-w-0 flex-col gap-1">
                 <label htmlFor={id} className="text-sm text-foreground">
-                  {label}
+                  {m(label)}
                 </label>
                 <Input
                   id={id}
@@ -238,13 +241,13 @@ function PendingSecretRequestForm(props: {
               !canAnswer || submitting || secretRequestAnswerInput(item, cardReply) === null
             }
           >
-            Save securely
+            {gt("Save securely")}
           </Button>
         </div>
       ) : login ? (
         <div className="flex min-w-0 flex-col gap-2">
           <label htmlFor={inputId} className="text-sm text-foreground">
-            Username
+            {gt("Username")}
           </label>
           <Input
             id={inputId}
@@ -260,7 +263,7 @@ function PendingSecretRequestForm(props: {
             onChange={(event) => setUsername(event.currentTarget.value)}
           />
           <label htmlFor={passwordId} className="text-sm text-foreground">
-            Password
+            {gt("Password")}
           </label>
           <Input
             id={passwordId}
@@ -279,7 +282,7 @@ function PendingSecretRequestForm(props: {
             onChange={(event) => setSecret(event.currentTarget.value)}
           />
           <label htmlFor={setupKeyId} className="text-sm text-foreground">
-            Authenticator setup key (optional)
+            {gt("Authenticator setup key (optional)")}
           </label>
           <Input
             id={setupKeyId}
@@ -301,7 +304,7 @@ function PendingSecretRequestForm(props: {
               !canAnswer || submitting || username.trim().length === 0 || secret.trim().length === 0
             }
           >
-            Save securely
+            {gt("Save securely")}
           </Button>
         </div>
       ) : (
@@ -342,7 +345,7 @@ function PendingSecretRequestForm(props: {
                 : secret.trim().length === 0)
             }
           >
-            Save securely
+            {gt("Save securely")}
           </Button>
         </div>
       )}
@@ -366,7 +369,7 @@ function PendingSecretRequestForm(props: {
           disabled={!canAnswer || submitting}
           onClick={() => void send({ type: "decline" })}
         >
-          Decline
+          {gt("Decline")}
         </Button>
       </div>
     </form>

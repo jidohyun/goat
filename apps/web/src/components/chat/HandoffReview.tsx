@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import type { HandoffHuman } from "@goat/contracts";
 import { Button } from "../ui/button";
 
@@ -14,13 +15,14 @@ export function HandoffReview(props: {
   onCancel?: () => void;
   cancelLabel?: string;
 }) {
+  const gt = useGT();
   const { human } = props;
   return (
     <div className="flex min-w-0 flex-col gap-2 text-sm">
       <p className="whitespace-pre-wrap text-foreground">{human.location}</p>
       {human.fingerprint ? (
         <>
-          <p>If your server provider shows a host key, check that it matches.</p>
+          <p>{gt("If your server provider shows a host key, check that it matches.")}</p>
           <code className="select-all break-all font-mono">{human.fingerprint}</code>
         </>
       ) : null}
@@ -31,19 +33,20 @@ export function HandoffReview(props: {
           target="_blank"
           rel="noopener noreferrer"
         >
-          Open sign-in page
+          {gt("Open sign-in page")}
         </a>
       ) : null}
       {human.userCode ? (
         <p>
-          Enter code: <code className="select-all font-mono">{human.userCode}</code>
+          {gt("Enter code:")} <code className="select-all font-mono">{human.userCode}</code>
         </p>
       ) : null}
       {human.command ? (
         <>
           <p>
-            Run this in your own terminal on the computer that runs GOAT. If the server asks for a
-            password, enter it there; GOAT never sees it.
+            {gt(
+              "Run this in your own terminal on the computer that runs GOAT. If the server asks for a password, enter it there; GOAT never sees it.",
+            )}
           </p>
           <pre className="overflow-x-auto whitespace-pre-wrap rounded-md bg-muted p-3">
             <code className="select-all">{human.command}</code>
@@ -51,7 +54,7 @@ export function HandoffReview(props: {
         </>
       ) : null}
       <p className="text-xs text-muted-foreground">
-        Only you see these details. The agent never does.
+        {gt("Only you see these details. The agent never does.")}
       </p>
       <div className="flex flex-wrap gap-2">
         <Button
@@ -74,7 +77,7 @@ export function HandoffReview(props: {
             disabled={props.busy || !props.allowed}
             onClick={props.onDecline}
           >
-            Decline
+            {gt("Decline")}
           </Button>
         ) : null}
         {props.onCancel ? (
@@ -83,7 +86,7 @@ export function HandoffReview(props: {
             disabled={props.busy || !props.allowed}
             onClick={props.onCancel}
           >
-            {props.cancelLabel ?? "Cancel request"}
+            {props.cancelLabel ?? gt("Cancel request")}
           </Button>
         ) : null}
       </div>
