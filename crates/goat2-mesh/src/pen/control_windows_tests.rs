@@ -280,9 +280,17 @@ async fn data_written_before_a_drop_still_reaches_the_node() {
         let (conn, _) = listener.accept().unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let mut all = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut &conn, &mut all);
-        let _ = tx.send(all.len());
+        // a slow node: 4 KiB every 10 ms, so the bridge still holds bytes when the caller drops the stream
+        let mut total = 0;
+        let mut chunk = [0u8; 4096];
+        loop {
+            match std::io::Read::read(&mut &conn, &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => total += n,
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = tx.send(total);
     });
     let mut stream = connect(&d.node()).await.expect("connect");
     let threads = stream.bridge_threads();
