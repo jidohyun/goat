@@ -257,7 +257,8 @@ impl UsageLedgerService {
         rx
     }
 
-    /// Trigger a non-blocking background refresh (coalesced with any in-flight scan).
+    /// Trigger a non-blocking background refresh: the background loop runs a scan that starts
+    /// after this call (coalesced with other fresh requests).
     pub fn trigger_refresh(&self) {
         self.start_background();
         self.inner.explicit_wake.store(true, Ordering::Release);
@@ -476,8 +477,9 @@ impl UsageLedgerService {
     async fn background_loop(self) {
         loop {
             if self.inner.tx.receiver_count() > 0 {
-                if !self.has_scanned() || self.inner.explicit_wake.swap(false, Ordering::AcqRel) {
-                    let _ = self.run_single_flight_scan(false).await;
+                let explicit = self.inner.explicit_wake.swap(false, Ordering::AcqRel);
+                if explicit || !self.has_scanned() {
+                    let _ = self.run_single_flight_scan(explicit).await;
                 }
                 loop {
                     if self.inner.tx.receiver_count() == 0 {
@@ -485,10 +487,11 @@ impl UsageLedgerService {
                     }
                     tokio::select! {
                         _ = self.inner.wake.notified() => {
-                            if self.inner.explicit_wake.swap(false, Ordering::AcqRel)
+                            let explicit = self.inner.explicit_wake.swap(false, Ordering::AcqRel);
+                            if explicit
                                 || (self.inner.tx.receiver_count() > 0 && !self.has_scanned())
                             {
-                                let _ = self.run_single_flight_scan(false).await;
+                                let _ = self.run_single_flight_scan(explicit).await;
                             }
                         }
                         _ = tokio::time::sleep(self.inner.refresh_interval) => {
@@ -503,7 +506,7 @@ impl UsageLedgerService {
                 if self.inner.tx.receiver_count() == 0
                     && self.inner.explicit_wake.swap(false, Ordering::AcqRel)
                 {
-                    let _ = self.run_single_flight_scan(false).await;
+                    let _ = self.run_single_flight_scan(true).await;
                 }
             }
         }
@@ -905,6 +908,68 @@ mod tests {
         assert_eq!(snap.all.totals.total_tokens, 750);
 
         drop(rx);
+        svc.shutdown();
+    }
+
+    /// A bounded fresh query that times out behind an older scan hands its refresh to the background
+    /// loop, which must scan again after that scan instead of joining it.
+    #[tokio::test]
+    async fn timed_out_fresh_query_still_refreshes_after_the_older_scan() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let now_ts = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        write_codex_session(home.path(), "sess-a", &now_ts, 400, 100);
+
+        let cfg = UsageLedgerConfig::new(home.path(), Some(data.path().to_path_buf()));
+        let svc = UsageLedgerService::with_refresh_interval(cfg, Duration::from_secs(60));
+        let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *svc.inner
+            .scan_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+            let _ = read_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        }));
+
+        // A first-load query owns a scan that reads sess-a, then parks before publishing.
+        let first_load = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.query(false).await }
+        });
+        tokio::task::spawn_blocking(move || read_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("first-load scan read the disk and reached the gate");
+
+        write_codex_session(home.path(), "sess-b", &now_ts, 200, 50);
+        let first_load_waiters = svc.inner.scan_done_tx.receiver_count();
+        let timed_out = svc.query_bounded(true, Duration::from_millis(50)).await;
+        assert_eq!(
+            timed_out.all.totals.event_count, 0,
+            "cached snapshot on timeout"
+        );
+
+        // The woken background loop now waits on the in-flight scan; only then let it finish.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while svc.inner.scan_done_tx.receiver_count() <= first_load_waiters {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background loop waits on the in-flight scan");
+        release_tx.send(()).unwrap();
+        assert_eq!(first_load.await.unwrap().all.totals.event_count, 1);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while svc.snapshot().all.totals.event_count != 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("background loop scanned again and published sess-b");
+        assert_eq!(svc.snapshot().all.totals.total_tokens, 750);
+
         svc.shutdown();
     }
 
