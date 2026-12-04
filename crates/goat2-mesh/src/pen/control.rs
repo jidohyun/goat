@@ -513,3 +513,6 @@ where
 #[cfg(test)]
 #[path = "control_tests.rs"]
 mod tests;
+#[cfg(all(test, windows))]
+#[path = "control_windows_tests.rs"]
+mod windows_tests;
