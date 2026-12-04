@@ -1,3 +1,4 @@
+import { msg, useGT, useMessages } from "gt-react";
 import { memo, type MouseEventHandler, type PointerEventHandler } from "react";
 import {
   ArrowUpIcon,
@@ -73,15 +74,15 @@ const formatPendingPrimaryActionLabel = (input: {
   questionIndex: number;
 }) => {
   if (input.isResponding) {
-    return "Submitting...";
+    return msg("Submitting...");
   }
   if (input.compact) {
-    return input.isLastQuestion ? "Submit" : "Next";
+    return input.isLastQuestion ? msg("Submit") : msg("Next");
   }
   if (!input.isLastQuestion) {
-    return "Next question";
+    return msg("Next question");
   }
-  return input.questionIndex > 0 ? "Submit answers" : "Submit answer";
+  return input.questionIndex > 0 ? msg("Submit answers") : msg("Submit answer");
 };
 
 const messageActionPillClassName =
@@ -131,8 +132,10 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   keepFullHistory = false,
   onToggleKeepFullHistory,
 }: ComposerPrimaryActionsProps) {
+  const gt = useGT();
+  const m = useMessages();
   const stop = useComposerStopState(runId, canInterrupt, canOperateThread);
-  const stopLabel = stop.phase === "pending" ? "Stopping" : "Stop generation";
+  const stopLabel = stop.phase === "pending" ? gt("Stopping") : gt("Stop generation");
   const pointerFocusProps = preserveComposerFocusOnPointerDown
     ? { onPointerDown: preventPointerFocus }
     : undefined;
@@ -184,7 +187,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       >
         <SquareIcon className="size-3.5 fill-current" aria-hidden="true" />
       </TooltipTrigger>
-      <TooltipPopup>{stop.phase === "pending" ? "Stopping…" : "Interrupt"}</TooltipPopup>
+      <TooltipPopup>{stop.phase === "pending" ? gt("Stopping…") : gt("Interrupt")}</TooltipPopup>
     </Tooltip>
   );
 
@@ -199,7 +202,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
               {...pointerFocusProps}
               onClick={onPreviousPendingQuestion}
               disabled={pendingAction.isResponding}
-              aria-label="Previous question"
+              aria-label={gt("Previous question")}
             >
               <ChevronLeftIcon className="size-3.5" />
             </Button>
@@ -211,7 +214,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
               onClick={onPreviousPendingQuestion}
               disabled={pendingAction.isResponding}
             >
-              Previous
+              {gt("Previous")}
             </Button>
           )
         ) : null}
@@ -229,12 +232,14 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             (pendingAction.isLastQuestion ? !pendingAction.isComplete : !pendingAction.canAdvance)
           }
         >
-          {formatPendingPrimaryActionLabel({
-            compact,
-            isLastQuestion: pendingAction.isLastQuestion,
-            isResponding: pendingAction.isResponding,
-            questionIndex: pendingAction.questionIndex,
-          })}
+          {m(
+            formatPendingPrimaryActionLabel({
+              compact,
+              isLastQuestion: pendingAction.isLastQuestion,
+              isResponding: pendingAction.isResponding,
+              questionIndex: pendingAction.questionIndex,
+            }),
+          )}
         </button>
         {canInterrupt || stop.phase === "pending" || stop.phase === "timedOut"
           ? renderStopGenerationButton()
@@ -254,7 +259,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             {...pointerFocusProps}
             disabled={isSendBusy || isSendDisabled || isConnecting || isEnvironmentUnavailable}
           >
-            {isConnecting || isSendBusy ? "Sending..." : "Refine"}
+            {isConnecting || isSendBusy ? gt("Sending...") : gt("Refine")}
           </button>
           {stop.phase === "pending" || stop.phase === "timedOut"
             ? renderStopGenerationButton()
@@ -273,7 +278,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
             {...pointerFocusProps}
             disabled={isSendBusy || isSendDisabled || isConnecting || isEnvironmentUnavailable}
           >
-            {isConnecting || isSendBusy ? "Sending..." : "Implement"}
+            {isConnecting || isSendBusy ? gt("Sending...") : gt("Implement")}
           </button>
           <Menu>
             <MenuTrigger
@@ -284,7 +289,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
                     messageActionPillClassName,
                     "rounded-l-none border-l border-message-action-foreground/20 px-2",
                   )}
-                  aria-label="Implementation actions"
+                  aria-label={gt("Implementation actions")}
                   onMouseDown={
                     preserveComposerFocusOnPointerDown
                       ? (event) => event.preventDefault()
@@ -305,7 +310,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
                   if (canOperateThread) onImplementPlanInNewThread();
                 }}
               >
-                Implement in a new thread
+                {gt("Implement in a new thread")}
               </MenuItem>
             </MenuPopup>
           </Menu>
@@ -339,34 +344,47 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   const compactsBeforeSend = compactTokens !== null && !keepFullHistory;
 
   const submitLabel = showResume
-    ? "Resume thread"
+    ? gt("Resume thread")
     : isEditingQueuedMessage
-      ? "Update queued message"
+      ? gt("Update queued message")
       : compactsBeforeSend
-        ? "Compact and send"
+        ? gt("Compact and send")
         : isQueuing
-          ? "Queue message"
+          ? gt("Queue message")
           : isRunning
-            ? "Steer message"
-            : "Submit message";
+            ? gt("Steer message")
+            : gt("Submit message");
   const submitStatus = isEnvironmentUnavailable
-    ? "Environment disconnected"
+    ? gt("Environment disconnected")
     : (sendDisabledReason ??
       (isConnecting
-        ? "Connecting"
+        ? gt("Connecting")
         : isPreparingWorktree
-          ? "Preparing worktree"
+          ? gt("Preparing worktree")
           : isSendBusy
             ? isEditingQueuedMessage
-              ? "Updating queued message"
-              : "Submitting message"
+              ? gt("Updating queued message")
+              : gt("Submitting message")
             : null));
+  const modifier = isMacPlatform(navigator.platform) ? "⌘" : "Ctrl";
   const submitTooltip =
     submitStatus ??
     (compactsBeforeSend
-      ? `Summarize ${compactTokens} tokens of history, then send`
+      ? gt("Summarize {tokens} tokens of history, then send", { tokens: compactTokens })
       : isRunning && !isEditingQueuedMessage && canSteer
-        ? `Click to ${followUpBehavior}, ${isMacPlatform(navigator.platform) ? "⌘" : "Ctrl"}-click${alternateShortcutLabel ? ` or ${alternateShortcutLabel}` : ""} to ${alternateAction}`
+        ? alternateAction === "queue"
+          ? alternateShortcutLabel
+            ? gt("Click to steer, {modifier}-click or {shortcut} to queue", {
+                modifier,
+                shortcut: alternateShortcutLabel,
+              })
+            : gt("Click to steer, {modifier}-click to queue", { modifier })
+          : alternateShortcutLabel
+            ? gt("Click to queue, {modifier}-click or {shortcut} to steer", {
+                modifier,
+                shortcut: alternateShortcutLabel,
+              })
+            : gt("Click to queue, {modifier}-click to steer", { modifier })
         : submitLabel);
 
   const sendButton = (
@@ -451,7 +469,9 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
               }
               {...pointerFocusProps}
               aria-pressed={!keepFullHistory}
-              aria-label={`Compact ${compactTokens} tokens of history before sending`}
+              aria-label={gt("Compact {tokens} tokens of history before sending", {
+                tokens: compactTokens,
+              })}
               disabled={!canOperateThread}
               onClick={onToggleKeepFullHistory}
             />
@@ -460,20 +480,22 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           <Minimize2Icon aria-hidden="true" />
           {redesign
             ? keepFullHistory
-              ? "Keep full"
-              : "Compact next"
+              ? gt("Keep full")
+              : gt("Compact next")
             : keepFullHistory
-              ? "Full"
-              : "Compact"}
+              ? gt("Full")
+              : gt("Compact")}
           <span>{compactTokens}</span>
         </TooltipTrigger>
         <TooltipPopup>
           <div>
             {keepFullHistory
-              ? `Next send keeps all ${compactTokens} tokens.`
-              : `Next send compacts ${compactTokens} tokens first.`}
+              ? gt("Next send keeps all {tokens} tokens.", { tokens: compactTokens })
+              : gt("Next send compacts {tokens} tokens first.", { tokens: compactTokens })}
           </div>
-          <div>{keepFullHistory ? "Click to compact first" : "Click to keep full history"}</div>
+          <div>
+            {keepFullHistory ? gt("Click to compact first") : gt("Click to keep full history")}
+          </div>
         </TooltipPopup>
       </Tooltip>
       {submit}

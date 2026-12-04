@@ -1,6 +1,7 @@
 import { AVAILABLE_CONNECTION_STATE } from "@goat/client-runtime/connection";
 import { EnvironmentId, type ServerConfig } from "@goat/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
+import { gtFallback } from "gt-react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { environmentCatalog } from "~/connection/catalog";
@@ -36,7 +37,7 @@ function relaunchWhileRestarting(environmentId: EnvironmentId) {
       removeItem: (key: string) => store.delete(key),
     },
   });
-  return startDesktopUpdateLaunchNotice();
+  return startDesktopUpdateLaunchNotice(gtFallback);
 }
 
 describe("startDesktopUpdateLaunchNotice", () => {

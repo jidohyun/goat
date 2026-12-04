@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { isProviderSkillUserInvocable } from "@goat/client-runtime/providerSkills";
 import type { ServerProviderSkill } from "@goat/contracts";
 import { assistantCitationLabel } from "@goat/shared/assistantCitations";
@@ -71,6 +72,7 @@ type PreviewProps = {
 export function CollapsedComposerPromptButton(
   props: PreviewProps & { showProviderUnavailable: boolean; onExpand: () => void },
 ) {
+  const gt = useGT();
   return (
     <button
       type="button"
@@ -81,14 +83,14 @@ export function CollapsedComposerPromptButton(
       )}
       onPointerDown={(event) => event.preventDefault()}
       onClick={props.onExpand}
-      aria-label="Expand composer"
+      aria-label={gt("Expand composer")}
     >
       {props.prompt.trim() ? (
         <CollapsedComposerPromptPreview {...props} />
       ) : props.showProviderUnavailable ? (
-        "Enable a provider in Settings"
+        gt("Enable a provider in Settings")
       ) : (
-        "Ask anything..."
+        gt("Ask anything...")
       )}
     </button>
   );

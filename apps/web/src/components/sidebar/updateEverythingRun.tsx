@@ -1,3 +1,4 @@
+import { t, type useGT } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import { AVAILABLE_CONNECTION_STATE } from "@goat/client-runtime/connection";
 import {
@@ -255,7 +256,7 @@ export function retryFailedUpdateRunServers(
           ? machine.providerFailure
           : outcome.status === "failed"
             ? outcome.message
-            : "Could not start the update",
+            : t("Could not start the update"),
         { serverUpdated: outcome.status === "updated" },
       ),
     );
@@ -410,7 +411,10 @@ export function showUpdateEverythingResult(result: UpdateEverythingResult): void
   );
 }
 
-function followHandedOffServers(servers: ReadonlyArray<HandedOffServer>): void {
+function followHandedOffServers(
+  servers: ReadonlyArray<HandedOffServer>,
+  gt: ReturnType<typeof useGT>,
+): void {
   if (servers.length === 0) return;
   setUpdateEverythingRun(() => ({
     localVersion: null,
@@ -472,7 +476,12 @@ function followHandedOffServers(servers: ReadonlyArray<HandedOffServer>): void {
       }
     };
     const timer = setTimeout(
-      () => settle(`Not back after ${HANDOFF_TIMEOUT_MS / 60_000} minutes`),
+      () =>
+        settle(
+          gt("Not back after {minutes, plural, one {# minute} other {# minutes}}", {
+            minutes: HANDOFF_TIMEOUT_MS / 60_000,
+          }),
+        ),
       server.startedAt + HANDOFF_TIMEOUT_MS - Date.now(),
     );
     const stopReconnectNudge = Effect.runCallback(
@@ -499,12 +508,12 @@ function followHandedOffServers(servers: ReadonlyArray<HandedOffServer>): void {
 }
 
 /** Reports, once per launch, how the update run that restarted the app ended. */
-export function startDesktopUpdateLaunchNotice(): () => void {
+export function startDesktopUpdateLaunchNotice(gt: ReturnType<typeof useGT> = t): () => void {
   const saved = takeSavedUpdateEverythingResult();
   if (saved) {
     const handedOff = saved.handedOff ?? [];
     showUpdateEverythingResult({ ...saved, restarting: handedOff.map((server) => server.label) });
-    followHandedOffServers(handedOff);
+    followHandedOffServers(handedOff, gt);
   }
 
   let notifiedNotAppliedVersion: string | null = null;
@@ -518,8 +527,11 @@ export function startDesktopUpdateLaunchNotice(): () => void {
       toastManager.add(
         stackedThreadToast({
           type: "error",
-          title: "Update did not apply",
-          description: `GOAT is still on ${APP_VERSION}. Install ${notAppliedVersion} again from the update button.`,
+          title: gt("Update did not apply"),
+          description: gt(
+            "GOAT is still on {currentVersion}. Install {targetVersion} again from the update button.",
+            { currentVersion: APP_VERSION, targetVersion: notAppliedVersion },
+          ),
         }),
       );
     },

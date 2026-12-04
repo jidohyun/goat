@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { ThreadDetailsLimits } from "./ThreadDetailsLimits";
 import { scopeProjectRef } from "@goat/client-runtime/environment";
 import { isScratchProject } from "@goat/client-runtime/state/projects";
@@ -88,6 +89,7 @@ export interface ThreadDetailsPanelProps
 }
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
+  const gt = useGT();
   const activeThreadRef = { environmentId: props.environmentId, threadId: props.threadId };
   const project = useProject(scopeProjectRef(props.environmentId, props.projectId));
   const config = useServerConfigs().get(props.environmentId);
@@ -167,7 +169,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         <>
           <ThreadDetailsSection
             headingId="thread-details-workspace-heading"
-            title="Workspace"
+            title={gt("Workspace")}
             separated={false}
             showHeading={false}
           >
@@ -218,7 +220,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           {showLocalWorkspace && (offersGit || hasPullRequest) ? (
             <ThreadDetailsSection
               headingId="thread-details-version-control-heading"
-              title="Version Control"
+              title={gt("Version Control")}
               showHeading={false}
               separated={density === "full"}
             >
