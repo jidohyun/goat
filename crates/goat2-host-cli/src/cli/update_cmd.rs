@@ -484,14 +484,7 @@ mod tests {
     fn make_test_archive(dir: &Path, version: &str) -> (PathBuf, String) {
         let source = dir.join("archive-src");
         fs::create_dir_all(&source).unwrap();
-        // Stubs of every piece a server archive must hold here (the sidecars; on Linux all).
-        let mut pieces = goat2_host_service::update::required_entries_here().unwrap_or_default();
-        pieces.extend(["goat2-acp-mcp-bridge", "goat2-screen-cell"].map(String::from));
-        for piece in pieces {
-            let file = source.join(piece.replace("modules/", "modules/pkg.js"));
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, b"#!/bin/sh\n").unwrap();
-        }
+        goat2_host_service::update::write_test_server_pieces(&source).unwrap();
         let script = format!("#!/bin/sh\necho '{{\"version\":\"{version}\"}}'\n");
         fs::write(source.join("goat2-host"), script).unwrap();
 

@@ -1,6 +1,6 @@
 //! Verified staging for host updates.
 mod server_archive;
-pub use server_archive::{required_entries, required_entries_here};
+pub use server_archive::{required_entries, required_entries_here, write_test_server_pieces};
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -395,7 +395,43 @@ fn stage_archive_verified(
             symlink("goat2-host", version_dir.join("goat2")).map_err(|e| e.to_string())?;
         }
     }
+    // The helpers run on the bundled Node: it must run on this machine (install-goat2-server.sh
+    // runs `node/bin/node --version` the same way).
+    if required_entries_here().is_some() {
+        let node = if cfg!(windows) {
+            "node/node.exe"
+        } else {
+            "node/bin/node"
+        };
+        let program = version_dir.join(node);
+        let program = program.to_str().ok_or("non-UTF-8 staged Node path")?;
+        run_fresh_program(program, &["--version"], std::time::Duration::from_secs(10))
+            .map_err(|_| format!("the bundled Node ({node}) does not run on this machine"))?;
+    }
     Ok(stage)
+}
+
+/// Run a program written a moment ago. On Linux a fork by any other thread between that write and
+/// its close keeps the write descriptor open in the child until it execs, and execve then fails
+/// with ETXTBSY ("Text file busy"); retry that one error briefly, as cargo and Go do (lane C saw
+/// it in a parallel test run).
+fn run_fresh_program(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match run_tool(program, args, timeout) {
+            Err(e)
+                if (e.contains("Text file busy") || e.contains("os error 26"))
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn valid_version(version: &str) -> bool {
@@ -439,22 +475,7 @@ impl Stage {
             "goat2-host"
         });
         let program = exe.to_str().ok_or("non-UTF-8 host path")?;
-        // The binary was written a moment ago. On Linux a fork by any other thread between that
-        // write and its close keeps the write descriptor open in the child until it execs, and
-        // execve then fails with ETXTBSY ("Text file busy"); retry that one error briefly, as
-        // cargo and Go do (lane C saw it in a parallel test run).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let output = loop {
-            match run_tool(program, &["version"], std::time::Duration::from_secs(10)) {
-                Err(e)
-                    if (e.contains("Text file busy") || e.contains("os error 26"))
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                result => break result?,
-            }
-        };
+        let output = run_fresh_program(program, &["version"], std::time::Duration::from_secs(10))?;
         let body: serde_json::Value = serde_json::from_str(&output)
             .map_err(|_| "staged host returned invalid version JSON")?;
         let version = body["version"]
@@ -1451,31 +1472,7 @@ mod tests {
     /// Linux every required entry (release-types.ts requiredServerArchiveEntries). Returns the
     /// top-level names to archive besides goat2-host.
     fn write_server_pieces(source: &Path) -> Vec<String> {
-        let mut pieces = vec![
-            "goat2-acp-mcp-bridge".to_owned(),
-            "goat2-screen-cell".to_owned(),
-        ];
-        pieces.extend(required_entries_here().unwrap_or_default());
-        let mut top = Vec::new();
-        for piece in pieces.iter().filter(|p| *p != "goat2-host") {
-            match piece.strip_suffix('/') {
-                Some(folder) => {
-                    let file = source.join(folder).join("pkg/index.js");
-                    fs::create_dir_all(file.parent().unwrap()).unwrap();
-                    fs::write(file, b"module").unwrap();
-                }
-                None => {
-                    let file = source.join(piece);
-                    fs::create_dir_all(file.parent().unwrap()).unwrap();
-                    fs::write(file, b"#!/bin/sh\necho piece\n").unwrap();
-                }
-            }
-            let first = piece.split('/').next().unwrap().to_owned();
-            if !top.contains(&first) {
-                top.push(first);
-            }
-        }
-        top
+        write_test_server_pieces(source).unwrap()
     }
 
     #[test]
@@ -1520,6 +1517,11 @@ mod tests {
     /// A complete server archive (every Linux piece, under one folder as the packager makes it),
     /// without the pieces in `omit`. Folders get one file inside; the host reports `version`.
     fn server_archive(path: &Path, version: &str, omit: &[&str]) {
+        server_archive_with(path, version, omit, |_| {});
+    }
+
+    /// [server_archive] with `edit` applied to the archive folder before it is packed.
+    fn server_archive_with(path: &Path, version: &str, omit: &[&str], edit: impl Fn(&Path)) {
         let parent = path
             .parent()
             .unwrap()
@@ -1549,6 +1551,7 @@ mod tests {
                 fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
+        edit(&stem);
         let status = std::process::Command::new("tar")
             .arg("-czf")
             .arg(path)
@@ -1590,6 +1593,39 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o111, 0o111, "the bundled Node stays runnable");
         assert_eq!(stage.version().unwrap(), "7");
+    }
+
+    /// The bundled Node must run here before the version is used (install-goat2-server.sh runs
+    /// `node/bin/node --version`): a Node that does not run on this machine is refused, naming it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn update_refuses_a_bundled_node_that_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("server-bad-node.tar.gz");
+        server_archive_with(&file, "7", &[], |stem| {
+            fs::write(stem.join("node/bin/node"), b"#!/bin/sh\nexit 1\n").unwrap();
+        });
+        let sum = digest(&file).unwrap();
+        let err = match stage_archive(&dir.path().join("versions"), &file, Some(&sum)) {
+            Ok(_) => panic!("a Node that does not run is refused"),
+            Err(err) => err,
+        };
+        assert!(err.contains("node/bin/node"), "{err}");
+    }
+
+    /// The same version with a program that lost its execute bit is not the same install.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn update_same_version_compares_execute_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let versions = dir.path().join("versions");
+        let first = stage_server_archive(dir.path(), "7", &[]).unwrap();
+        let target = publish_version(&first, &versions, "7").unwrap();
+        fs::set_permissions(target.join("hc"), fs::Permissions::from_mode(0o644)).unwrap();
+        let again = stage_server_archive(dir.path(), "7", &[]).unwrap();
+        let err = publish_version(&again, &versions, "7").unwrap_err();
+        assert!(err.contains("hc"), "{err}");
     }
 
     /// A Linux server archive missing any required piece is refused, naming it (the installer's

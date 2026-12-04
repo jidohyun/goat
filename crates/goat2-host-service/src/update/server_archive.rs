@@ -71,6 +71,38 @@ pub fn required_entries_here() -> Option<Vec<String>> {
     required_entries(std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// For tests that build update archives (here and in goat2-host's `goat2 update` tests): stubs of
+/// every piece a server archive must hold on this machine beside goat2-host, in `folder` (the
+/// sidecars, and on Linux and Windows every required entry; a folder entry gets one file). Every
+/// stub is a runnable `#!/bin/sh` script that exits 0. Returns the top-level names written.
+#[doc(hidden)]
+pub fn write_test_server_pieces(folder: &Path) -> std::io::Result<Vec<String>> {
+    let mut pieces = vec![
+        "goat2-acp-mcp-bridge".to_owned(),
+        "goat2-screen-cell".to_owned(),
+    ];
+    pieces.extend(required_entries_here().unwrap_or_default());
+    let mut top: Vec<String> = Vec::new();
+    for piece in pieces.iter().filter(|piece| *piece != "goat2-host") {
+        let file = match piece.strip_suffix('/') {
+            Some(dir) => folder.join(dir).join("pkg/index.js"),
+            None => folder.join(piece),
+        };
+        fs::create_dir_all(file.parent().unwrap_or(folder))?;
+        fs::write(&file, b"#!/bin/sh\nexit 0\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
+        }
+        let first = piece.split('/').next().unwrap_or(piece).to_owned();
+        if !top.contains(&first) {
+            top.push(first);
+        }
+    }
+    Ok(top)
+}
+
 /// Every entry is in `root`: a file is a regular file, a folder (`/` at the end) a folder; neither
 /// may be a link. Err names the first missing piece.
 pub fn check_required(root: &Path, entries: &[String]) -> Result<(), String> {
@@ -118,7 +150,8 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
 }
 
 /// The first path (relative to the folders) where the two trees differ in names, kinds, file
-/// bytes or link targets, either way (`diff -r` in install-goat2-server.sh). None: the same tree.
+/// bytes, execute bits (Unix) or link targets, either way (`diff -r` in install-goat2-server.sh,
+/// plus the execute bits a program needs to run). None: the same tree.
 pub fn first_difference(a: &Path, b: &Path) -> Result<Option<std::path::PathBuf>, String> {
     let names = |dir: &Path| -> Result<Vec<std::ffi::OsString>, String> {
         let mut names = fs::read_dir(dir)
@@ -160,6 +193,7 @@ pub fn first_difference(a: &Path, b: &Path) -> Result<Option<std::path::PathBuf>
             ma.is_file()
                 && mb.is_file()
                 && ma.len() == mb.len()
+                && execute_bits(&ma) == execute_bits(&mb)
                 && fs::read(&pa).map_err(|e| e.to_string())?
                     == fs::read(&pb).map_err(|e| e.to_string())?
         };
@@ -168,6 +202,20 @@ pub fn first_difference(a: &Path, b: &Path) -> Result<Option<std::path::PathBuf>
         }
     }
     Ok(None)
+}
+
+/// A file's execute bits (none off Unix).
+fn execute_bits(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
 }
 
 #[cfg(test)]
