@@ -4214,6 +4214,120 @@ async fn stopping_while_goal_activation_is_in_flight_pauses_it_after_the_answer(
 }
 
 #[tokio::test]
+async fn stopping_before_turn_start_answer_never_activates_the_goal() {
+    let recording = load("codex-0.167.0/basic.json");
+    let thread = recorded_thread(&recording);
+    let turn = recorded_turn(&recording);
+    let mut entries = entries_until(&recording, |e| method_of(e) == Some("thread/started"));
+    entries.push(expect(
+        json!({"id": 3, "method": "thread/goal/get", "params": {"threadId": thread}}),
+    ));
+    entries.push(emit(json!({"id": 3, "result": {"goal": null}})));
+    entries.push(expect(json!({"id": 4, "method": "thread/goal/set", "params": {"threadId": thread, "objective": "keep going", "status": "paused"}})));
+    entries.push(emit(
+        json!({"id": 4, "result": {"goal": {"status": "paused"}}}),
+    ));
+    let mut basic = entries_until(
+        &recording,
+        |e| matches!(e, Entry::EmitInbound { frame, .. } if frame.get("id") == Some(&json!(4))),
+    );
+    basic.retain(|e| match e {
+        Entry::ExpectOutbound { frame, .. } | Entry::EmitInbound { frame, .. } => frame
+            .get("id")
+            .and_then(Value::as_u64)
+            .is_some_and(|id| id == 3 || id == 4),
+        _ => false,
+    });
+    for entry in &mut basic {
+        match entry {
+            Entry::ExpectOutbound { frame, .. } | Entry::EmitInbound { frame, .. } => {
+                frame["id"] = json!(frame["id"].as_u64().unwrap() + 2);
+                if frame["method"] == "turn/start" {
+                    frame["params"]["input"][0]["text"] = json!(
+                        "This thread's goal is already set. Do not call create_goal. Start working on it now: keep going"
+                    );
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    entries.extend(basic);
+    entries.extend(turn_interrupt(7, &thread, &turn));
+    entries.push(thread_idle(&thread));
+    entries.push(turn_completed(&thread, &turn, "interrupted"));
+    let scratch = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".cache/goat2/scratch/goal-stop-before-activation");
+    std::fs::create_dir_all(&scratch).unwrap();
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Scratch(
+        scratch.join(format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )),
+    );
+    std::fs::create_dir(&dir.0).unwrap();
+    let ready = dir.0.join("ready");
+    let release = dir.0.join("release");
+    let mut h = start(
+        &synthetic("stop-before-goal-activation", entries),
+        RuntimeMode::ApprovalRequired,
+        None,
+        |o| {
+            o.stop_grace = Duration::from_secs(10);
+            o.env_set
+                .push(("GOAT2_FAKE_CODEX_READY_METHOD".into(), "turn/start".into()));
+            o.env_set.push((
+                "GOAT2_FAKE_CODEX_READY_PATH".into(),
+                ready.clone().into_os_string(),
+            ));
+            o.env_set.push((
+                "GOAT2_FAKE_CODEX_RELEASE_PATH".into(),
+                release.clone().into_os_string(),
+            ));
+        },
+    )
+    .await;
+    let approval = settings(RuntimeMode::ApprovalRequired);
+    let (result, stop) = tokio::join!(
+        h.session
+            .start_turn(input("goat-input-1", "/goal keep going"), &approval),
+        async {
+            let limit = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !ready.exists() {
+                assert!(
+                    tokio::time::Instant::now() < limit,
+                    "fake did not receive turn/start"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let result = h.session.interrupt("not-yet-known").await;
+            std::fs::write(&release, b"release").unwrap();
+            result
+        }
+    );
+    stop.unwrap();
+    accepted(result);
+    let events = until(&mut h, is_finished).await;
+    assert!(matches!(
+        events.last(),
+        Some(EngineEvent::TurnFinished {
+            outcome: TurnOutcome::Interrupted,
+            ..
+        })
+    ));
+    finish(h).await;
+}
+
+#[tokio::test]
 async fn goal_activation_failure_is_visible_to_the_run() {
     let recording = load("codex-0.167.0/basic.json");
     let thread = recorded_thread(&recording);
