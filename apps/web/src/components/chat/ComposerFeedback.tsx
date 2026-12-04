@@ -1,3 +1,4 @@
+import { gtFallback, type useGT } from "gt-react";
 import {
   codexFeedbackNotice,
   type CodexFeedbackSubmission,
@@ -12,6 +13,7 @@ import type { ComposerBannerStackItem } from "./ComposerBannerStack";
 export function feedbackBannerItem(
   submission: CodexFeedbackSubmission,
   onDismiss: () => void,
+  gt: ReturnType<typeof useGT> = gtFallback,
 ): ComposerBannerStackItem | null {
   const notice = codexFeedbackNotice(submission);
   if (!notice) return null;
@@ -32,18 +34,18 @@ export function feedbackBannerItem(
               (error: unknown) => {
                 toastManager.add({
                   type: "error",
-                  title: "Could not copy thread ID",
-                  description: error instanceof Error ? error.message : "An error occurred.",
+                  title: gt("Could not copy thread ID"),
+                  description: error instanceof Error ? error.message : gt("An error occurred."),
                 });
               },
             );
           }}
         >
-          Copy ID
+          {gt("Copy ID")}
         </Button>
       ) : undefined,
     ...(submission.status !== "uploading"
-      ? { dismissLabel: "Dismiss feedback notice", onDismiss }
+      ? { dismissLabel: gt("Dismiss feedback notice"), onDismiss }
       : {}),
   };
 }

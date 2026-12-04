@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import type { ProviderInstanceId } from "@goat/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -21,6 +22,7 @@ export function ModelPickerProviderNotices({
   onRequestClose: (() => void) | undefined;
   onOpenProviderSetup: ((instanceId: ProviderInstanceId) => void) | undefined;
 }) {
+  const gt = useGT();
   const navigate = useNavigate();
   return (
     <>
@@ -38,7 +40,9 @@ export function ModelPickerProviderNotices({
                   onOpenProviderSetup?.(entry.instanceId);
                 }}
               >
-                {setupEntries.length > 1 ? `Set up ${entry.displayName}` : "Open provider setup"}
+                {setupEntries.length > 1
+                  ? gt("Set up {name}", { name: entry.displayName })
+                  : gt("Open provider setup")}
               </InlineButton>
             </div>
           ))}
@@ -61,7 +65,7 @@ export function ModelPickerProviderNotices({
                   void navigate({ to: "/settings/providers" });
                 }}
               >
-                Provider settings
+                {gt("Provider settings")}
               </InlineButton>
             </>
           ) : null}

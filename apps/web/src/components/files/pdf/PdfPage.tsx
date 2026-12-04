@@ -1,3 +1,4 @@
+import { msg, useGT, useMessages } from "gt-react";
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { TextLayer, RenderTask } from "pdfjs-dist";
 import { loadPdfEngine, type PDFDocumentProxy, type PDFPageProxy } from "./pdfEngine";
@@ -21,6 +22,8 @@ export function PdfPage(props: {
   /** Middle clicks are left to the browser unless the link needs the environment's address. */
   needsEnvironmentRoute: (url: string) => boolean;
 }) {
+  const gt = useGT();
+  const m = useMessages();
   const root = useRef<HTMLDivElement>(null);
   const visible = useRef<{ canvas: HTMLCanvasElement; textHost: HTMLDivElement } | null>(null);
   const layer = useRef<{ text: TextLayer; starts: number[] } | null>(null);
@@ -99,7 +102,7 @@ export function PdfPage(props: {
       setReady((value) => value + 1);
     })().catch((cause: unknown) => {
       if (!cancelled)
-        setError(cause instanceof Error ? cause.message : "Could not render this page.");
+        setError(cause instanceof Error ? cause.message : msg("Could not render this page."));
     });
     return () => {
       cancelled = true;
@@ -140,7 +143,7 @@ export function PdfPage(props: {
       data-pdf-page=""
       className="relative bg-white text-black shadow-sm"
       role="group"
-      aria-label={`Page ${props.number}`}
+      aria-label={gt("Page {page}", { page: props.number })}
       style={
         {
           width: props.width,
@@ -157,14 +160,14 @@ export function PdfPage(props: {
           className="absolute z-10 hover:bg-primary/10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           style={{ left: link.left, top: link.top, width: link.width, height: link.height }}
           href={link.url ?? `#page=${link.targetPageNumber}`}
-          aria-label={link.url ?? `Go to page ${link.targetPageNumber}`}
+          aria-label={link.url ?? gt("Go to page {page}", { page: link.targetPageNumber })}
           onAuxClick={(event) => {
             if (event.button !== 1 || !link.url || !props.needsEnvironmentRoute(link.url)) return;
             event.preventDefault();
             void props
               .openLink(link.url, { event: { metaKey: false, ctrlKey: false, button: 1 } })
               .catch((cause: unknown) =>
-                setError(cause instanceof Error ? cause.message : "Could not open link."),
+                setError(cause instanceof Error ? cause.message : msg("Could not open link.")),
               );
           }}
           onClick={(event) => {
@@ -174,7 +177,7 @@ export function PdfPage(props: {
               void props
                 .openLink(link.url)
                 .catch((cause: unknown) =>
-                  setError(cause instanceof Error ? cause.message : "Could not open link."),
+                  setError(cause instanceof Error ? cause.message : msg("Could not open link.")),
                 );
           }}
         />
@@ -184,7 +187,7 @@ export function PdfPage(props: {
           role="alert"
           className="absolute inset-x-0 top-0 bg-background p-3 text-xs text-destructive"
         >
-          {error} Use Reload PDF to try again.
+          {gt("{error} Use Reload PDF to try again.", { error: m(error) })}
         </p>
       ) : null}
     </div>

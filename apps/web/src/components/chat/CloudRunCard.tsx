@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import type {
   CloudRunCard as CloudRunCardModel,
   CloudRunStage,
@@ -59,14 +60,15 @@ function StageRow({ stage, card }: { stage: CloudRunStage; card: CloudRunCardMod
 }
 
 function Details({ card }: { card: CloudRunCardModel }) {
+  const gt = useGT();
   const rows: Array<readonly [string, string, boolean]> = [];
   if (card.source) {
-    rows.push(["Repository", card.source.repository, true]);
-    rows.push(["Started from", card.source.branch, true]);
-    if (card.source.sha) rows.push(["Commit", card.source.sha.slice(0, 12), true]);
+    rows.push([gt("Repository"), card.source.repository, true]);
+    rows.push([gt("Started from"), card.source.branch, true]);
+    if (card.source.sha) rows.push([gt("Commit"), card.source.sha.slice(0, 12), true]);
   }
-  if (card.branch) rows.push(["Result branch", card.branch, true]);
-  if (card.localChangesNotice) rows.push(["Local changes", card.localChangesNotice, false]);
+  if (card.branch) rows.push([gt("Result branch"), card.branch, true]);
+  if (card.localChangesNotice) rows.push([gt("Local changes"), card.localChangesNotice, false]);
   return (
     <div className="mt-1 mb-1.5 ml-8 text-xs text-muted-foreground">
       {rows.length > 0 ? (
@@ -82,7 +84,7 @@ function Details({ card }: { card: CloudRunCardModel }) {
         </dl>
       ) : null}
       <p className="mt-1">
-        Files and the terminal here show your local checkout, not the cloud changes.
+        {gt("Files and the terminal here show your local checkout, not the cloud changes.")}
       </p>
     </div>
   );
@@ -117,6 +119,7 @@ export function CloudRunCard({
   card: CloudRunCardModel;
   onRetry: (() => void) | null;
 }) {
+  const gt = useGT();
   const running = card.phase === "running";
   const [detailsOpen, setDetailsOpen] = useState(false);
   const failed = card.phase === "failed" || card.phase === "unknown";
@@ -125,7 +128,10 @@ export function CloudRunCard({
   const collapsed = card.phase === "succeeded" || card.phase === "cancelled";
   const tone = failed ? "text-destructive-foreground" : "text-muted-foreground";
   return (
-    <section aria-label={card.provider + " run"} data-cloud-run-phase={card.phase}>
+    <section
+      aria-label={gt("{provider} run", { provider: card.provider })}
+      data-cloud-run-phase={card.phase}
+    >
       {collapsed ? (
         <WorkLogRow
           data-cloud-run-stage="summary"
@@ -185,17 +191,17 @@ export function CloudRunCard({
         {onRetry ? (
           <Button type="button" size="xs" variant="ghost-muted" onClick={onRetry}>
             <RotateCcwIcon aria-hidden />
-            Retry
+            {gt("Retry")}
           </Button>
         ) : null}
         {card.prUrl ? (
           <LinkButton href={card.prUrl} icon={<PullRequestGlyph.pullRequest aria-hidden />}>
-            Open pull request
+            {gt("Open pull request")}
           </LinkButton>
         ) : null}
         {card.taskUrl ? (
           <LinkButton href={card.taskUrl} icon={<ExternalLinkIcon aria-hidden />}>
-            {"Open in " + card.provider}
+            {gt("Open in {provider}", { provider: card.provider })}
           </LinkButton>
         ) : null}
         <Button
@@ -206,7 +212,7 @@ export function CloudRunCard({
           onClick={() => setDetailsOpen((open) => !open)}
         >
           {detailsOpen ? <ChevronDownIcon aria-hidden /> : <ChevronRightIcon aria-hidden />}
-          Details
+          {gt("Details")}
         </Button>
       </div>
       {detailsOpen ? <Details card={card} /> : null}

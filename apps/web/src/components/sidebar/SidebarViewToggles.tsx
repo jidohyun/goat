@@ -1,3 +1,4 @@
+import { useGT } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@goat/contracts";
 import { BellIcon } from "~/components/solar";
@@ -99,12 +100,18 @@ export function SidebarPriorityCountBadge({ priorityCount }: { priorityCount: nu
 }
 
 export function SidebarViewToggles() {
+  const gt = useGT();
   const { activityActive, toggleActivity } = useSidebarActivityToggle();
   const priorityCount = useSidebarPriorityCount();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const activityLabel = activityActive ? "Turn off activity view" : "View activity";
   const activityName =
-    priorityCount > 0 ? `${activityLabel}, ${priorityCount} in Priority` : activityLabel;
+    priorityCount > 0
+      ? activityActive
+        ? gt("Turn off activity view, {count} in Priority", { count: priorityCount })
+        : gt("View activity, {count} in Priority", { count: priorityCount })
+      : activityActive
+        ? gt("Turn off activity view")
+        : gt("View activity");
   const shortcutLabel = shortcutLabelForCommand(keybindings, "sidebar.toggleActivity");
 
   return (
