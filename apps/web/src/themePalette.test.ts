@@ -209,7 +209,7 @@ describe("theme files", () => {
       canvas: "#ffffff",
       sidebar: "#f7f7f7",
       sidebarRowActive: "#e8e8e8",
-      messageSurface: "#f3f3f3",
+      messageSurface: "#fff4ee",
     });
     expectThemeColors(getStandardThemeColors("dark"), {
       canvas: "#181818",
