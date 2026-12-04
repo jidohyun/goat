@@ -430,6 +430,7 @@ export function buildBrowserTabMentionItems(
 }
 
 const EMPTY_CARDS: Readonly<Record<string, ThreadCard>> = {};
+const NO_GLOBAL_SKILLS: ReadonlyArray<GlobalSkillEntry> = [];
 const NOOP_SUBSCRIBE = () => () => {};
 const GET_EMPTY_CARDS = () => EMPTY_CARDS;
 
@@ -733,7 +734,10 @@ export function useComposerTriggerSources(
     computerUseTargetsOverride,
   ]);
 
-  const effectiveCatalogSkills =
+  // A thread on another machine runs that machine's skills; this host's catalog would offer names its engine may not
+  // have, so its composer offers none and the skill trigger says why (a peer route for the owner's catalog is a host gap).
+  const remoteSkillsMachine = resolvedThreadMachine;
+  const effectiveCatalogSkills = remoteSkillsMachine !== null ? null :
     composerSkillsOverride !== undefined
       ? composerSkillsOverride
       : globalSkillsOverride !== undefined
@@ -749,7 +753,7 @@ export function useComposerTriggerSources(
         ? computerUseFeed.targets
         : null;
 
-  const effectiveGlobalSkills = globalSkillsOverride ?? globalSkillsFeed.skills;
+  const effectiveGlobalSkills = remoteSkillsMachine !== null ? NO_GLOBAL_SKILLS : globalSkillsOverride ?? globalSkillsFeed.skills;
   const disabledGlobalSkills =
     disabledGlobalSkillsOverride ??
     globalSkillsFeed.disabledGlobalSkillsPatch ??
@@ -787,6 +791,7 @@ export function useComposerTriggerSources(
           getUsage: usageLookup,
         });
       case "skill":
+        if (remoteSkillsMachine !== null) return [];
         return buildSkillTriggerItems({
           catalogSkills: effectiveCatalogSkills,
           getUsage: usageLookup,
@@ -856,6 +861,7 @@ export function useComposerTriggerSources(
     currentPr.inFlight,
     currentPr.itemsQuery,
     mentionUsageSnapshot,
+    remoteSkillsMachine,
   ]);
 
   const skillsLoading =
@@ -890,6 +896,8 @@ export function useComposerTriggerSources(
         })
       : draftMachine && isPathTrigger
         ? remoteSurfaceMessage("File search", draftMachine)
+        : remoteSkillsMachine !== null && trigger?.kind === "skill"
+          ? remoteSurfaceMessage("Skills", remoteSkillsMachine)
         : defaultEmptyMessage(
             trigger?.kind ?? null,
             trigger?.query ?? "",
