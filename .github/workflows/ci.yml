@@ -23,12 +23,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Linux jobs run on the lidge pool (ephemeral JIT runners a scaler creates on the self-hosted `linux` box, one
+  # per job, user ghr-goat, own HOME per slot, /opt/lidge-ci/README there) for pushes, manual runs and same-repository
+  # pull requests while the repository variable LIDGE_RUNNERS is on; a fork pull request, or LIDGE_RUNNERS off, runs on
+  # ubuntu-latest (the scaler also cancels an untrusted run that asks for lidge). The box keeps pnpm, Go and cargo
+  # registry caches in the slot HOME, so the GitHub caches for those are hosted-only; rust-cache keeps a separate
+  # "lidge" key because the box (Ubuntu 26.04) links build scripts against a newer glibc than ubuntu-latest has.
   # Rust is three jobs so landing waits on the slowest test shard instead of one 27-minute job (CI run
   # 47138377133: clippy 4 min, then 11m45s compiling and 9m15s running tests, nearly all goat2-host).
   # "Rust" stays the required check name (scripts/goat2-release.ts REQUIRED_CI_JOBS, goat2-release.yml).
   rust-lint:
     name: Rust lint
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
@@ -51,6 +57,7 @@ jobs:
       # Preserve external dependency cache when a lint fails (cache-workspace-crates stays false).
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ runner.environment == 'self-hosted' && 'lidge' || '' }}
           cache-on-failure: true
 
       - name: Check formatting
@@ -62,7 +69,7 @@ jobs:
 
   rust-tests:
     name: Rust tests (${{ matrix.shard }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -88,7 +95,7 @@ jobs:
       # One dependency cache per shard: each shard builds a different set of test targets.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.shard }}
+          key: ${{ matrix.shard }}${{ runner.environment == 'self-hosted' && '-lidge' || '' }}
           cache-on-failure: true
 
       # ort-sys records a link path under its separate download cache, which
@@ -103,7 +110,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "26.12.1"
-          cache: pnpm
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
 
       - name: Install Node dependencies for host tests
         run: pnpm install --frozen-lockfile
@@ -123,7 +130,7 @@ jobs:
     # always(): a failed, cancelled or skipped lint or shard turns this check red; a skipped required check
     # would count as passing.
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require Rust lint and every test shard
@@ -135,7 +142,7 @@ jobs:
           [ "$LINT_RESULT" = success ] && [ "$TESTS_RESULT" = success ]
   pen:
     name: Pen (Go)
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     defaults:
       run:
@@ -147,6 +154,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: pen/go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: pen/go.sum
 
       - name: Check Go formatting
@@ -166,7 +174,7 @@ jobs:
 
   web-desktop:
     name: Web & Desktop
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
@@ -180,7 +188,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "26.12.1"
-          cache: pnpm
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
 
       - name: Install dependencies
         id: install
@@ -220,7 +228,7 @@ jobs:
 
   mobile:
     name: Mobile
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
@@ -234,7 +242,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "26.12.1"
-          cache: pnpm
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -247,7 +255,7 @@ jobs:
 
   hygiene:
     name: Repo Hygiene
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4

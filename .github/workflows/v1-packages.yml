@@ -25,9 +25,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Same runner rule as ci.yml: the lidge pool for pushes, manual runs and same-repository pull requests while
+  # LIDGE_RUNNERS is on, ubuntu-latest otherwise (fork pull requests never reach the self-hosted box).
   v1-packages:
     name: v1 packages
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.LIDGE_RUNNERS == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","lidge"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     env:
       ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
@@ -41,7 +43,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "26.12.1"
-          cache: pnpm
+          cache: ${{ runner.environment == 'github-hosted' && 'pnpm' || '' }}
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
