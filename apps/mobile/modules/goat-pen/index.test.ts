@@ -13,6 +13,7 @@ const mock = vi.hoisted(() => ({
   upload: vi.fn().mockResolvedValue({ status: 200, headers: { "content-type": "application/json" }, contentType: "application/json", body: "{\"ok\":true}" }),
   registerMediaProxyRoute: vi.fn().mockResolvedValue("http://127.0.0.1:43210/m/tok/rid/clip.mp4") as unknown as ((opts: unknown) => Promise<string>) | undefined,
   unregisterMediaProxyRoute: vi.fn().mockResolvedValue(undefined) as unknown as ((url: string) => Promise<void>) | undefined,
+  evictPenTunnelSessions: vi.fn().mockResolvedValue(1) as unknown as (() => Promise<number>) | undefined,
   allowedRelays: vi.fn().mockResolvedValue(["wss://relay.example"]),
   forgetDirectAddrs: vi.fn().mockResolvedValue(undefined),
   clearDirectAddrs: vi.fn().mockResolvedValue(undefined),
@@ -90,6 +91,7 @@ import {
   drainSleepIngress,
   encodeSilentBadgeSync,
   enqueueSleepIngressEnvelope,
+  evictPenTunnelSessions,
   exportSleepIngressState,
   fetchToSink,
   forgetDirectAddrs,
@@ -769,6 +771,18 @@ describe("Pen native wrapper", () => {
 
     await stopSleepIngress(created.handleId);
     expect(mock.stopSleepIngress).toHaveBeenCalledWith(created.handleId);
+  });
+
+  it("evicts pooled tunnel sessions, and resolves 0 on a native binary without the pool", async () => {
+    await expect(evictPenTunnelSessions()).resolves.toBe(1);
+    expect(mock.evictPenTunnelSessions).toHaveBeenCalledTimes(1);
+    const saved = mock.evictPenTunnelSessions;
+    mock.evictPenTunnelSessions = undefined;
+    try {
+      await expect(evictPenTunnelSessions()).resolves.toBe(0);
+    } finally {
+      mock.evictPenTunnelSessions = saved;
+    }
   });
 
   it("validates media proxy route registration and degrades cleanly on older native binaries", async () => {
