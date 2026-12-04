@@ -1,4 +1,5 @@
 import type { DesktopAppBranding } from "@goat/contracts";
+import { PRODUCT_NAME } from "./brand/product";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./branding.logic";
 
 function readInjectedDesktopAppBranding(): DesktopAppBranding | null {
@@ -10,7 +11,7 @@ function readInjectedDesktopAppBranding(): DesktopAppBranding | null {
 }
 
 const injectedDesktopAppBranding = readInjectedDesktopAppBranding();
-export const APP_BASE_NAME = injectedDesktopAppBranding?.baseName ?? "GOAT";
+export const APP_BASE_NAME = injectedDesktopAppBranding?.baseName ?? PRODUCT_NAME;
 export const APP_STAGE_LABEL =
   injectedDesktopAppBranding?.stageLabel ??
   resolveWebAppStageLabel({

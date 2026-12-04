@@ -25,6 +25,7 @@ import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-vers
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
+import { PRODUCT_NAME } from "./src/brand/product";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
 
 const repoEnv = loadRepoEnv();
@@ -436,7 +437,7 @@ function bootstrapTitlePlugin(): Plugin {
         VITE_RELEASE_CHANNEL: configuredReleaseChannel,
         DEV: development,
       });
-      const title = formatAppDisplayName({ baseName: "GOAT", stageLabel });
+      const title = formatAppDisplayName({ baseName: PRODUCT_NAME, stageLabel });
       return html.replace(/<title>[^<]*<\/title>/, `<title>${title}</title>`);
     },
   };
