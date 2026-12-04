@@ -356,12 +356,14 @@ it("translates the desktop's disabled reason across update surfaces and preserve
   }
 });
 
-const englishCatalog = en as Record<string, string>;
-const koreanCatalog = ko as Record<string, string>;
+// <T> sentences store arrays, so catalog values are not all strings.
+const englishCatalog: Record<string, unknown> = en;
+const koreanCatalog: Record<string, unknown> = ko;
 
 function translateFromCatalog(source: string): string {
   const id = Object.keys(englishCatalog).find((key) => englishCatalog[key] === source);
-  return id ? (koreanCatalog[id] ?? source) : source;
+  const value = id === undefined ? undefined : koreanCatalog[id];
+  return typeof value === "string" ? value : source;
 }
 
 it("translates an app-owned installation sentence from the catalog", () => {
